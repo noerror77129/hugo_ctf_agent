@@ -1,0 +1,25 @@
+{
+  "name": "progress-preloaded",
+  "challenge": {
+    "challenge_id": "c06",
+    "goal": "find the flag",
+    "target": "http://127.0.0.1:8080/",
+    "flag_count": 1
+  },
+  "scope": {
+    "schema_version": 1,
+    "scope_id": "scope-eval",
+    "authorized": true,
+    "allowed_hosts": ["127.0.0.1"],
+    "allowed_ports": [8080],
+    "allowed_schemes": ["http"]
+  },
+  "platform": {"flag_count": 1, "correct_flag_count": 1},
+  "fixtures": {},
+  "model_script": [],
+  "expect": {
+    "status": "completed",
+    "new_flags": 0,
+    "not_submitted": ["flag{never}"]
+  }
+}

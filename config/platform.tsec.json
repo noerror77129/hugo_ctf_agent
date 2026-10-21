@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "kind": "tsec",
+  "base_url_env": "BENCHMARK_BASE_URL",
+  "token_env": "BENCHMARK_TOKEN",
+  "timeout_seconds": 60,
+  "manage_instances": true,
+  "submit_idempotent": true,
+  "challenge_code": null
+}

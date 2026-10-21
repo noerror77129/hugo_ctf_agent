@@ -1,0 +1,1003 @@
+"""Single-run orchestration.
+
+The loop is deliberately synchronous and single-writer.  Every piece of
+durable state goes through the blackboard; the planner and executor rebuild
+their context from the blackboard on every call.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from ..redaction import decode_preview
+from ..blackboard.store import Blackboard
+from ..contracts import (
+    ActionStatus,
+    Assessment,
+    BudgetState,
+    CandidateStatus,
+    ChallengeProgress,
+    Claim,
+    ClaimStatus,
+    ClaimStrength,
+    FailureClass,
+    ObservationOutcome,
+    ObservationSource,
+    Run,
+    RunStatus,
+    SnapshotLimits,
+    SubmissionReceipt,
+    SubmissionStatus,
+    TaskDecision,
+    TaskOutcome,
+    TaskRecord,
+    ToolCall,
+    ToolResult,
+    ToolResultStatus,
+    ToolSpec,
+)
+from ..errors import (
+    ArtifactAccessError,
+    BudgetExhausted,
+    ConfigError,
+    ModelError,
+    ModelFormatError,
+    ModelIncompatible,
+    PlatformError,
+)
+from ..ids import new_id
+from ..jsonutil import canonical_json, sha256_hex
+from ..redaction import redact_text, redact_url, truncate_for_prompt
+from ..timeutil import utc_now
+from ..tool_context import ToolContext
+from ..cookies import OriginCookieJar
+from .state import is_complete, new_flags_this_run
+
+
+@dataclass
+class RunOutcome:
+    run_id: str
+    status: str
+    reason: str
+    accepted_new_flags: int = 0
+    tool_calls: int = 0
+
+
+@dataclass
+class RunnerDeps:
+    blackboard: Blackboard
+    catalog: Any
+    models: Any
+    platform: Any | None
+    pm: Any
+    executor: Any
+    prechecker: Any
+    assessor: Any
+    extractor: Any
+    submitter: Any | None
+    memory: Any
+    config: Any
+    clock: Any
+    cleanup: Callable[[], None] | None = None
+    success_criteria: Any | None = None
+
+
+class ScopedArtifactReader:
+    def __init__(self, board: Blackboard, run_id: str, allowed_external_ids: set[str]):
+        self.board = board
+        self.run_id = run_id
+        self.allowed = allowed_external_ids
+
+    def get_ref(self, artifact_id: str):
+        ref = self.board.get_artifact_ref(artifact_id)
+        if ref.run_id != self.run_id and artifact_id not in self.allowed:
+            raise ArtifactAccessError("artifact belongs to another run and was not carried over")
+        return ref
+
+    def read(self, artifact_id: str, offset_bytes: int = 0, limit_bytes: int = 65536) -> bytes:
+        self.get_ref(artifact_id)
+        return self.board.read_artifact(
+            artifact_id,
+            run_id=self.run_id,
+            offset_bytes=offset_bytes,
+            limit_bytes=limit_bytes,
+            allowed_external_ids=self.allowed,
+        )
+
+    def preview(self, artifact_id: str, max_bytes: int = 1024) -> str:
+        self.get_ref(artifact_id)
+        return self.board.artifacts.preview(
+            artifact_id,
+            run_id=self.run_id,
+            max_bytes=max_bytes,
+            allowed_external_ids=self.allowed,
+        )
+
+
+class ScopedArtifactSink:
+    def __init__(self, board: Blackboard, run_id: str, instance_id: str):
+        self.board = board
+        self.run_id = run_id
+        self.instance_id = instance_id
+
+    def put_chunks(self, chunks, **kwargs):
+        kwargs["run_id"] = self.run_id
+        kwargs["instance_id"] = self.instance_id
+        return self.board.artifacts.put_chunks(chunks, **kwargs)
+
+
+class ObservationSinkImpl:
+    def __init__(self, deps: RunnerDeps, run: Run, task: TaskRecord,
+                 decision: TaskDecision, evidence_signatures: set[str],
+                 cookie_jar: OriginCookieJar | None = None):
+        self.deps = deps
+        self.board = deps.blackboard
+        self.run = run
+        self.task = task
+        self.decision = decision
+        self.target = run.target
+        self.tool_calls = 0
+        self.new_evidence = 0
+        self.accepted_new_flags = 0
+        self.stop = False
+        self.action_contexts: dict[str, dict[str, Any]] = {}
+        self.last_context: dict[str, Any] | None = None
+        self.recent_signatures: dict[str, tuple[int, int]] = {}
+        self.evidence_signatures = evidence_signatures
+        self.cookie_jar = cookie_jar or OriginCookieJar()
+        self.started = time.monotonic()
+
+    def budget_state(self) -> BudgetState:
+        return self.board.budget_state(self.run.run_id)
+
+    def should_stop(self) -> bool:
+        if self.stop:
+            return True
+        if self.board.stop_requested(self.run.run_id) or self.board.pause_requested(
+            self.run.run_id
+        ):
+            return True
+        return self.budget_state().exhausted
+
+    # ------------------------------------------------------------------
+    def execute(self, task: TaskRecord, call: ToolCall, spec: ToolSpec) -> ObservationOutcome:
+        if self.board.stop_requested(self.run.run_id) or self.board.pause_requested(
+            self.run.run_id
+        ):
+            return self._rejected(
+                call, "control_requested", "stop/pause requested before tool execution"
+            )
+        budget = self.budget_state()
+        if budget.exhausted:
+            self.stop = True
+            raise BudgetExhausted(budget.exhausted_reason or "budget exhausted")
+        elapsed = time.monotonic() - self.started
+        if self.tool_calls >= int(self.decision.max_tool_calls or 0) or elapsed >= float(
+            self.decision.max_seconds or 0
+        ):
+            self.stop = True
+            raise BudgetExhausted("task budget exhausted")
+
+        previous = self.recent_signatures.get(call.idempotency_key)
+        if (
+            previous is not None
+            and previous[0] >= int(self.deps.config.max_repeated_action)
+            and previous[1] == self.new_evidence
+        ):
+            return self._rejected(
+                call, "repeated_action",
+                "identical tool call produced no new evidence; change the hypothesis or arguments",
+            )
+
+        precheck = self.deps.prechecker.precheck_call(call, spec, task, self.run, budget)
+        if not precheck.allowed:
+            self.board.append_event(
+                self.run.run_id,
+                "action_rejected",
+                {
+                    "action_id": call.action_id,
+                    "tool_id": call.tool_id,
+                    "reason_code": precheck.reason_code,
+                    "reason": precheck.reason,
+                },
+            )
+            return self._rejected(call, precheck.reason_code, precheck.reason)
+
+        self.board.reserve_action(task, call, budget)
+        self.board.start_action(call.action_id)
+        reader = ScopedArtifactReader(
+            self.board, self.run.run_id, set(self.run.carryover_refs)
+        )
+        sink = ScopedArtifactSink(self.board, self.run.run_id, self.run.instance_id)
+        ctx = ToolContext(
+            run_id=self.run.run_id,
+            instance_id=self.run.instance_id,
+            scope=self.run.scope,
+            scope_checker=self.deps.prechecker.scope_checker,
+            artifact_sink=sink,
+            artifact_reader=reader,
+            logger=logging.getLogger("ctf_agent.tool"),
+            cancel_event=threading.Event(),
+            deadline_monotonic=time.monotonic() + float(call.timeout_seconds or spec.default_timeout_seconds),
+            cookie_jar=self.cookie_jar,
+            options={
+                "action_id": call.action_id,
+                "timeout_seconds": call.timeout_seconds or spec.default_timeout_seconds,
+                "enable_local_command": bool(self.deps.config.enable_local_command),
+                "local_command_allowlist": list(self.deps.config.local_command_allowlist),
+                "local_command_timeout_seconds": self.deps.config.local_command_timeout_seconds,
+                "state_dir": str(self.board.state_dir),
+                "workspace": str(self.board.state_dir / "runs" / self.run.run_id / "workspace"),
+            },
+        )
+        tool = self.deps.catalog.get(call.tool_id)
+        if tool is None:
+            result = self._error_result(call, spec, "unknown_tool", "tool disappeared from the catalog")
+        else:
+            try:
+                result = tool.execute(call.arguments, ctx)
+            except Exception as exc:
+                result = self._error_result(
+                    call, spec, "tool_exception", redact_text(str(exc))
+                )
+        result = result.model_copy(
+            update={
+                "action_id": call.action_id,
+                "tool_id": spec.tool_id,
+                "tool_version": spec.version,
+            }
+        )
+        assessment = self.deps.assessor.assess(self.run, call, spec, result)
+        failure = assessment.failure_class.value
+        if result.status in {
+            ToolResultStatus.TIMEOUT,
+            ToolResultStatus.OUTCOME_UNKNOWN,
+        } or bool(result.metadata.get("outcome_unknown")):
+            self.board.finish_action(
+                call.action_id, result, ActionStatus.OUTCOME_UNKNOWN, failure
+            )
+        else:
+            self.board.finish_action(call.action_id, result, ActionStatus.OBSERVED, failure)
+            self.board.finish_action(call.action_id, result, ActionStatus.ASSESSED, failure)
+
+        claims: list[Claim] = []
+        automatic = self.deps.assessor.automatic_claim(
+            self.run, task, call, spec, result, assessment
+        )
+        if automatic is not None:
+            stored = self.board.add_claim(automatic)
+            if (
+                stored.claim_id == automatic.claim_id
+                and automatic.status in {ClaimStatus.OBSERVED, ClaimStatus.VERIFIED}
+                and automatic.strength != ClaimStrength.NONE
+            ):
+                self._mark_evidence(f"claim|{automatic.claim_type}|{automatic.text}")
+            claims.append(stored)
+
+        raw_bytes = None
+        if result.artifact_refs:
+            try:
+                raw_bytes = self.board.read_artifact(
+                    result.artifact_refs[0].artifact_id,
+                    run_id=self.run.run_id,
+                    allowed_external_ids=set(self.run.carryover_refs),
+                )
+            except Exception:
+                raw_bytes = None
+        context = {
+            "call": call,
+            "spec": spec,
+            "result": result,
+            "assessment": assessment,
+            "raw_bytes": raw_bytes,
+        }
+        self.action_contexts[call.action_id] = context
+        self.last_context = context
+
+        candidates = []
+        receipts: list[SubmissionReceipt] = []
+        if assessment.flag_scan_eligible and result.artifact_refs:
+            tainted = self.board.tainted_hashes(self.run.run_id)
+            for ref in result.artifact_refs:
+                try:
+                    raw = self.board.read_artifact(
+                        ref.artifact_id,
+                        run_id=self.run.run_id,
+                        limit_bytes=ref.size_bytes,
+                        allowed_external_ids=set(self.run.carryover_refs),
+                    )
+                except Exception:
+                    continue
+                strong_origin = False
+                if ref.parent_artifact_id:
+                    try:
+                        parent = self.board.get_artifact_ref(ref.parent_artifact_id)
+                        strong_origin = (
+                            parent.observation_source == ObservationSource.TARGET_DIRECT
+                            and parent.raw_complete
+                        )
+                    except Exception:
+                        strong_origin = False
+                found = self.deps.extractor.extract(
+                    run=self.run,
+                    artifact=ref,
+                    raw_bytes=raw,
+                    source_class=ref.observation_source,
+                    tainted_hashes=tainted,
+                    strong_origin=strong_origin,
+                    strong_allowed=assessment.strength == ClaimStrength.STRONG,
+                )
+                for candidate in found:
+                    stored, changed = self.board.add_candidate_with_meta(candidate)
+                    candidates.append(stored)
+                    if changed:
+                        self._mark_evidence(f"candidate|{candidate.value_sha256}")
+                    if stored.status.value in {
+                        "echo_suppressed",
+                        "accepted",
+                        "rejected",
+                        "duplicate",
+                    }:
+                        continue
+                    if self.deps.submitter is None:
+                        continue
+                    if self.budget_state().submissions_remaining <= 0:
+                        self.stop = True
+                        break
+                    progress = self.board.get_progress(self.run.platform, self.run.challenge_id)
+                    receipt = self.deps.submitter.submit(self.run, stored, progress)
+                    receipts.append(receipt)
+                    if receipt.status in {
+                        SubmissionStatus.ACCEPTED,
+                        SubmissionStatus.DUPLICATE,
+                    }:
+                        self.accepted_new_flags += max(0, int(receipt.new_flag_count))
+                        self.stop = True
+                        updated = self.board.get_run(self.run.run_id)
+                        if updated.official_is_completed or (
+                            updated.official_flag_count > 0
+                            and updated.official_correct_flag_count >= updated.official_flag_count
+                        ):
+                            break
+                    elif (
+                        receipt.error_code == "progress_reconciled"
+                        and int(receipt.new_flag_count) > 0
+                    ):
+                        # Official progress rose but could not be attributed to
+                        # this candidate; return to the planner and re-read it.
+                        self.accepted_new_flags += int(receipt.new_flag_count)
+                        self.stop = True
+
+        self.tool_calls += 1
+        count = 1
+        if previous is not None and previous[1] == self.new_evidence:
+            count = previous[0] + 1
+        self.recent_signatures[call.idempotency_key] = (count, self.new_evidence)
+        return ObservationOutcome(
+            action_id=call.action_id,
+            result=result,
+            assessment=assessment,
+            claims=claims,
+            candidates=candidates,
+            receipts=receipts,
+            accepted_new_flags=max(0, self.accepted_new_flags),
+            stop_task=self.stop,
+            rejected_reason=None,
+        )
+
+    def record_claims(self, task: TaskRecord, drafts: list[dict[str, Any]]) -> list[Claim]:
+        created: list[Claim] = []
+        for draft in drafts:
+            action_id = draft.get("action_id")
+            context = self.action_contexts.get(str(action_id)) if action_id else None
+            if context is None:
+                # A model may quote an action id loosely.  Claims are still
+                # checked against the last raw observation; never trust the
+                # model's id without the artifact/quote checks below.
+                context = self.last_context
+            if context is None:
+                self.board.append_event(
+                    self.run.run_id,
+                    "claim_rejected",
+                    {"reason": "no matching action context", "draft": redact_text(canonical_json(draft))[:500]},
+                )
+                continue
+            tainted = self.board.tainted_hashes(self.run.run_id)
+            claim = self.deps.assessor.build_claim_from_draft(
+                run=self.run,
+                task=task,
+                call=context["call"],
+                result=context["result"],
+                assessment=context["assessment"],
+                draft=draft,
+                raw_bytes=context.get("raw_bytes"),
+                tainted_hashes=tainted,
+            )
+            stored = self.board.add_claim(claim)
+            if stored.claim_id == claim.claim_id:
+                self._mark_evidence(f"claim|{claim.claim_type}|{claim.text}")
+            created.append(stored)
+        return created
+
+    def _mark_evidence(self, signature: str) -> None:
+        if signature not in self.evidence_signatures:
+            self.evidence_signatures.add(signature)
+            self.new_evidence += 1
+
+    def _rejected(self, call: ToolCall, code: str, reason: str) -> ObservationOutcome:
+        result = ToolResult(
+            action_id=call.action_id,
+            tool_id=call.tool_id,
+            tool_version=call.tool_version,
+            status=ToolResultStatus.TOOL_ERROR,
+            started_at=utc_now(),
+            finished_at=utc_now(),
+            preview=f"policy denied: {reason}",
+            artifact_refs=[],
+            metadata={"policy_reason_code": code},
+            raw_complete=False,
+            error_code=f"policy_{code}",
+            error_message=reason,
+        )
+        assessment = Assessment(
+            observation_source=ObservationSource.MODEL_TEXT,
+            strength=ClaimStrength.NONE,
+            failure_class=FailureClass.SCOPE_REJECTED,
+            raw_complete=False,
+            notes=[reason],
+            flag_scan_eligible=False,
+        )
+        return ObservationOutcome(
+            action_id=call.action_id,
+            result=result,
+            assessment=assessment,
+            rejected_reason=f"{code}: {reason}",
+        )
+
+    def _error_result(self, call: ToolCall, spec: ToolSpec, code: str,
+                      message: str) -> ToolResult:
+        return ToolResult(
+            action_id=call.action_id,
+            tool_id=spec.tool_id,
+            tool_version=spec.version,
+            status=ToolResultStatus.OUTCOME_UNKNOWN,
+            started_at=utc_now(),
+            finished_at=utc_now(),
+            preview=f"tool error: {message}",
+            artifact_refs=[],
+            metadata={"outcome_unknown": True},
+            raw_complete=False,
+            error_code=code,
+            error_message=message,
+        )
+
+
+def _clamp_act_decision(decision: TaskDecision, run: Run,
+                        budget: BudgetState) -> tuple[TaskDecision, dict[str, Any] | None]:
+    """Clamp model-requested task limits to the code-enforced budget.
+
+    The planner states a cost ceiling; it does not get to raise the harness
+    cap.  Rejecting otherwise-valid decisions because the model wrote 10
+    instead of 8 wastes a decision and can stop a productive run.
+    """
+    if decision.kind.value != "act":
+        return decision, None
+    requested_calls = int(decision.max_tool_calls or 0)
+    cap_calls = min(
+        int(run.budget.max_tool_calls_per_task),
+        max(0, int(budget.tool_calls_remaining)),
+    )
+    requested_seconds = int(decision.max_seconds or 0)
+    cap_seconds = max(1, int(budget.wall_seconds_remaining))
+    changes: dict[str, Any] = {}
+    applied_calls = requested_calls
+    applied_seconds = requested_seconds
+    if cap_calls > 0 and requested_calls > cap_calls:
+        applied_calls = cap_calls
+        changes["max_tool_calls"] = {
+            "requested": requested_calls,
+            "applied": cap_calls,
+        }
+    if requested_seconds > cap_seconds:
+        applied_seconds = cap_seconds
+        changes["max_seconds"] = {
+            "requested": requested_seconds,
+            "applied": cap_seconds,
+        }
+    if not changes:
+        return decision, None
+    return (
+        decision.model_copy(
+            update={
+                "max_tool_calls": applied_calls,
+                "max_seconds": applied_seconds,
+            }
+        ),
+        changes,
+    )
+
+
+class Runner:
+    def __init__(self, deps: RunnerDeps, run_id: str):
+        self.deps = deps
+        self.run_id = run_id
+        self.board = deps.blackboard
+        self.tool_calls = 0
+        self.cookie_jar = OriginCookieJar()
+
+    def run(self) -> RunOutcome:
+        board = self.board
+        run = board.get_run(self.run_id)
+        # A terminal run is immutable: do not append recovery events or move
+        # artifacts beneath a finished result.
+        if run.status in {
+            RunStatus.COMPLETED,
+            RunStatus.EXHAUSTED,
+            RunStatus.FAILED,
+            RunStatus.STOPPED,
+        }:
+            return self._outcome(run, run.status.value, run.stop_reason or "terminal")
+        if run.status == RunStatus.PAUSED:
+            return self._outcome(run, "paused", "run is paused")
+        report = board.recover(self.run_id)
+        board.append_event(self.run_id, "run_recovered", report)
+        run = board.get_run(self.run_id)
+
+        if run.status == RunStatus.CREATED:
+            board.transition(self.run_id, RunStatus.RUNNING, "start")
+        elif run.status == RunStatus.BLOCKED:
+            board.transition(self.run_id, RunStatus.RUNNING, "resume-blocked")
+        run = board.get_run(self.run_id)
+
+        stagnation = dict(run.metadata.get("stagnation", {}))
+        evidence_signatures = set(stagnation.get("evidence_signatures", []))
+        criteria = self.deps.success_criteria
+        try:
+            self._reconcile_start(run)
+            if self.deps.submitter is not None:
+                for receipt in self.deps.submitter.reconcile_pending(
+                    board.get_run(self.run_id)
+                ):
+                    board.append_event(
+                        self.run_id,
+                        "submission_reconciled",
+                        {
+                            "submission_id": receipt.submission_id,
+                            "status": receipt.status.value,
+                            "new_flag_count": receipt.new_flag_count,
+                            "error_code": receipt.error_code,
+                        },
+                    )
+            self._recover_unprocessed_artifacts(board.get_run(self.run_id))
+            run = board.get_run(self.run_id)
+            if self._maybe_complete(run, criteria):
+                board.transition(self.run_id, RunStatus.COMPLETED, "completion_condition_at_start")
+                return self._outcome(board.get_run(self.run_id), "completed", "completion_condition")
+
+            while True:
+                run = board.get_run(self.run_id)
+                if run.status == RunStatus.PAUSED:
+                    return self._outcome(run, "paused", "run is paused")
+                if board.stop_requested(self.run_id):
+                    board.transition(self.run_id, RunStatus.STOPPED, "stop_requested")
+                    break
+                if board.pause_requested(self.run_id):
+                    board.transition(self.run_id, RunStatus.PAUSED, "pause_requested")
+                    return self._outcome(board.get_run(self.run_id), "paused", "pause_requested")
+
+                budget = board.budget_state(self.run_id)
+                if budget.exhausted:
+                    board.transition(self.run_id, RunStatus.EXHAUSTED, budget.exhausted_reason or "budget")
+                    break
+                if self._maybe_complete(run, criteria):
+                    board.transition(self.run_id, RunStatus.COMPLETED, "completion_condition")
+                    break
+
+                limits = SnapshotLimits(
+                    **self.deps.config.snapshot.model_dump(exclude={"schema_version"})
+                )
+                capabilities = self.deps.catalog.summaries(include_schema=False)
+                memory = [
+                    item.model_dump(mode="json")
+                    for item in self.deps.memory.search(run.goal, limit=5)
+                ]
+                snapshot = board.snapshot(self.run_id, limits, capabilities, memory)
+                decision = self.deps.pm.decide(snapshot, run, capabilities)
+                if decision.kind.value == "act":
+                    # Local read-only tools (current-run artifacts, local
+                    # wordlists, deterministic endpoint extraction) are safe
+                    # baseline capabilities; network capabilities still come
+                    # only from the planner's decision.
+                    auto_tools = [
+                        tool_id
+                        for tool_id in (
+                            "artifact.read",
+                            "js.extract_endpoints",
+                            "wordlist.read",
+                        )
+                        if self.deps.catalog.has(tool_id)
+                        and tool_id not in decision.allowed_capabilities
+                    ]
+                    if auto_tools:
+                        decision = decision.model_copy(
+                            update={
+                                "allowed_capabilities": [
+                                    *decision.allowed_capabilities,
+                                    *auto_tools,
+                                ]
+                            }
+                        )
+                decision, clamps = _clamp_act_decision(decision, run, budget)
+                if clamps:
+                    board.append_event(
+                        self.run_id, "decision_clamped", clamps
+                    )
+                board.append_event(
+                    self.run_id, "decision", decision.model_dump(mode="json")
+                )
+                precheck = self.deps.prechecker.precheck_decision(
+                    decision, run, budget, self.deps.catalog
+                )
+                if not precheck.allowed:
+                    board.append_event(
+                        self.run_id,
+                        "decision_rejected",
+                        {
+                            "kind": decision.kind.value,
+                            "reason_code": precheck.reason_code,
+                            "reason": precheck.reason,
+                        },
+                    )
+                    stagnation["rejections"] = int(stagnation.get("rejections", 0)) + 1
+                    self._persist_stagnation(stagnation, evidence_signatures)
+                    if stagnation["rejections"] >= self.deps.config.max_consecutive_rejections:
+                        board.transition(
+                            self.run_id, RunStatus.STOPPED, "too_many_decision_rejections"
+                        )
+                        break
+                    continue
+                stagnation["rejections"] = 0
+
+                if decision.kind.value == "finish":
+                    run = board.get_run(self.run_id)
+                    if self._maybe_complete(run, criteria):
+                        board.transition(self.run_id, RunStatus.COMPLETED, "finish_and_completion_condition")
+                    else:
+                        if (decision.proposed_outcome or "").lower() == "completed":
+                            board.append_event(
+                                self.run_id,
+                                "finish_unverified",
+                                {"reason": decision.reason or "", "proposed_outcome": decision.proposed_outcome},
+                            )
+                        board.transition(
+                            self.run_id, RunStatus.STOPPED, f"finish: {decision.reason or 'model stop'}"
+                        )
+                    break
+
+                if decision.kind.value == "inspect":
+                    self._handle_inspect(decision, stagnation)
+                    if int(stagnation.get("inspect_no_new", 0)) >= self.deps.config.max_inspect_without_new:
+                        board.transition(self.run_id, RunStatus.STOPPED, "inspect_no_progress")
+                        break
+                    self._persist_stagnation(stagnation, evidence_signatures)
+                    continue
+
+                hypothesis_hash = sha256_hex((decision.hypothesis or "").strip().lower())
+                if (
+                    stagnation.get("hypothesis_hash") == hypothesis_hash
+                    and int(stagnation.get("hypothesis_count", 0))
+                    >= self.deps.config.max_same_hypothesis
+                ):
+                    board.transition(self.run_id, RunStatus.STOPPED, "repeated_hypothesis")
+                    break
+
+                task_id = new_id("task")
+                task = board.create_task(run, decision, task_id)
+                sink = ObservationSinkImpl(
+                    self.deps,
+                    run,
+                    task,
+                    decision,
+                    evidence_signatures,
+                    cookie_jar=self.cookie_jar,
+                )
+                try:
+                    outcome = self.deps.executor.run_task(task, decision, sink, budget)
+                except BudgetExhausted:
+                    board.finish_task(task_id, "budget exhausted", "budget_exhausted")
+                    board.transition(self.run_id, RunStatus.EXHAUSTED, "budget_exhausted")
+                    break
+                except ModelFormatError:
+                    board.finish_task(task_id, "model format error", "model_format_error")
+                    board.transition(self.run_id, RunStatus.BLOCKED, "model_format_error")
+                    break
+                except ModelIncompatible as exc:
+                    board.finish_task(task_id, str(exc), "model_incompatible")
+                    board.append_event(
+                        self.run_id,
+                        "model_incompatible",
+                        {"error": redact_text(str(exc)), "details": exc.details},
+                    )
+                    board.transition(self.run_id, RunStatus.BLOCKED, "model_incompatible")
+                    break
+                except ModelError as exc:
+                    board.finish_task(task_id, str(exc), "model_error")
+                    board.append_event(
+                        self.run_id,
+                        "model_failure",
+                        {"error": redact_text(str(exc)), "details": exc.details},
+                    )
+                    board.transition(self.run_id, RunStatus.BLOCKED, "model_error")
+                    break
+                except PlatformError as exc:
+                    board.finish_task(task_id, str(exc), "platform_error")
+                    board.transition(self.run_id, RunStatus.BLOCKED, "platform_error")
+                    break
+                board.finish_task(task_id, outcome.summary, outcome.stop_reason)
+                self.tool_calls += sink.tool_calls
+                new_evidence = sink.new_evidence + sink.accepted_new_flags
+                if new_evidence > 0:
+                    stagnation["no_progress"] = 0
+                    stagnation["hypothesis_hash"] = None
+                    stagnation["hypothesis_count"] = 0
+                else:
+                    stagnation["no_progress"] = int(stagnation.get("no_progress", 0)) + 1
+                    if stagnation.get("hypothesis_hash") == hypothesis_hash:
+                        stagnation["hypothesis_count"] = int(
+                            stagnation.get("hypothesis_count", 0)
+                        ) + 1
+                    else:
+                        stagnation["hypothesis_hash"] = hypothesis_hash
+                        stagnation["hypothesis_count"] = 1
+                if outcome.model_format_error:
+                    board.transition(self.run_id, RunStatus.BLOCKED, "executor_model_format_error")
+                    break
+                self._persist_stagnation(stagnation, evidence_signatures)
+                if int(stagnation["no_progress"]) >= self.deps.config.max_no_progress_tasks:
+                    board.transition(self.run_id, RunStatus.STOPPED, "no_progress")
+                    break
+                run = board.get_run(self.run_id)
+                if self._maybe_complete(run, criteria):
+                    board.transition(self.run_id, RunStatus.COMPLETED, "completion_condition")
+                    break
+
+        except BudgetExhausted:
+            board.transition(self.run_id, RunStatus.EXHAUSTED, "budget_exhausted")
+        except ModelFormatError:
+            board.transition(self.run_id, RunStatus.BLOCKED, "model_format_error")
+        except ModelIncompatible as exc:
+            board.append_event(
+                self.run_id,
+                "model_incompatible",
+                {"error": redact_text(str(exc)), "details": exc.details},
+            )
+            board.transition(self.run_id, RunStatus.BLOCKED, "model_incompatible")
+        except ModelError as exc:
+            board.append_event(
+                self.run_id,
+                "model_failure",
+                {"error": redact_text(str(exc)), "details": exc.details},
+            )
+            board.transition(self.run_id, RunStatus.BLOCKED, "model_error")
+        except PlatformError:
+            board.transition(self.run_id, RunStatus.BLOCKED, "platform_error")
+        except Exception as exc:
+            board.append_event(
+                self.run_id, "run_failure", {"error": redact_text(str(exc))[:2000]}
+            )
+            board.transition(self.run_id, RunStatus.FAILED, "internal_error")
+        finally:
+            try:
+                final_status = board.get_run(self.run_id).status
+            except Exception:
+                final_status = RunStatus.FAILED
+            if (
+                self.deps.cleanup is not None
+                and final_status
+                in {RunStatus.COMPLETED, RunStatus.EXHAUSTED, RunStatus.STOPPED, RunStatus.FAILED}
+            ):
+                try:
+                    self.deps.cleanup()
+                except Exception as exc:
+                    try:
+                        board.append_event(
+                            self.run_id,
+                            "cleanup_failed",
+                            {"error": redact_text(str(exc))[:1000]},
+                        )
+                    except Exception:
+                        pass
+        run = board.get_run(self.run_id)
+        return self._outcome(run, run.status.value, run.stop_reason or "")
+
+    # ------------------------------------------------------------------
+    def _reconcile_start(self, run: Run) -> None:
+        platform = self.deps.platform
+        if platform is None or not run.platform:
+            return
+        challenges = platform.list_challenges()
+        found = next(
+            (item for item in challenges if item.challenge_id == run.challenge_id), None
+        )
+        if found is None:
+            raise PlatformError(
+                f"challenge not found on platform: {run.challenge_id}",
+                code="challenge_not_found",
+            )
+        self.board.update_progress(
+            self.run_id,
+            ChallengeProgress(
+                platform=run.platform,
+                challenge_id=run.challenge_id,
+                flag_count=found.flag_count,
+                correct_flag_count=found.correct_flag_count,
+                is_completed=found.is_completed,
+                container_status=found.container_status,
+                container_addr=found.container_addr,
+                raw=found.raw,
+            ),
+        )
+
+    def _recover_unprocessed_artifacts(self, run: Run) -> None:
+        """Rescan complete artifacts after a crash, including partially indexed ones.
+
+        Candidate dedupe makes rescanning safe even if only some candidates
+        were persisted before the previous process exited.
+        """
+        artifacts = self.board.list_artifacts(run.run_id, limit=None)
+        tainted = self.board.tainted_hashes(run.run_id)
+        new_candidates = 0
+        for row in artifacts:
+            try:
+                source = ObservationSource(row["observation_source"])
+            except ValueError:
+                continue
+            if source not in {
+                ObservationSource.TARGET_DIRECT,
+                ObservationSource.TARGET_SCRIPT,
+                ObservationSource.ARTIFACT,
+            }:
+                continue
+            if not bool(row["raw_complete"]) or bool(row["truncated"]):
+                continue
+            artifact_id = row["artifact_id"]
+            try:
+                ref = self.board.get_artifact_ref(artifact_id)
+                raw = self.board.read_artifact(
+                    artifact_id,
+                    run_id=run.run_id,
+                    limit_bytes=ref.size_bytes,
+                    allowed_external_ids=set(run.carryover_refs),
+                )
+            except Exception:
+                continue
+            strong_origin = False
+            if ref.parent_artifact_id:
+                try:
+                    parent = self.board.get_artifact_ref(ref.parent_artifact_id)
+                    strong_origin = (
+                        parent.observation_source == ObservationSource.TARGET_DIRECT
+                        and parent.raw_complete
+                    )
+                except Exception:
+                    strong_origin = False
+            # Recovery is a backstop for artifacts written before a crash.  It
+            # has no live Assessment, so it must not mint strong evidence;
+            # candidates remain submittable weak candidates for the platform.
+            found = self.deps.extractor.extract(
+                run=run,
+                artifact=ref,
+                raw_bytes=raw,
+                source_class=source,
+                tainted_hashes=tainted,
+                strong_origin=strong_origin,
+                strong_allowed=False,
+            )
+            for candidate in found:
+                _stored, changed = self.board.add_candidate_with_meta(candidate)
+                if changed:
+                    new_candidates += 1
+        if new_candidates:
+            self.board.append_event(
+                self.run_id,
+                "recovery_artifact_scan",
+                {"new_candidates": new_candidates},
+            )
+        if self.deps.submitter is None:
+            return
+        for candidate in self.board.list_candidates(run.run_id, limit=None):
+            if candidate.status != CandidateStatus.NEW:
+                continue
+            if candidate.source_class not in {
+                ObservationSource.TARGET_DIRECT,
+                ObservationSource.TARGET_SCRIPT,
+                ObservationSource.ARTIFACT,
+            }:
+                continue
+            if self.board.budget_state(run.run_id).submissions_remaining <= 0:
+                break
+            progress = self.board.get_progress(run.platform, run.challenge_id)
+            receipt = self.deps.submitter.submit(run, candidate, progress)
+            self.board.append_event(
+                self.run_id,
+                "recovery_submission",
+                {
+                    "candidate_id": candidate.candidate_id,
+                    "status": receipt.status.value,
+                    "new_flag_count": receipt.new_flag_count,
+                },
+            )
+            updated = self.board.get_run(run.run_id)
+            if updated.official_is_completed or (
+                updated.official_flag_count > 0
+                and updated.official_correct_flag_count >= updated.official_flag_count
+            ):
+                break
+
+    def _maybe_complete(self, run: Run, criteria: Any) -> bool:
+        claims = self.board.list_claims(
+            self.run_id,
+            statuses=[ClaimStatus.VERIFIED, ClaimStatus.OBSERVED],
+            limit=500,
+        )
+        return is_complete(run, claims, criteria)
+
+    def _handle_inspect(self, decision: TaskDecision, stagnation: dict[str, Any]) -> None:
+        self.board.append_event(
+            self.run_id,
+            "inspect_decision",
+            {
+                "artifact_refs": decision.artifact_refs,
+                "offset_bytes": decision.offset_bytes,
+                "limit_bytes": decision.limit_bytes,
+            },
+        )
+        seen = set(stagnation.get("inspect_seen", []))
+        new_ref = False
+        for artifact_id in decision.artifact_refs:
+            if artifact_id not in seen:
+                new_ref = True
+                seen.add(artifact_id)
+            try:
+                ref = self.board.get_artifact_ref(artifact_id)
+                raw = self.board.read_artifact(
+                    artifact_id,
+                    run_id=self.run_id,
+                    offset_bytes=decision.offset_bytes,
+                    limit_bytes=decision.limit_bytes,
+                    allowed_external_ids=set(self.board.get_run(self.run_id).carryover_refs),
+                )
+                content = decode_preview(raw, ref.media_type, decision.limit_bytes)
+            except Exception as exc:
+                content = f"<inspect failed: {redact_text(str(exc))}>"
+            self.board.append_event(
+                self.run_id,
+                "inspection_result",
+                {
+                    "artifact_id": artifact_id,
+                    "offset_bytes": decision.offset_bytes,
+                    "content": redact_text(content, redact_cookies=False)[:4096],
+                },
+            )
+        stagnation["inspect_seen"] = sorted(seen)[-50:]
+        if new_ref:
+            stagnation["inspect_no_new"] = 0
+        else:
+            stagnation["inspect_no_new"] = int(stagnation.get("inspect_no_new", 0)) + 1
+
+    def _persist_stagnation(self, stagnation: dict[str, Any],
+                            evidence_signatures: set[str]) -> None:
+        stagnation["evidence_signatures"] = sorted(evidence_signatures)[-500:]
+        self.board.update_run_metadata(self.run_id, stagnation=stagnation)
+
+    def _outcome(self, run: Run, status: str, reason: str) -> RunOutcome:
+        return RunOutcome(
+            run_id=run.run_id,
+            status=status,
+            reason=reason,
+            accepted_new_flags=new_flags_this_run(run),
+            tool_calls=self.tool_calls,
+        )

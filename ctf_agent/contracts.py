@@ -1,0 +1,874 @@
+"""Versioned data contracts shared by every module.
+
+The database stores the JSON form of these models.  Models are strict about
+unknown fields at module boundaries; the one exception is model-generated
+decisions, which are validated by the same contract after parsing.
+"""
+from __future__ import annotations
+
+import ipaddress
+from datetime import datetime
+from enum import Enum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .timeutil import utc_now
+
+
+SCHEMA_VERSION = 1
+
+
+class _Base(BaseModel):
+    model_config = ConfigDict(extra="forbid", use_enum_values=False)
+
+
+class DecisionKind(str, Enum):
+    ACT = "act"
+    INSPECT = "inspect"
+    FINISH = "finish"
+
+
+class RunStatus(str, Enum):
+    CREATED = "created"
+    RUNNING = "running"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    EXHAUSTED = "exhausted"
+    BLOCKED = "blocked"
+    FAILED = "failed"
+    STOPPED = "stopped"
+
+
+TERMINAL_RUN_STATUSES = {
+    RunStatus.COMPLETED,
+    RunStatus.EXHAUSTED,
+    RunStatus.BLOCKED,
+    RunStatus.FAILED,
+    RunStatus.STOPPED,
+}
+
+
+class ActionStatus(str, Enum):
+    PROPOSED = "proposed"
+    AUTHORIZED = "authorized"
+    RUNNING = "running"
+    OBSERVED = "observed"
+    ASSESSED = "assessed"
+    REJECTED = "rejected"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+class ObservationSource(str, Enum):
+    TARGET_DIRECT = "target_direct"
+    TARGET_SCRIPT = "target_script"
+    ARTIFACT = "artifact"
+    MODEL_TEXT = "model_text"
+    LOCAL_DERIVATION = "local_derivation"
+
+
+class ClaimStatus(str, Enum):
+    HYPOTHESIS = "hypothesis"
+    OBSERVED = "observed"
+    VERIFIED = "verified"
+    REFUTED = "refuted"
+    UNKNOWN = "unknown"
+
+
+class ClaimStrength(str, Enum):
+    NONE = "none"
+    WEAK = "weak"
+    STRONG = "strong"
+
+
+class CandidateStatus(str, Enum):
+    NEW = "new"
+    ECHO_SUPPRESSED = "echo_suppressed"
+    SUBMITTED = "submitted"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    DUPLICATE = "duplicate"
+    UNKNOWN = "unknown"
+
+
+class SubmissionStatus(str, Enum):
+    PENDING = "pending"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    DUPLICATE = "duplicate"
+    TRANSIENT_ERROR = "transient_error"
+    UNKNOWN = "unknown"
+
+
+class ToolResultStatus(str, Enum):
+    OK = "ok"
+    TOOL_ERROR = "tool_error"
+    TIMEOUT = "timeout"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+class FailureClass(str, Enum):
+    NONE = "none"
+    TOOL_ERROR = "tool_error"
+    TIMEOUT = "timeout"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+    SCOPE_REJECTED = "scope_rejected"
+    TARGET_NEGATIVE = "target_negative"
+    TARGET_SERVER_ERROR = "target_server_error"
+    INPUT_ECHO = "input_echo"
+    TRUNCATED_OUTPUT = "truncated_output"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    DNS_ERROR = "dns_error"
+    SANDBOX_UNAVAILABLE = "sandbox_unavailable"
+    MODEL_ERROR = "model_error"
+    PLATFORM_ERROR = "platform_error"
+
+
+class RiskLevel(str, Enum):
+    READ_ONLY = "read_only"
+    NETWORK = "network"
+    LOCAL_EXEC = "local_exec"
+    HIGH = "high"
+
+
+class SideEffectClass(str, Enum):
+    NONE = "none"
+    POTENTIAL = "potential"
+    EXTERNAL = "external"
+
+
+class ScopeCheck(str, Enum):
+    HTTP_URL = "http_url"
+    ARTIFACT_REF = "artifact_ref"
+    COMMAND_ARGV = "command_argv"
+    NONE = "none"
+
+
+# ---------------------------------------------------------------------------
+# Scope and budget
+# ---------------------------------------------------------------------------
+
+
+DEFAULT_DENY_CIDRS = [
+    "169.254.0.0/16",      # link-local; cloud metadata lives here
+    "fe80::/10",
+    "fd00:ec2::254/128",   # AWS IPv6 metadata
+    "100.100.100.200/32",  # Alibaba Cloud metadata
+]
+
+
+class Scope(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    scope_id: str
+    authorized: bool = False
+    authorization_note: str = ""
+    allowed_hosts: list[str] = Field(default_factory=list)
+    allowed_cidrs: list[str] = Field(default_factory=list)
+    allowed_ports: list[int] = Field(default_factory=list)
+    allowed_schemes: list[str] = Field(default_factory=lambda: ["http", "https"])
+    deny_hosts: list[str] = Field(default_factory=list)
+    deny_cidrs: list[str] = Field(default_factory=lambda: list(DEFAULT_DENY_CIDRS))
+    allow_insecure_tls: bool = False
+    allow_broad_cidrs: bool = False
+
+    @field_validator("allowed_hosts", "deny_hosts")
+    @classmethod
+    def _normalize_hosts(cls, values: list[str]) -> list[str]:
+        return [str(value).strip().lower().rstrip(".") for value in values if str(value).strip()]
+
+    @field_validator("allowed_cidrs", "deny_cidrs")
+    @classmethod
+    def _validate_cidrs(cls, values: list[str]) -> list[str]:
+        result: list[str] = []
+        for value in values:
+            text = str(value).strip()
+            if not text:
+                continue
+            network = ipaddress.ip_network(text, strict=False)
+            result.append(str(network))
+        return result
+
+    @field_validator("allowed_ports")
+    @classmethod
+    def _validate_ports(cls, values: list[int]) -> list[int]:
+        result = []
+        for value in values:
+            port = int(value)
+            if not 1 <= port <= 65535:
+                raise ValueError(f"port out of range: {port}")
+            result.append(port)
+        return sorted(set(result))
+
+    @field_validator("allowed_schemes")
+    @classmethod
+    def _validate_schemes(cls, values: list[str]) -> list[str]:
+        schemes = [str(value).strip().lower() for value in values if str(value).strip()]
+        if not schemes:
+            raise ValueError("allowed_schemes must not be empty")
+        invalid = set(schemes) - {"http", "https"}
+        if invalid:
+            raise ValueError(f"unsupported schemes: {sorted(invalid)}")
+        return schemes
+
+    @model_validator(mode="after")
+    def _validate_scope(self) -> "Scope":
+        if not self.authorized:
+            raise ValueError("scope.authorized must be true: explicit authorization is required")
+        if not self.allowed_hosts and not self.allowed_cidrs:
+            raise ValueError("scope must allow at least one host or CIDR")
+        if not self.allow_broad_cidrs:
+            for cidr in self.allowed_cidrs:
+                if ipaddress.ip_network(cidr).prefixlen == 0:
+                    raise ValueError(
+                        "0.0.0.0/0 or ::/0 requires allow_broad_cidrs=true"
+                    )
+        return self
+
+
+class Budget(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    max_wall_seconds: int
+    max_model_tokens: int
+    max_model_calls: int = 200
+    max_model_cost: float | None = None
+    max_tool_calls: int
+    max_tool_calls_per_task: int
+    max_submissions: int
+    max_inspect_decisions: int = 8
+    max_decisions: int = 50
+
+    @field_validator(
+        "max_wall_seconds",
+        "max_model_tokens",
+        "max_model_calls",
+        "max_tool_calls",
+        "max_tool_calls_per_task",
+        "max_submissions",
+        "max_inspect_decisions",
+        "max_decisions",
+    )
+    @classmethod
+    def _positive(cls, value: int) -> int:
+        if int(value) <= 0:
+            raise ValueError("budget limits must be positive")
+        return int(value)
+
+    @field_validator("max_model_cost")
+    @classmethod
+    def _cost_positive(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        if float(value) <= 0:
+            raise ValueError("max_model_cost must be positive when set")
+        return float(value)
+
+
+class BudgetState(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    wall_seconds_remaining: float
+    model_tokens_remaining: int
+    model_calls_remaining: int
+    model_cost_remaining: float | None = None
+    model_cost_known: bool = True
+    model_cost_budget_active: bool = False
+    tool_calls_remaining: int
+    submissions_remaining: int
+    inspect_decisions_remaining: int
+    decisions_remaining: int
+    exhausted_reason: str | None = None
+
+    @property
+    def exhausted(self) -> bool:
+        return self.exhausted_reason is not None
+
+
+# ---------------------------------------------------------------------------
+# Run, task and decision
+# ---------------------------------------------------------------------------
+
+
+class Run(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    run_id: str
+    challenge_id: str
+    instance_id: str
+    platform: str = ""
+    goal: str = Field(max_length=20000)
+    target: str | None = None
+    status: RunStatus = RunStatus.CREATED
+    scope: Scope
+    budget: Budget
+    baseline_correct_flag_count: int = 0
+    official_flag_count: int = 0
+    official_correct_flag_count: int = 0
+    official_is_completed: bool = False
+    carryover_run_id: str | None = None
+    carryover_refs: list[str] = Field(default_factory=list)
+    config_path: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+    started_at: datetime | None = None
+    paused_at: datetime | None = None
+    paused_seconds: float = 0.0
+    finished_at: datetime | None = None
+    stop_reason: str | None = None
+
+
+class TaskDecision(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    decision_id: str | None = None
+    kind: DecisionKind
+
+    # act
+    hypothesis: str | None = Field(default=None, max_length=4000)
+    objective: str | None = Field(default=None, max_length=2000)
+    expected_observation: str | None = Field(default=None, max_length=2000)
+    allowed_capabilities: list[str] = Field(default_factory=list)
+    target_scope_ref: str | None = None
+    max_tool_calls: int | None = None
+    max_seconds: int | None = None
+    stop_on: list[str] = Field(default_factory=list)
+
+    # inspect
+    artifact_refs: list[str] = Field(default_factory=list)
+    offset_bytes: int = 0
+    limit_bytes: int = 8192
+
+    # finish
+    reason: str | None = Field(default=None, max_length=4000)
+    proposed_outcome: str | None = None
+    evidence_refs: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _conditional_fields(self) -> "TaskDecision":
+        if self.kind == DecisionKind.ACT:
+            missing = [
+                name
+                for name in (
+                    "hypothesis",
+                    "objective",
+                    "expected_observation",
+                    "target_scope_ref",
+                    "max_tool_calls",
+                    "max_seconds",
+                )
+                if getattr(self, name) in (None, "")
+            ]
+            if missing:
+                raise ValueError(f"act decision missing: {', '.join(missing)}")
+            if not self.allowed_capabilities:
+                raise ValueError("act decision requires allowed_capabilities")
+            if int(self.max_tool_calls or 0) <= 0 or int(self.max_seconds or 0) <= 0:
+                raise ValueError("act decision limits must be positive")
+            forbidden = self.model_fields_set & {
+                "artifact_refs",
+                "offset_bytes",
+                "limit_bytes",
+                "reason",
+                "proposed_outcome",
+                "evidence_refs",
+            }
+            if forbidden:
+                raise ValueError(f"act decision declares inspect/finish fields: {sorted(forbidden)}")
+        elif self.kind == DecisionKind.INSPECT:
+            if not self.artifact_refs:
+                raise ValueError("inspect decision requires artifact_refs")
+            if self.offset_bytes < 0 or not 1 <= self.limit_bytes <= 65536:
+                raise ValueError("inspect byte range is invalid")
+            forbidden = self.model_fields_set & {
+                "hypothesis",
+                "objective",
+                "expected_observation",
+                "allowed_capabilities",
+                "target_scope_ref",
+                "max_tool_calls",
+                "max_seconds",
+                "stop_on",
+                "reason",
+                "proposed_outcome",
+                "evidence_refs",
+            }
+            if forbidden:
+                raise ValueError(f"inspect decision declares act/finish fields: {sorted(forbidden)}")
+        elif self.kind == DecisionKind.FINISH:
+            if not self.reason:
+                raise ValueError("finish decision requires reason")
+            forbidden = self.model_fields_set & {
+                "hypothesis",
+                "objective",
+                "expected_observation",
+                "allowed_capabilities",
+                "target_scope_ref",
+                "max_tool_calls",
+                "max_seconds",
+                "stop_on",
+                "artifact_refs",
+                "offset_bytes",
+                "limit_bytes",
+            }
+            if forbidden:
+                raise ValueError(f"finish decision declares act/inspect fields: {sorted(forbidden)}")
+        return self
+
+
+class TaskRecord(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    task_id: str
+    run_id: str
+    decision_id: str
+    decision: TaskDecision
+    status: str = "open"
+    summary: str | None = None
+    stop_reason: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    finished_at: datetime | None = None
+
+
+class TaskOutcome(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    task_id: str
+    summary: str = Field(max_length=4000)
+    stop_reason: str
+    accepted_new_flags: int = 0
+    tool_calls: int = 0
+    model_format_error: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+
+
+class RetryPolicy(_Base):
+    retryable: bool = False
+    max_retries: int = 0
+    idempotency_required: bool = True
+
+    @model_validator(mode="after")
+    def _validate(self) -> "RetryPolicy":
+        if self.max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        if self.retryable and self.max_retries <= 0:
+            raise ValueError("retryable tools require max_retries > 0")
+        return self
+
+
+class ToolSpec(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    tool_id: str
+    version: str = "1"
+    description: str
+    input_schema: dict[str, Any]
+    output_schema: dict[str, Any]
+    risk_level: RiskLevel
+    scope_tags: list[str] = Field(default_factory=list)
+    scope_check: ScopeCheck = ScopeCheck.NONE
+    evidence_class: ObservationSource
+    default_timeout_seconds: int = 20
+    max_output_bytes: int = 1_048_576
+    max_preview_bytes: int = 8192
+    side_effect_class: SideEffectClass = SideEffectClass.NONE
+    retry_policy: RetryPolicy = Field(default_factory=RetryPolicy)
+    requires_authorization: bool = True
+    sandbox_profile: str = "network-scoped"
+    contract_test_ref: str
+
+    @field_validator("tool_id")
+    @classmethod
+    def _tool_id(cls, value: str) -> str:
+        text = str(value).strip()
+        if not text or "/" in text or " " in text:
+            raise ValueError("tool_id must be a non-empty identifier")
+        return text
+
+    @model_validator(mode="after")
+    def _validate_limits(self) -> "ToolSpec":
+        if not self.input_schema or not self.output_schema:
+            raise ValueError("input_schema and output_schema must be non-empty")
+        if self.default_timeout_seconds <= 0:
+            raise ValueError("default_timeout_seconds must be positive")
+        if self.max_output_bytes <= 0:
+            raise ValueError("max_output_bytes must be positive")
+        if not 0 < self.max_preview_bytes <= self.max_output_bytes:
+            raise ValueError("max_preview_bytes must be in (0, max_output_bytes]")
+        if not self.scope_tags:
+            raise ValueError("scope_tags must not be empty")
+        return self
+
+
+class ToolCall(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    action_id: str
+    run_id: str
+    task_id: str
+    tool_id: str
+    tool_version: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str
+    timeout_seconds: int | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ArtifactRef(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    artifact_id: str
+    run_id: str
+    instance_id: str
+    relative_path: str
+    sha256: str
+    size_bytes: int
+    media_type: str
+    source_tool: str
+    source_action_id: str | None = None
+    observation_source: ObservationSource
+    collected_at: datetime = Field(default_factory=utc_now)
+    raw_complete: bool = True
+    truncated: bool = False
+    truncation_reason: str | None = None
+    parent_artifact_id: str | None = None
+
+
+class ToolResult(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    action_id: str
+    tool_id: str
+    tool_version: str
+    status: ToolResultStatus
+    started_at: datetime = Field(default_factory=utc_now)
+    finished_at: datetime = Field(default_factory=utc_now)
+    duration_ms: int = 0
+    preview: str = Field(default="", max_length=65536)
+    artifact_refs: list[ArtifactRef] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    raw_complete: bool = False
+    truncation_reason: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Claims, flag candidates and submissions
+# ---------------------------------------------------------------------------
+
+
+class Claim(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    claim_id: str
+    run_id: str
+    task_id: str | None = None
+    action_id: str | None = None
+    claim_type: str = "tool_observation"
+    text: str = Field(max_length=4000)
+    status: ClaimStatus = ClaimStatus.OBSERVED
+    observation_source: ObservationSource = ObservationSource.MODEL_TEXT
+    strength: ClaimStrength = ClaimStrength.NONE
+    evidence_refs: list[str] = Field(default_factory=list)
+    target_ref: str | None = None
+    verification_basis: str | None = None
+    quoted_value: str | None = Field(default=None, max_length=4096, repr=False)
+    claim_hash: str
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class FlagCandidate(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    candidate_id: str
+    run_id: str
+    challenge_id: str
+    instance_id: str
+    normalized_value: str = Field(repr=False)
+    value_sha256: str
+    raw_ref: str | None = None
+    offset_bytes: int = 0
+    length: int = 0
+    source_class: ObservationSource
+    strong: bool = False
+    action_id: str | None = None
+    evidence_ref: str | None = None
+    status: CandidateStatus = CandidateStatus.NEW
+    suppressed_reason: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class SubmissionReceipt(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    submission_id: str
+    run_id: str
+    candidate_id: str
+    platform: str
+    challenge_id: str
+    instance_id: str
+    status: SubmissionStatus
+    submitted_at: datetime = Field(default_factory=utc_now)
+    request_id: str | None = None
+    awarded: float = 0.0
+    cumulative_score: float | None = None
+    correct_flag_count: int | None = None
+    total_flag_count: int | None = None
+    matched_flag_index: int | None = None
+    official_correct_before: int = 0
+    new_flag_count: int = 0
+    raw_ref: str | None = None
+    raw_status_code: int | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+class SubmissionRow(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    submission_id: str
+    run_id: str
+    candidate_id: str | None = None
+    platform: str
+    challenge_id: str
+    instance_id: str
+    dedupe_key: str
+    status: SubmissionStatus = SubmissionStatus.PENDING
+    official_correct_before: int = 0
+    attempted_at: datetime | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class SubmitResponse(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    status: SubmissionStatus
+    correct: bool = False
+    awarded: float = 0.0
+    cumulative_score: float | None = None
+    correct_flag_count: int | None = None
+    total_flag_count: int | None = None
+    matched_flag_index: int | None = None
+    request_id: str | None = None
+    raw_status_code: int | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    transient: bool = False
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class ChallengeInfo(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    challenge_id: str
+    description: str = ""
+    difficulty: str = ""
+    level: int = 0
+    total_score: int = 0
+    flag_count: int = 0
+    correct_flag_count: int = 0
+    is_completed: bool = False
+    container_status: str = ""
+    container_addr: list[str] = Field(default_factory=list)
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class InstanceInfo(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    challenge_id: str
+    instance_id: str
+    container_addr: list[str] = Field(default_factory=list)
+    started_at: datetime = Field(default_factory=utc_now)
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class ChallengeProgress(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    platform: str
+    challenge_id: str
+    flag_count: int = 0
+    correct_flag_count: int = 0
+    is_completed: bool = False
+    container_status: str = ""
+    container_addr: list[str] = Field(default_factory=list)
+    updated_at: datetime = Field(default_factory=utc_now)
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Evidence assessment / policy / snapshot
+# ---------------------------------------------------------------------------
+
+
+class PolicyDecision(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    allowed: bool
+    reason_code: str = "ok"
+    reason: str = ""
+    limits: dict[str, Any] = Field(default_factory=dict)
+
+
+class Assessment(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    observation_source: ObservationSource
+    strength: ClaimStrength
+    failure_class: FailureClass = FailureClass.NONE
+    raw_complete: bool = False
+    target_status: int | None = None
+    notes: list[str] = Field(default_factory=list)
+    flag_scan_eligible: bool = False
+    echo_value_hashes: list[str] = Field(default_factory=list)
+
+
+class ObservationOutcome(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    action_id: str
+    result: ToolResult
+    assessment: Assessment
+    claims: list[Claim] = Field(default_factory=list)
+    candidates: list[FlagCandidate] = Field(default_factory=list)
+    receipts: list[SubmissionReceipt] = Field(default_factory=list)
+    accepted_new_flags: int = 0
+    stop_task: bool = False
+    rejected_reason: str | None = None
+
+
+class SnapshotLimits(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    max_verified_claims: int = 20
+    max_observed_claims: int = 20
+    max_events: int = 15
+    max_artifacts: int = 20
+    max_preview_bytes: int = 1024
+    max_chars: int = 24000
+
+
+class Snapshot(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    run: dict[str, Any]
+    goal: str
+    official: dict[str, Any]
+    budget: dict[str, Any]
+    facts: dict[str, Any]
+    artifacts: list[dict[str, Any]] = Field(default_factory=list)
+    recent_events: list[dict[str, Any]] = Field(default_factory=list)
+    capabilities: list[dict[str, Any]] = Field(default_factory=list)
+    memory: list[dict[str, Any]] = Field(default_factory=list)
+    candidates: list[dict[str, Any]] = Field(default_factory=list)
+    inspection_results: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class MemorySuggestion(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    summary: str
+    preconditions: str = ""
+    source: str = ""
+    validated: bool = False
+    not_applicable: str = ""
+
+
+class SuccessCriteria(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    required_claim_types: list[str] = Field(default_factory=list)
+    required_claim_patterns: list[str] = Field(default_factory=list)
+    require_verified: bool = True
+
+
+class ChallengeSpec(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    challenge_id: str
+    description: str = ""
+    goal: str = Field(max_length=20000)
+    target: str | None = None
+    instance_id: str | None = None
+    platform_challenge_code: str | None = None
+    flag_count: int | None = None
+    total_score: int = 0
+    success_criteria: SuccessCriteria | None = None
+
+
+# ---------------------------------------------------------------------------
+# Events and usage
+# ---------------------------------------------------------------------------
+
+
+class Event(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    event_id: int
+    run_id: str
+    seq: int
+    type: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class UsageTotals(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cost_estimate: float = 0.0
+    cost_known: bool = True
+    unknown_calls: int = 0
+
+
+class UsageReservation(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    usage_id: str
+    run_id: str
+    task_id: str | None = None
+    role: str
+    alias: str
+    provider: str
+    key_id: str = ""
+    estimated_prompt_tokens: int = 0
+
+
+class ModelResponse(_Base):
+    schema_version: Literal[1] = SCHEMA_VERSION
+    text: str
+    model_alias: str
+    provider: str
+    request_id: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    latency_ms: int = 0
+    cost_estimate: float | None = None
+    cost_known: bool = False
+    failover_from: str | None = None
+    attempts: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# State machines
+# ---------------------------------------------------------------------------
+
+
+RUN_TRANSITIONS: dict[RunStatus, set[RunStatus]] = {
+    RunStatus.CREATED: {RunStatus.RUNNING, RunStatus.BLOCKED, RunStatus.FAILED, RunStatus.STOPPED},
+    RunStatus.RUNNING: {
+        RunStatus.PAUSED,
+        RunStatus.COMPLETED,
+        RunStatus.EXHAUSTED,
+        RunStatus.BLOCKED,
+        RunStatus.FAILED,
+        RunStatus.STOPPED,
+    },
+    RunStatus.PAUSED: {RunStatus.RUNNING, RunStatus.STOPPED, RunStatus.FAILED},
+    RunStatus.COMPLETED: set(),
+    RunStatus.EXHAUSTED: set(),
+    RunStatus.BLOCKED: {RunStatus.RUNNING, RunStatus.STOPPED},
+    RunStatus.FAILED: set(),
+    RunStatus.STOPPED: set(),
+}
+
+
+ACTION_TRANSITIONS: dict[ActionStatus, set[ActionStatus]] = {
+    ActionStatus.PROPOSED: {ActionStatus.AUTHORIZED, ActionStatus.REJECTED},
+    ActionStatus.AUTHORIZED: {
+        ActionStatus.RUNNING,
+        ActionStatus.REJECTED,
+        ActionStatus.OUTCOME_UNKNOWN,
+    },
+    ActionStatus.RUNNING: {
+        ActionStatus.OBSERVED,
+        ActionStatus.OUTCOME_UNKNOWN,
+        ActionStatus.REJECTED,
+    },
+    ActionStatus.OBSERVED: {ActionStatus.ASSESSED, ActionStatus.OUTCOME_UNKNOWN},
+    ActionStatus.ASSESSED: set(),
+    ActionStatus.REJECTED: set(),
+    ActionStatus.OUTCOME_UNKNOWN: set(),
+}

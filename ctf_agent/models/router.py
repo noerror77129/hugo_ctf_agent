@@ -1,0 +1,302 @@
+"""Explicit, audited model routing.
+
+A role has an ordered chain.  The router may fail over only within that chain,
+only after compatibility checks, and every failover is visible in the returned
+attempt list and (optionally) the blackboard event sink.  There is no implicit
+fallback to another provider or model.
+"""
+from __future__ import annotations
+
+import os
+import time
+from typing import Any, Callable
+
+import httpx
+
+from ..config import ModelSpecConfig, ModelsConfig
+from ..contracts import ModelResponse, UsageReservation
+from ..errors import ModelError, ModelIncompatible
+from ..ids import new_id
+from ..jsonutil import sha256_hex
+from ..redaction import estimate_tokens
+from .client import ClientResponse, build_client
+from .usage import NullUsageStore, estimate_cost
+
+
+class ModelRouter:
+    def __init__(
+        self,
+        models: ModelsConfig,
+        usage_store: Any | None = None,
+        *,
+        sleeper: Callable[[float], None] = time.sleep,
+        transport_factory: Callable[[str], httpx.BaseTransport | None] | None = None,
+        event_sink: Callable[[str, str, dict[str, Any]], None] | None = None,
+        key_cooldown_seconds: float = 30.0,
+    ):
+        self.models = models
+        self.usage_store = usage_store or NullUsageStore()
+        self.sleeper = sleeper
+        self.transport_factory = transport_factory
+        self.event_sink = event_sink
+        self.key_cooldown_seconds = key_cooldown_seconds
+        self._clients: dict[str, Any] = {}
+        self._dead_keys: set[str] = set()
+        self._cooldown: dict[str, float] = {}
+
+    def _client(self, alias: str) -> Any:
+        if alias not in self._clients:
+            transport = self.transport_factory(alias) if self.transport_factory else None
+            self._clients[alias] = build_client(self.models.models[alias], transport=transport)
+        return self._clients[alias]
+
+    def complete(
+        self,
+        *,
+        role: str,
+        messages: list[dict[str, str]],
+        purpose: str,
+        run_id: str,
+        task_id: str | None = None,
+        json_mode: bool = True,
+        cost_budget_active: bool = False,
+        max_output_tokens: int | None = None,
+        timeout_seconds: float | None = None,
+    ) -> ModelResponse:
+        role_config = self.models.roles.get(role)
+        if role_config is None:
+            raise ModelIncompatible(f"no model chain configured for role: {role}")
+        prompt_text = "\n".join(str(item.get("content", "")) for item in messages)
+        prompt_estimate = max(1, estimate_tokens(prompt_text))
+        attempts: list[dict[str, Any]] = []
+        first_attempted: str | None = None
+        compatible_seen = False
+
+        for alias in role_config.chain:
+            spec = self.models.models[alias]
+            output_cap = min(
+                int(max_output_tokens or spec.max_output_tokens), spec.max_output_tokens
+            )
+            incompat = self._incompatible(
+                spec, role_config.required_capabilities, prompt_estimate,
+                output_cap, cost_budget_active,
+            )
+            if incompat:
+                attempts.append({"alias": alias, "status": "incompatible", "reason": incompat})
+                if self.event_sink:
+                    self.event_sink(
+                        run_id,
+                        "model_incompatible",
+                        {"alias": alias, "reason": incompat},
+                    )
+                continue
+            compatible_seen = True
+            first_attempted = first_attempted or alias
+            keys = self._keys(alias)
+            if not keys:
+                attempts.append({"alias": alias, "status": "missing_key"})
+                continue
+            for key in keys:
+                key_id = sha256_hex(key)[:12]
+                if key_id in self._dead_keys:
+                    attempts.append({"alias": alias, "key_id": key_id, "status": "key_dead"})
+                    continue
+                cooldown_until = self._cooldown.get(key_id, 0.0)
+                if cooldown_until > time.monotonic():
+                    attempts.append({"alias": alias, "key_id": key_id, "status": "key_cooldown"})
+                    continue
+                success = self._try_key(
+                    alias=alias,
+                    spec=spec,
+                    key=key,
+                    key_id=key_id,
+                    messages=messages,
+                    json_mode=json_mode,
+                    output_cap=output_cap,
+                    prompt_estimate=prompt_estimate,
+                    attempts=attempts,
+                    timeout_seconds=timeout_seconds,
+                    run_id=run_id,
+                    task_id=task_id,
+                    role=role,
+                )
+                if success is not None:
+                    response = success
+                    response.failover_from = (
+                        first_attempted if alias != first_attempted else None
+                    )
+                    response.attempts = attempts
+                    if response.failover_from and self.event_sink:
+                        self.event_sink(
+                            run_id,
+                            "model_failover",
+                            {
+                                "from": response.failover_from,
+                                "to": alias,
+                                "reason": "previous model failed or was incompatible",
+                            },
+                        )
+                    return response
+        if not compatible_seen:
+            raise ModelIncompatible(
+                f"no compatible model in role chain {role_config.chain}: "
+                f"{[attempt.get('reason') for attempt in attempts]}",
+                details={"attempts": attempts},
+            )
+        raise ModelError(
+            f"all models in role chain {role_config.chain} failed",
+            code="model_unavailable",
+            details={"attempts": attempts},
+        )
+
+    def _incompatible(
+        self,
+        spec: ModelSpecConfig,
+        required: list[str],
+        prompt_estimate: int,
+        output_cap: int,
+        cost_budget_active: bool,
+    ) -> str | None:
+        if prompt_estimate + output_cap > spec.context_window:
+            return "context_window"
+        if "structured_output" in required and not spec.supports_structured_output:
+            return "structured_output_unsupported"
+        if cost_budget_active and not spec.cost_known:
+            return "cost_unknown"
+        return None
+
+    def _keys(self, alias: str) -> list[str]:
+        spec = self.models.models[alias]
+        values = []
+        for name in spec.api_key_envs:
+            value = os.environ.get(name)
+            if value:
+                values.append(value)
+        return list(dict.fromkeys(values))
+
+    def _try_key(
+        self,
+        *,
+        alias: str,
+        spec: ModelSpecConfig,
+        key: str,
+        key_id: str,
+        messages: list[dict[str, str]],
+        json_mode: bool,
+        output_cap: int,
+        prompt_estimate: int,
+        attempts: list[dict[str, Any]],
+        timeout_seconds: float | None = None,
+        run_id: str = "",
+        task_id: str | None = None,
+        role: str = "",
+    ) -> ModelResponse | None:
+        client = self._client(alias)
+        for attempt in range(spec.max_retries + 1):
+            reservation = UsageReservation(
+                usage_id=new_id("usage"),
+                run_id=run_id,
+                task_id=task_id,
+                role=role,
+                alias=alias,
+                provider=spec.provider,
+                key_id=key_id,
+                estimated_prompt_tokens=prompt_estimate,
+            )
+            self.usage_store.reserve_usage(reservation)
+            response = client.complete(
+                api_key=key,
+                messages=messages,
+                json_mode=json_mode,
+                max_output_tokens=output_cap,
+                timeout_seconds=timeout_seconds,
+            )
+            attempts.append(
+                {
+                    "alias": alias,
+                    "key_id": key_id,
+                    "attempt": attempt + 1,
+                    "status": "ok" if response.ok else "error",
+                    "error": response.error_code,
+                    "http_status": response.status_code,
+                }
+            )
+            if response.ok:
+                usage_complete = (
+                    response.prompt_tokens is not None
+                    and response.completion_tokens is not None
+                )
+                prompt_tokens = (
+                    response.prompt_tokens
+                    if response.prompt_tokens is not None
+                    else prompt_estimate
+                )
+                completion_tokens = (
+                    response.completion_tokens
+                    if response.completion_tokens is not None
+                    else max(1, estimate_tokens(response.text))
+                )
+                cost, prices_known = estimate_cost(
+                    prompt_tokens,
+                    completion_tokens,
+                    spec.input_cost_per_1m,
+                    spec.output_cost_per_1m,
+                )
+                cost_known = prices_known and usage_complete
+                self.usage_store.finish_usage(
+                    reservation.usage_id,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_estimate=cost,
+                    cost_known=cost_known,
+                    state="reported",
+                    request_id=response.request_id,
+                    latency_ms=response.latency_ms,
+                )
+                return ModelResponse(
+                    text=response.text,
+                    model_alias=alias,
+                    provider=spec.provider,
+                    request_id=response.request_id,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    latency_ms=response.latency_ms,
+                    cost_estimate=cost,
+                    cost_known=cost_known,
+                )
+            if response.key_invalid:
+                self._dead_keys.add(key_id)
+                # Auth rejection happens before inference; record it as a
+                # known-zero-usage failure rather than an unknown charge.
+                self._finish_failure(
+                    reservation.usage_id, prompt_estimate, response, no_usage=True
+                )
+                return None
+            if response.rate_limited:
+                self._cooldown[key_id] = time.monotonic() + (
+                    response.retry_after or self.key_cooldown_seconds
+                )
+                self._finish_failure(
+                    reservation.usage_id, prompt_estimate, response, no_usage=True
+                )
+                return None
+            self._finish_failure(reservation.usage_id, prompt_estimate, response)
+            if response.retryable and attempt < spec.max_retries:
+                self.sleeper(min(2 ** attempt, 8.0))
+                continue
+            return None
+        return None
+
+    def _finish_failure(self, usage_id: str, prompt_estimate: int,
+                        response: ClientResponse, *, no_usage: bool = False) -> None:
+        self.usage_store.finish_usage(
+            usage_id,
+            prompt_tokens=0 if no_usage else prompt_estimate,
+            completion_tokens=0 if no_usage else None,
+            cost_estimate=0.0 if no_usage else None,
+            cost_known=no_usage,
+            state="failed",
+            request_id=response.request_id,
+            latency_ms=response.latency_ms,
+            error_code=response.error_code,
+        )

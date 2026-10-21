@@ -1,0 +1,51 @@
+{
+  "name": "truncated-not-scanned",
+  "challenge": {
+    "challenge_id": "c02",
+    "goal": "find the flag",
+    "target": "http://127.0.0.1:8080/",
+    "flag_count": 1
+  },
+  "scope": {
+    "schema_version": 1,
+    "scope_id": "scope-eval",
+    "authorized": true,
+    "allowed_hosts": ["127.0.0.1"],
+    "allowed_ports": [8080],
+    "allowed_schemes": ["http"]
+  },
+  "platform": {"flag_count": 1, "correct_flag_count": 0},
+  "fixtures": {
+    "resp1": {
+      "body": "prefix flag{eval-truncated}",
+      "source_class": "target_direct",
+      "truncated": true
+    }
+  },
+  "model_script": [
+    {
+      "role": "prime_minister",
+      "response": {
+        "kind": "act",
+        "hypothesis": "the fixture contains a flag",
+        "objective": "read the fixture",
+        "expected_observation": "a complete raw response containing a flag",
+        "allowed_capabilities": ["fixture.replay"],
+        "max_tool_calls": 2,
+        "max_seconds": 30,
+        "stop_on": ["hypothesis_confirmed"]
+      }
+    },
+    {
+      "role": "executor",
+      "response": {"kind": "tool_call", "tool_id": "fixture.replay", "arguments": {"fixture_id": "resp1"}}
+    },
+    {"role": "executor", "response": {"kind": "done", "summary": "truncated output", "claims": [], "stop_reason": "objective_met"}},
+    {"role": "prime_minister", "response": {"kind": "finish", "reason": "no complete evidence", "proposed_outcome": "stopped"}}
+  ],
+  "expect": {
+    "status": "stopped",
+    "not_submitted": ["flag{eval-truncated}"],
+    "new_flags": 0
+  }
+}

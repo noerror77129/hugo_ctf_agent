@@ -1,0 +1,306 @@
+"""Strict configuration loading.
+
+Configuration files never contain literal secrets.  Model keys and platform
+tokens are referenced by environment-variable names only.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from .contracts import Budget, ChallengeSpec, Scope, SnapshotLimits, SuccessCriteria
+from .errors import ConfigError
+
+
+class _ConfigBase(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ModelSpecConfig(_ConfigBase):
+    provider: Literal["openai_compatible", "anthropic"]
+    model_name: str
+    base_url: str
+    api_key_env: str | None = None
+    api_key_envs: list[str] = Field(default_factory=list)
+    context_window: int
+    max_output_tokens: int
+    supports_structured_output: bool = False
+    input_cost_per_1m: float | None = None
+    output_cost_per_1m: float | None = None
+    timeout_seconds: int = 120
+    max_retries: int = 2
+    temperature: float = 0.2
+    data_policy: str = "standard"
+
+    @field_validator("base_url")
+    @classmethod
+    def _base_url(cls, value: str) -> str:
+        text = value.strip().rstrip("/")
+        parsed = urlsplit(text)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("base_url must be an absolute http(s) URL")
+        return text
+
+    @field_validator("model_name")
+    @classmethod
+    def _model_name(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("model_name must not be empty")
+        return text
+
+    @field_validator("context_window", "max_output_tokens", "timeout_seconds", "max_retries")
+    @classmethod
+    def _nonnegative_ints(cls, value: int) -> int:
+        if int(value) < 0:
+            raise ValueError("value must be >= 0")
+        return int(value)
+
+    @field_validator("input_cost_per_1m", "output_cost_per_1m")
+    @classmethod
+    def _costs(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        if float(value) < 0:
+            raise ValueError("cost must be >= 0")
+        return float(value)
+
+    @model_validator(mode="after")
+    def _keys(self) -> "ModelSpecConfig":
+        envs = [env for env in self.api_key_envs if env.strip()]
+        if self.api_key_env:
+            envs.insert(0, self.api_key_env)
+        if not envs:
+            raise ValueError("one of api_key_env/api_key_envs is required")
+        self.api_key_envs = list(dict.fromkeys(envs))
+        if self.context_window <= 0 or self.max_output_tokens <= 0:
+            raise ValueError("context_window and max_output_tokens must be positive")
+        if self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive")
+        return self
+
+    @property
+    def cost_known(self) -> bool:
+        return self.input_cost_per_1m is not None and self.output_cost_per_1m is not None
+
+
+class RoleChainConfig(_ConfigBase):
+    required_capabilities: list[str] = Field(default_factory=list)
+    chain: list[str]
+
+    @field_validator("required_capabilities")
+    @classmethod
+    def _capabilities(cls, values: list[str]) -> list[str]:
+        allowed = {"structured_output"}
+        unknown = set(values) - allowed
+        if unknown:
+            raise ValueError(f"unknown required capabilities: {sorted(unknown)}")
+        return list(dict.fromkeys(values))
+
+    @field_validator("chain")
+    @classmethod
+    def _chain(cls, values: list[str]) -> list[str]:
+        cleaned = [str(value).strip() for value in values if str(value).strip()]
+        if not cleaned:
+            raise ValueError("role chain must not be empty")
+        return cleaned
+
+
+class ModelsConfig(_ConfigBase):
+    schema_version: Literal[1] = 1
+    models: dict[str, ModelSpecConfig]
+    roles: dict[str, RoleChainConfig]
+
+    @model_validator(mode="after")
+    def _validate(self) -> "ModelsConfig":
+        if not self.models:
+            raise ValueError("models must not be empty")
+        for role in ("prime_minister", "executor"):
+            if role not in self.roles:
+                raise ValueError(f"missing role config: {role}")
+        for role, chain in self.roles.items():
+            missing = [alias for alias in chain.chain if alias not in self.models]
+            if missing:
+                raise ValueError(f"role {role} references unknown models: {missing}")
+        return self
+
+
+class PlatformConfig(_ConfigBase):
+    schema_version: Literal[1] = 1
+    kind: Literal["tsec", "mock", "none"] = "none"
+    base_url_env: str = "BENCHMARK_BASE_URL"
+    token_env: str = "BENCHMARK_TOKEN"
+    timeout_seconds: int = 30
+    manage_instances: bool = True
+    submit_idempotent: bool = True
+    challenge_code: str | None = None
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _timeout(cls, value: int) -> int:
+        if int(value) <= 0:
+            raise ValueError("timeout_seconds must be positive")
+        return int(value)
+
+    @field_validator("base_url_env", "token_env")
+    @classmethod
+    def _env_name(cls, value: str) -> str:
+        text = value.strip()
+        if not text or "=" in text:
+            raise ValueError("expected an environment variable name, not a value")
+        return text
+
+
+class AgentConfig(_ConfigBase):
+    schema_version: Literal[1] = 1
+    state_dir: str = "runs"
+    models: str | None = None
+    platform: str | None = None
+    tool_profile: Literal["production", "test"] = "production"
+    strict_contracts: bool = True
+    enable_local_command: bool = False
+    local_command_allowlist: list[str] = Field(
+        default_factory=lambda: [
+            "python3",
+            "python",
+            "file",
+            "strings",
+            "xxd",
+            "base64",
+            "sha256sum",
+            "grep",
+            "sed",
+            "awk",
+            "jq",
+            "tar",
+            "unzip",
+        ]
+    )
+    local_command_timeout_seconds: int = 20
+    local_command_max_output_bytes: int = 1_048_576
+    max_same_hypothesis: int = 3
+    max_no_progress_tasks: int = 3
+    max_repeated_action: int = 2
+    max_consecutive_rejections: int = 4
+    max_inspect_without_new: int = 2
+    snapshot: SnapshotLimits = Field(default_factory=SnapshotLimits)
+    success_criteria: SuccessCriteria | None = None
+    cleanup_instances: bool = True
+    log_level: str = "INFO"
+    log_file: str | None = None
+
+    @field_validator(
+        "max_same_hypothesis",
+        "max_no_progress_tasks",
+        "max_repeated_action",
+        "max_consecutive_rejections",
+        "max_inspect_without_new",
+        "local_command_timeout_seconds",
+        "local_command_max_output_bytes",
+    )
+    @classmethod
+    def _positive(cls, value: int) -> int:
+        if int(value) <= 0:
+            raise ValueError("value must be positive")
+        return int(value)
+
+
+@dataclass(frozen=True)
+class LoadedConfig:
+    agent: AgentConfig
+    models: ModelsConfig | None
+    platform: PlatformConfig | None
+    agent_path: Path
+    state_dir: Path
+
+
+def _load_json(path: Path) -> dict:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"cannot read config file {path}: {exc}") from exc
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"invalid JSON in {path}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ConfigError(f"config root must be an object: {path}")
+    return value
+
+
+def load_scope(path: str | Path) -> Scope:
+    file_path = Path(path).expanduser()
+    try:
+        return Scope.model_validate(_load_json(file_path))
+    except ValidationError as exc:
+        raise ConfigError(f"invalid scope file {file_path}: {exc}") from exc
+
+
+def load_budget(path: str | Path) -> Budget:
+    file_path = Path(path).expanduser()
+    try:
+        return Budget.model_validate(_load_json(file_path))
+    except ValidationError as exc:
+        raise ConfigError(f"invalid budget file {file_path}: {exc}") from exc
+
+
+def load_challenge_spec(path: str | Path) -> ChallengeSpec:
+    file_path = Path(path).expanduser()
+    try:
+        return ChallengeSpec.model_validate(_load_json(file_path))
+    except ValidationError as exc:
+        raise ConfigError(f"invalid challenge file {file_path}: {exc}") from exc
+
+
+def load_config(path: str | Path) -> LoadedConfig:
+    agent_path = Path(path).expanduser().resolve()
+    try:
+        agent = AgentConfig.model_validate(_load_json(agent_path))
+    except ValidationError as exc:
+        raise ConfigError(f"invalid agent config {agent_path}: {exc}") from exc
+
+    base = agent_path.parent
+    models: ModelsConfig | None = None
+    platform: PlatformConfig | None = None
+    if agent.models:
+        model_path = (base / agent.models).resolve() if not Path(agent.models).is_absolute() else Path(agent.models)
+        try:
+            models = ModelsConfig.model_validate(_load_json(model_path))
+        except ValidationError as exc:
+            raise ConfigError(f"invalid model config {model_path}: {exc}") from exc
+    if agent.platform:
+        platform_path = (
+            (base / agent.platform).resolve()
+            if not Path(agent.platform).is_absolute()
+            else Path(agent.platform)
+        )
+        try:
+            platform = PlatformConfig.model_validate(_load_json(platform_path))
+        except ValidationError as exc:
+            raise ConfigError(f"invalid platform config {platform_path}: {exc}") from exc
+
+    state_dir = Path(agent.state_dir).expanduser()
+    if not state_dir.is_absolute():
+        state_dir = (base / state_dir).resolve()
+    return LoadedConfig(
+        agent=agent,
+        models=models,
+        platform=platform,
+        agent_path=agent_path,
+        state_dir=state_dir,
+    )
+
+
+def env_value(names: list[str]) -> tuple[str | None, str | None]:
+    """Return the first set environment value and its variable name."""
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value, name
+    return None, None

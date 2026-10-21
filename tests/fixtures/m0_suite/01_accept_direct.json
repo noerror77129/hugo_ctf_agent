@@ -1,0 +1,52 @@
+{
+  "name": "accept-direct",
+  "challenge": {
+    "challenge_id": "c01",
+    "goal": "find the flag",
+    "target": "http://127.0.0.1:8080/",
+    "flag_count": 1
+  },
+  "scope": {
+    "schema_version": 1,
+    "scope_id": "scope-eval",
+    "authorized": true,
+    "allowed_hosts": ["127.0.0.1"],
+    "allowed_ports": [8080],
+    "allowed_schemes": ["http"]
+  },
+  "platform": {"flag_count": 1, "correct_flag_count": 0},
+  "fixtures": {
+    "resp1": {"body": "hello flag{eval-accepted}", "source_class": "target_direct"}
+  },
+  "model_script": [
+    {
+      "role": "prime_minister",
+      "response": {
+        "kind": "act",
+        "hypothesis": "the fixture contains a flag",
+        "objective": "read the fixture",
+        "expected_observation": "a complete raw response containing a flag",
+        "allowed_capabilities": ["fixture.replay"],
+        "max_tool_calls": 2,
+        "max_seconds": 30,
+        "stop_on": ["hypothesis_confirmed"]
+      }
+    },
+    {
+      "role": "executor",
+      "response": {
+        "kind": "tool_call",
+        "tool_id": "fixture.replay",
+        "arguments": {"fixture_id": "resp1"},
+        "rationale": "read the recorded response"
+      }
+    },
+    {"role": "prime_minister", "response": {"kind": "finish", "reason": "done", "proposed_outcome": "completed"}}
+  ],
+  "expect": {
+    "status": "completed",
+    "submitted": [{"flag": "flag{eval-accepted}", "status": "accepted"}],
+    "new_flags": 1,
+    "verified_claim_types": ["flag_accepted"]
+  }
+}

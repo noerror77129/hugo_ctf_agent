@@ -1,0 +1,276 @@
+"""SQLite connection and schema for the authoritative blackboard."""
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    challenge_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    platform TEXT NOT NULL DEFAULT '',
+    goal TEXT NOT NULL,
+    target TEXT,
+    status TEXT NOT NULL,
+    scope_json TEXT NOT NULL,
+    budget_json TEXT NOT NULL,
+    baseline_correct_flag_count INTEGER NOT NULL DEFAULT 0,
+    official_flag_count INTEGER NOT NULL DEFAULT 0,
+    official_correct_flag_count INTEGER NOT NULL DEFAULT 0,
+    official_is_completed INTEGER NOT NULL DEFAULT 0,
+    carryover_run_id TEXT,
+    carryover_refs_json TEXT NOT NULL DEFAULT '[]',
+    config_path TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    paused_at TEXT,
+    paused_seconds REAL NOT NULL DEFAULT 0,
+    finished_at TEXT,
+    stop_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(run_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, seq);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    decision_id TEXT NOT NULL,
+    decision_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT,
+    stop_reason TEXT,
+    created_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS actions (
+    action_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+    tool_id TEXT NOT NULL,
+    tool_version TEXT NOT NULL,
+    arguments_json TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT,
+    failure_class TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_actions_run ON actions(run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_actions_task ON actions(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    media_type TEXT NOT NULL,
+    source_tool TEXT NOT NULL,
+    source_action_id TEXT,
+    observation_source TEXT NOT NULL,
+    parent_artifact_id TEXT,
+    raw_complete INTEGER NOT NULL,
+    truncated INTEGER NOT NULL,
+    truncation_reason TEXT,
+    collected_at TEXT NOT NULL,
+    tainted_values_json TEXT NOT NULL DEFAULT '[]',
+    UNIQUE(run_id, relative_path)
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id, collected_at);
+
+CREATE TABLE IF NOT EXISTS claims (
+    claim_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    task_id TEXT,
+    action_id TEXT,
+    claim_type TEXT NOT NULL,
+    text TEXT NOT NULL,
+    status TEXT NOT NULL,
+    observation_source TEXT NOT NULL,
+    strength TEXT NOT NULL,
+    evidence_refs_json TEXT NOT NULL,
+    target_ref TEXT,
+    verification_basis TEXT,
+    quoted_value TEXT,
+    claim_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(run_id, claim_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_claims_run ON claims(run_id, status);
+
+CREATE TABLE IF NOT EXISTS flag_candidates (
+    candidate_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    challenge_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    normalized_value TEXT NOT NULL,
+    value_sha256 TEXT NOT NULL,
+    raw_ref TEXT,
+    offset_bytes INTEGER NOT NULL,
+    length INTEGER NOT NULL,
+    source_class TEXT NOT NULL,
+    strong INTEGER NOT NULL,
+    action_id TEXT,
+    evidence_ref TEXT,
+    status TEXT NOT NULL,
+    suppressed_reason TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(run_id, normalized_value)
+);
+CREATE INDEX IF NOT EXISTS idx_candidates_run ON flag_candidates(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS submissions (
+    submission_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    candidate_id TEXT,
+    platform TEXT NOT NULL,
+    challenge_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    official_correct_before INTEGER NOT NULL DEFAULT 0,
+    new_flag_count INTEGER NOT NULL DEFAULT 0,
+    attempted_at TEXT,
+    submitted_at TEXT,
+    request_id TEXT,
+    awarded REAL,
+    cumulative_score REAL,
+    correct_flag_count INTEGER,
+    total_flag_count INTEGER,
+    matched_flag_index INTEGER,
+    raw_ref TEXT,
+    raw_status_code INTEGER,
+    error_code TEXT,
+    error_message TEXT,
+    receipt_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(platform, challenge_id, instance_id, dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS idx_submissions_run ON submissions(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS platform_progress (
+    platform TEXT NOT NULL,
+    challenge_id TEXT NOT NULL,
+    flag_count INTEGER NOT NULL DEFAULT 0,
+    correct_flag_count INTEGER NOT NULL DEFAULT 0,
+    is_completed INTEGER NOT NULL DEFAULT 0,
+    container_status TEXT,
+    addresses_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    raw_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY(platform, challenge_id)
+);
+
+CREATE TABLE IF NOT EXISTS usage (
+    usage_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    task_id TEXT,
+    role TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    key_id TEXT,
+    request_id TEXT,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    total_tokens INTEGER,
+    latency_ms INTEGER,
+    cost_estimate REAL,
+    cost_known INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL,
+    error_code TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_run ON usage(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS run_control (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+    pause_requested_at TEXT,
+    resume_requested_at TEXT,
+    stop_requested_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tainted_inputs (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    value_sha256 TEXT NOT NULL,
+    normalized_value TEXT NOT NULL,
+    first_action_id TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(run_id, value_sha256)
+);
+
+CREATE TABLE IF NOT EXISTS hints (
+    hint_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    challenge_id TEXT NOT NULL,
+    hint_sha256 TEXT,
+    cost_ratio REAL,
+    raw_ref TEXT,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+class Database:
+    def __init__(self, db_path: str | Path):
+        self.path = Path(db_path).expanduser()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.path.parent, 0o700)
+        except OSError:
+            pass
+        self.conn = sqlite3.connect(
+            self.path, isolation_level=None, check_same_thread=False
+        )
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.executescript(SCHEMA)
+        self.conn.execute("PRAGMA user_version=1")
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(str(self.path) + suffix)
+            if candidate.exists():
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.conn
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        else:
+            self.conn.execute("COMMIT")
+
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        except sqlite3.Error:
+            pass

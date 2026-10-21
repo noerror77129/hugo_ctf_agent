@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "state_dir": "../runs/benchmark",
+  "models": "models.deepseek-flash.json",
+  "platform": "platform.tsec.json",
+  "tool_profile": "production",
+  "strict_contracts": true,
+  "enable_local_command": false,
+  "local_command_allowlist": [
+    "python3",
+    "file",
+    "strings",
+    "xxd",
+    "base64",
+    "sha256sum",
+    "grep",
+    "sed",
+    "awk",
+    "jq",
+    "tar",
+    "unzip"
+  ],
+  "local_command_timeout_seconds": 20,
+  "local_command_max_output_bytes": 1048576,
+  "max_same_hypothesis": 3,
+  "max_no_progress_tasks": 5,
+  "max_repeated_action": 2,
+  "max_consecutive_rejections": 4,
+  "max_inspect_without_new": 2,
+  "snapshot": {
+    "schema_version": 1,
+    "max_verified_claims": 25,
+    "max_observed_claims": 25,
+    "max_events": 15,
+    "max_artifacts": 25,
+    "max_preview_bytes": 4096,
+    "max_chars": 40000
+  },
+  "success_criteria": null,
+  "cleanup_instances": true,
+  "log_level": "INFO",
+  "log_file": null
+}
