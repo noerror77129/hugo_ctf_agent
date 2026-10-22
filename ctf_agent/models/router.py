@@ -18,7 +18,7 @@ from ..contracts import ModelResponse, UsageReservation
 from ..errors import ModelError, ModelIncompatible
 from ..ids import new_id
 from ..jsonutil import sha256_hex
-from ..redaction import estimate_tokens
+from ..redaction import estimate_tokens, register_operator_secret
 from .client import ClientResponse, build_client
 from .usage import NullUsageStore, estimate_cost
 
@@ -171,6 +171,7 @@ class ModelRouter:
         for name in spec.api_key_envs:
             value = os.environ.get(name)
             if value:
+                register_operator_secret(value)
                 values.append(value)
         return list(dict.fromkeys(values))
 

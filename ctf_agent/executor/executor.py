@@ -22,13 +22,28 @@ from ..errors import BudgetExhausted
 from ..ids import new_id
 from ..jsonutil import canonical_json, parse_json_object, sha256_hex
 from ..redaction import redact_text, truncate_for_prompt
-from ..prompts import EXECUTOR_SYSTEM, executor_user_prompt
+from ..prompts import (
+    EXECUTOR_SYSTEM,
+    PROGRESS_AUDIT_SYSTEM,
+    audit_user_prompt,
+    executor_user_prompt,
+)
+
+
+# A model call that would be given less than this much task/wall time cannot
+# complete; treat it as task-budget exhaustion instead of a model failure.
+_MIN_MODEL_SECONDS = 3.0
+# Old project's model_error_retry_count was 2; keep two repair attempts so a
+# provider that occasionally emits malformed JSON (e.g. DeepSeek) does not
+# abort the whole run on one bad response.
+_MAX_FORMAT_REPAIRS = 2
 
 
 class LlmExecutor:
-    def __init__(self, models: Any, catalog: Any):
+    def __init__(self, models: Any, catalog: Any, config: Any | None = None):
         self.models = models
         self.catalog = catalog
+        self.config = config
 
     def run_task(self, task: TaskRecord, decision: TaskDecision,
                  sink: Any, budget: BudgetState) -> TaskOutcome:
@@ -49,6 +64,11 @@ class LlmExecutor:
         proposals = 0
         max_proposals = max(4, int(decision.max_tool_calls or 1) * 2 + 2)
         started = time.monotonic()
+        working_state: dict[str, Any] = {}
+        try:
+            working_state = sink.working_state()
+        except Exception:
+            working_state = {}
 
         while True:
             if sink.should_stop():
@@ -60,11 +80,16 @@ class LlmExecutor:
                 )
             elapsed = time.monotonic() - started
             remaining_seconds = float(decision.max_seconds or 0) - elapsed
+            budget_now = sink.budget_state()
             remaining_calls = min(
                 int(decision.max_tool_calls or 0) - calls,
-                sink.budget_state().tool_calls_remaining,
+                budget_now.tool_calls_remaining,
             )
-            if remaining_calls <= 0 or remaining_seconds <= 0:
+            if (
+                remaining_calls <= 0
+                or remaining_seconds < _MIN_MODEL_SECONDS
+                or budget_now.wall_seconds_remaining < _MIN_MODEL_SECONDS
+            ):
                 return TaskOutcome(
                     task_id=task.task_id,
                     summary="task budget exhausted",
@@ -72,6 +97,12 @@ class LlmExecutor:
                     tool_calls=calls,
                 )
 
+            # Refresh the derived view every turn: facts, frontier and locked
+            # families change as soon as the previous action lands.
+            try:
+                working_state = sink.working_state()
+            except Exception:
+                pass
             messages = [
                 {"role": "system", "content": EXECUTOR_SYSTEM},
                 {
@@ -84,52 +115,73 @@ class LlmExecutor:
                         remaining_seconds,
                         allowed_specs,
                         target=getattr(sink, "target", None),
+                        working_state=working_state,
                     ),
                 },
             ]
-            response = self.models.complete(
-                role="executor",
-                messages=messages,
-                purpose="tool_selection",
-                run_id=task.run_id,
-                task_id=task.task_id,
-                json_mode=True,
-                cost_budget_active=budget.model_cost_budget_active,
-                timeout_seconds=max(0.1, min(remaining_seconds, budget.wall_seconds_remaining)),
-            )
-            try:
-                action = self._parse_action(response.text)
-            except (ValueError, ValidationError) as first_error:
-                repaired = self.models.complete(
+            conversation = list(messages)
+            action: dict[str, Any] | None = None
+            response = None
+            for repair_index in range(_MAX_FORMAT_REPAIRS + 1):
+                live_wall = sink.budget_state().wall_seconds_remaining
+                timeout_seconds = max(
+                    0.1, min(remaining_seconds, live_wall)
+                )
+                if timeout_seconds < _MIN_MODEL_SECONDS:
+                    return TaskOutcome(
+                        task_id=task.task_id,
+                        summary="task budget exhausted before model call",
+                        stop_reason="budget_exhausted",
+                        tool_calls=calls,
+                    )
+                response = self.models.complete(
                     role="executor",
-                    messages=messages + [
+                    messages=conversation,
+                    purpose=(
+                        "tool_selection"
+                        if repair_index == 0
+                        else "tool_selection_repair"
+                    ),
+                    run_id=task.run_id,
+                    task_id=task.task_id,
+                    json_mode=True,
+                    cost_budget_active=budget.model_cost_budget_active,
+                    timeout_seconds=timeout_seconds,
+                )
+                try:
+                    action = self._parse_action(response.text)
+                    break
+                except (ValueError, ValidationError) as error:
+                    if repair_index >= _MAX_FORMAT_REPAIRS:
+                        return TaskOutcome(
+                            task_id=task.task_id,
+                            summary=(
+                                "executor output remained invalid after "
+                                f"{_MAX_FORMAT_REPAIRS} repairs"
+                            ),
+                            stop_reason="model_format_error",
+                            tool_calls=calls,
+                            model_format_error=True,
+                        )
+                    conversation = conversation + [
                         {"role": "assistant", "content": response.text},
                         {
                             "role": "user",
                             "content": (
                                 "上一个输出不是合法的单一 JSON 动作，错误如下：\n"
-                                f"{truncate_for_prompt(redact_text(str(first_error)), 1500)}\n"
+                                f"{truncate_for_prompt(redact_text(str(error)), 1500)}\n"
                                 "只输出一个 {\"kind\":\"tool_call\",...} 或 {\"kind\":\"done\",...} 对象。"
                             ),
                         },
-                    ],
-                    purpose="tool_selection_repair",
-                    run_id=task.run_id,
+                    ]
+            if action is None:
+                return TaskOutcome(
                     task_id=task.task_id,
-                    json_mode=True,
-                    cost_budget_active=budget.model_cost_budget_active,
-                    timeout_seconds=max(0.1, min(remaining_seconds, budget.wall_seconds_remaining)),
+                    summary="executor produced no parseable action",
+                    stop_reason="model_format_error",
+                    tool_calls=calls,
+                    model_format_error=True,
                 )
-                try:
-                    action = self._parse_action(repaired.text)
-                except (ValueError, ValidationError) as second_error:
-                    return TaskOutcome(
-                        task_id=task.task_id,
-                        summary="executor output remained invalid after one repair",
-                        stop_reason="model_format_error",
-                        tool_calls=calls,
-                        model_format_error=True,
-                    )
 
             kind = action["kind"]
             if kind == "done":
@@ -137,11 +189,23 @@ class LlmExecutor:
                 drafts = action.get("claims") or []
                 if isinstance(drafts, list):
                     sink.record_claims(task, [item for item in drafts if isinstance(item, dict)])
+                fact_drafts = action.get("facts") or []
+                if not isinstance(fact_drafts, list):
+                    fact_drafts = []
+                deviations = action.get("deviations") or []
+                if not isinstance(deviations, list):
+                    deviations = []
                 return TaskOutcome(
                     task_id=task.task_id,
                     summary=(summary or "executor finished the task")[:4000],
                     stop_reason=str(action.get("stop_reason") or "objective_met"),
                     tool_calls=calls,
+                    fact_drafts=[
+                        item for item in fact_drafts if isinstance(item, dict)
+                    ][:10],
+                    deviations=[
+                        item for item in deviations if isinstance(item, dict)
+                    ][:10],
                 )
 
             proposals += 1
@@ -206,6 +270,90 @@ class LlmExecutor:
                     accepted_new_flags=outcome.accepted_new_flags,
                     tool_calls=calls,
                 )
+            audit = self._audit_progress(
+                task, decision, history, sink, budget_now, remaining_seconds, calls
+            )
+            if audit is not None:
+                verdict, reason = audit
+                if verdict in {"refocus", "blocked", "completed"}:
+                    return TaskOutcome(
+                        task_id=task.task_id,
+                        summary=f"progress audit {verdict}: {reason}"[:4000],
+                        stop_reason=f"progress_audit_{verdict}",
+                        tool_calls=calls,
+                    )
+                history.append(
+                    {"kind": "progress_audit", "decision": verdict, "reason": reason}
+                )
+
+    def _role_configured(self, role: str) -> bool:
+        models_config = getattr(self.models, "models", None)
+        roles = getattr(models_config, "roles", None)
+        if isinstance(roles, dict):
+            return role in roles
+        roles = getattr(self.models, "roles", None)
+        if isinstance(roles, (dict, list, set, tuple)):
+            return role in roles
+        return False
+
+    def _audit_progress(
+        self,
+        task: TaskRecord,
+        decision: TaskDecision,
+        history: list[dict[str, Any]],
+        sink: Any,
+        budget_now: BudgetState,
+        remaining_seconds: float,
+        calls: int,
+    ) -> tuple[str, str] | None:
+        """Independent progress check every N executed calls.
+
+        Failure to audit is non-fatal: the deterministic family breaker and the
+        observation-based progress accounting still apply.
+        """
+        interval = int(
+            getattr(self.config, "progress_audit_every_steps", 0) or 0
+        )
+        if interval <= 0 or calls % interval != 0:
+            return None
+        if not self._role_configured("auditor"):
+            return None
+        available = min(
+            float(remaining_seconds), float(budget_now.wall_seconds_remaining)
+        )
+        if available < _MIN_MODEL_SECONDS + 5:
+            return None
+        try:
+            working_state = sink.working_state()
+        except Exception:
+            working_state = {}
+        try:
+            response = self.models.complete(
+                role="auditor",
+                messages=[
+                    {"role": "system", "content": PROGRESS_AUDIT_SYSTEM},
+                    {
+                        "role": "user",
+                        "content": audit_user_prompt(
+                            task, decision, history, working_state
+                        ),
+                    },
+                ],
+                purpose="progress_audit",
+                run_id=task.run_id,
+                task_id=task.task_id,
+                json_mode=True,
+                cost_budget_active=budget_now.model_cost_budget_active,
+                timeout_seconds=max(0.1, available),
+            )
+            payload = parse_json_object(response.text)
+        except Exception:
+            return None
+        verdict = str(payload.get("decision") or "").strip().lower()
+        if verdict not in {"continue", "refocus", "completed", "blocked"}:
+            return None
+        reason = str(payload.get("reason") or "").strip()[:600]
+        return verdict, reason
 
     def _history_entry(self, outcome: Any, call: ToolCall) -> dict[str, Any]:
         result = outcome.result
@@ -224,7 +372,15 @@ class LlmExecutor:
             "observation_source": assessment.observation_source.value,
             "strength": assessment.strength.value,
             "raw_complete": assessment.raw_complete,
+            "truncation_reason": result.truncation_reason,
+            "final_url": result.metadata.get("final_url"),
+            "redirects": (result.metadata.get("redirects") or [])[-5:],
+            "bytes_read": result.metadata.get("bytes_read"),
+            "body_sha256": result.metadata.get("body_sha256"),
             "artifact_refs": [ref.artifact_id for ref in result.artifact_refs],
+            "artifact_sizes": {
+                ref.artifact_id: ref.size_bytes for ref in result.artifact_refs
+            },
             "cookies": result.metadata.get("cookies"),
             "preview": truncate_for_prompt(redact_text(result.preview), 2500),
             "candidates": [

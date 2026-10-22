@@ -11,8 +11,8 @@
       "supports_structured_output": true,
       "input_cost_per_1m": null,
       "output_cost_per_1m": null,
-      "timeout_seconds": 90,
-      "max_retries": 2,
+      "timeout_seconds": 240,
+      "max_retries": 1,
       "temperature": 0.2,
       "data_policy": "benchmark-authorized"
     },
@@ -38,6 +38,10 @@
       "chain": ["glm-5.3", "deepseek-flash-backup"]
     },
     "executor": {
+      "required_capabilities": ["structured_output"],
+      "chain": ["glm-5.3", "deepseek-flash-backup"]
+    },
+    "auditor": {
       "required_capabilities": ["structured_output"],
       "chain": ["glm-5.3", "deepseek-flash-backup"]
     }

@@ -17,7 +17,11 @@ from ctf_agent.contracts import (
     ClaimStrength,
     ObservationSource,
     RunStatus,
+    SnapshotLimits,
+    TaskDecision,
     ToolCall,
+    ToolResult,
+    ToolResultStatus,
 )
 from ctf_agent.ids import new_id
 from ctf_agent.jsonutil import sha256_hex
@@ -201,12 +205,251 @@ def test_taint_and_snapshot_redaction(board: Blackboard):
     )
     snapshot = board.snapshot(run.run_id)
     text = json.dumps(snapshot.model_dump(mode="json"), ensure_ascii=False)
-    assert "flag{secret-value}" not in text
-    assert "<redacted>" in text
-    # Target session cookies are model-facing evidence and must survive the
-    # snapshot; only flags/provider secrets are redacted there.
+    # This project runs against authorized labs: target flags/cookies are
+    # model-facing intelligence and must survive the snapshot.
+    assert "flag{secret-value}" in text
     assert "sid=abc" in text
     assert not snapshot.budget["exhausted_reason"]
+
+
+def test_working_state_derives_surface_credentials_and_session(board: Blackboard):
+    run = make_run(board)
+    decision = TaskDecision(
+        kind="act",
+        hypothesis="probe and register",
+        objective="find auth surface",
+        expected_observation="surface/contract",
+        allowed_capabilities=["http.probe_paths", "http.request"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=4,
+        max_seconds=30,
+    )
+    task = board.create_task(run, decision, "task-working-state")
+    budget = board.budget_state(run.run_id)
+
+    def add_action(action_id, tool_id, arguments, result):
+        call = ToolCall(
+            action_id=action_id,
+            run_id=run.run_id,
+            task_id=task.task_id,
+            tool_id=tool_id,
+            tool_version="1",
+            arguments=arguments,
+            idempotency_key=f"idem-{action_id}",
+        )
+        board.reserve_action(task, call, budget)
+        board.start_action(action_id)
+        board.finish_action(action_id, result, ActionStatus.OBSERVED, "none")
+
+    add_action(
+        "act-probe",
+        "http.probe_paths",
+        {"base_url": "http://target.test/", "paths": ["/api", "/missing"]},
+        ToolResult(
+            action_id="act-probe",
+            tool_id="http.probe_paths",
+            tool_version="1",
+            status=ToolResultStatus.OK,
+            preview="{}",
+            metadata={
+                "base_url": "http://target.test/",
+                "method": "GET",
+                "results": [
+                    {
+                        "path": "/api",
+                        "url": "http://target.test/api",
+                        "status": 401,
+                        "length": 42,
+                        "content_type": "application/json",
+                    },
+                    {
+                        "path": "/missing",
+                        "url": "http://target.test/missing",
+                        "status": 404,
+                        "length": 50,
+                    },
+                ],
+            },
+            raw_complete=True,
+        ),
+    )
+    add_action(
+        "act-register",
+        "http.request",
+        {
+            "method": "POST",
+            "url": "http://target.test/api.php",
+            "json": {
+                "action": "register",
+                "username": "probe-user",
+                "password": "probe-pass",
+            },
+            "headers": {"Content-Type": "application/json"},
+        },
+        ToolResult(
+            action_id="act-register",
+            tool_id="http.request",
+            tool_version="1",
+            status=ToolResultStatus.OK,
+            preview='{"success":true}',
+            metadata={
+                "method": "POST",
+                "url": "http://target.test/api.php",
+                "final_url": "http://target.test/api.php",
+                "status_code": 200,
+                "content_type": "application/json",
+                "bytes_read": 17,
+                "cookies": {"PHPSESSID": "session-1"},
+            },
+            raw_complete=True,
+        ),
+    )
+
+    state = board.working_state(run.run_id)
+    surface = {
+        (item.get("endpoint"), item.get("status"))
+        for item in state["known_surface"]
+    }
+    assert ("http://target.test/api", 401) in surface
+    credentials = state["working_credentials"][0]["credentials"]
+    values = {item["name"]: item["value"] for item in credentials}
+    assert values["username"] == "probe-user"
+    assert values["password"] == "probe-pass"
+    assert "password" in state["last_success_contract"]["field_names"]
+    assert state["session"]["cookies"]["PHPSESSID"] == "session-1"
+    assert any("401" in item or "authenticate" in item for item in state["next_candidates"])
+    assert state["dropped"]["actions_total"] == 2
+    assert state["last_task"]["hypothesis"] == "probe and register"
+
+
+def test_working_state_direction_state(board: Blackboard):
+    run = make_run(board)
+
+    def add_task(task_id: str, direction: str, stop_reason: str):
+        decision = TaskDecision(
+            kind="act",
+            direction=direction,
+            hypothesis=f"{direction} hypothesis",
+            objective="objective",
+            expected_observation="observation",
+            allowed_capabilities=["http.request"],
+            target_scope_ref=run.scope.scope_id,
+            max_tool_calls=1,
+            max_seconds=10,
+        )
+        board.create_task(run, decision, task_id)
+        board.finish_task(task_id, "summary", stop_reason)
+
+    add_task("task-dir-1", "auth", "budget_exhausted")
+    add_task("task-dir-2", "auth", "budget_exhausted")
+    add_task("task-dir-3", "recon", "objective_met")
+
+    state = board.working_state(run.run_id)
+    assert state["direction_state"]["auth"]["budget_exhausted_streak"] == 2
+    assert state["direction_state"]["recon"]["budget_exhausted_streak"] == 0
+    assert state["last_task"]["direction"] == "recon"
+
+
+def test_working_state_detects_static_fallbacks(board: Blackboard):
+    run = make_run(board)
+    decision = TaskDecision(
+        kind="act",
+        direction="recon",
+        hypothesis="static fallback",
+        objective="find distinct endpoints",
+        expected_observation="different bodies",
+        allowed_capabilities=["http.request"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=4,
+        max_seconds=30,
+    )
+    task = board.create_task(run, decision, "task-static")
+    budget = board.budget_state(run.run_id)
+
+    def add_action(action_id: str, url: str, body_sha256: str):
+        call = ToolCall(
+            action_id=action_id,
+            run_id=run.run_id,
+            task_id=task.task_id,
+            tool_id="http.request",
+            tool_version="1",
+            arguments={
+                "method": "GET",
+                "url": url,
+                "headers": {"User-Agent": "test-agent"},
+            },
+            idempotency_key=f"idem-{action_id}",
+        )
+        board.reserve_action(task, call, budget)
+        board.start_action(action_id)
+        board.finish_action(
+            action_id,
+            ToolResult(
+                action_id=action_id,
+                tool_id="http.request",
+                tool_version="1",
+                status=ToolResultStatus.OK,
+                preview="{}",
+                metadata={
+                    "method": "GET",
+                    "url": url,
+                    "final_url": url,
+                    "status_code": 200,
+                    "body_sha256": body_sha256,
+                },
+                raw_complete=True,
+            ),
+            ActionStatus.OBSERVED,
+            "none",
+        )
+
+    add_action("act-static-1", "http://target.test/login", "same-body")
+    add_action("act-static-2", "http://target.test/register", "same-body")
+    add_action("act-static-3", "http://target.test/unique", "other-body")
+
+    state = board.working_state(run.run_id)
+    assert state["static_fallbacks"]
+    group = state["static_fallbacks"][0]
+    assert group["status"] == 200
+    assert group["body_sha256"] == "same-body"
+    assert set(group["urls"]) == {
+        "http://target.test/login",
+        "http://target.test/register",
+    }
+    assert any("static fallback" in hint for hint in state["next_candidates"])
+    # User-Agent is not a credential, and a static 200 URL is not a success.
+    assert state["working_credentials"] == []
+    assert state["session"]["last_success"]["url"] == "http://target.test/unique"
+
+
+def test_snapshot_trimming_is_reported(board: Blackboard):
+    run = make_run(board)
+    for index in range(20):
+        board.add_claim(
+            Claim(
+                claim_id=new_id("claim"),
+                run_id=run.run_id,
+                claim_type="observed",
+                text=f"observation number {index} " + ("x" * 200),
+                status=ClaimStatus.OBSERVED,
+                observation_source=ObservationSource.TARGET_DIRECT,
+                strength=ClaimStrength.WEAK,
+                claim_hash=sha256_hex(f"claim-{index}"),
+            )
+        )
+        board.append_event(run.run_id, "test_event", {"index": index, "text": "y" * 100})
+    snapshot = board.snapshot(
+        run.run_id,
+        SnapshotLimits(
+            max_verified_claims=1,
+            max_observed_claims=1,
+            max_events=1,
+            max_artifacts=1,
+            max_preview_bytes=64,
+            max_chars=800,
+        ),
+    )
+    assert any("snapshot trimmed" in warning for warning in snapshot.warnings)
 
 
 def test_usage_and_budget_accounting(board: Blackboard):

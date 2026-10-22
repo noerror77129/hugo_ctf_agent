@@ -112,7 +112,16 @@ class JsEndpointTool(BaseTool):
             "endpoints": endpoints,
             "count": len(endpoints),
         }
-        preview = json.dumps(payload, ensure_ascii=False)[: self.spec().max_preview_bytes]
+        payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        preview = payload_bytes.decode("utf-8")[: self.spec().max_preview_bytes]
+        result_ref = self._write_artifact(
+            ctx,
+            payload_bytes,
+            media_type="application/json",
+            observation_source=ObservationSource.LOCAL_DERIVATION,
+            source_action_id=action_id or None,
+            max_output_bytes=self.spec().max_output_bytes,
+        )
         return ToolResult(
             action_id=action_id,
             tool_id=self.spec().tool_id,
@@ -122,7 +131,7 @@ class JsEndpointTool(BaseTool):
             finished_at=utc_now(),
             duration_ms=0,
             preview=preview,
-            artifact_refs=[],
+            artifact_refs=[result_ref],
             metadata=payload,
-            raw_complete=False,
+            raw_complete=result_ref.raw_complete,
         )

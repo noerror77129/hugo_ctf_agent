@@ -1,13 +1,15 @@
 """Redaction helpers for logs, snapshots, exports and error messages.
 
-The on-disk artifact store and the controlled SQLite database may retain raw
-values needed for platform submission.  Everything that can reach a model
-prompt, a log line, an export file, or an exception message passes through
-these helpers first.
+This project runs only against explicitly authorized lab/CTF targets.  Target
+data (responses, target passwords, target API keys, session cookies, flags) is
+intentionally preserved in prompts, logs and exports because it is the
+intelligence the agent needs.  Only *operator* secrets injected through the
+environment (benchmark token, model API keys) are redacted.
 """
 from __future__ import annotations
 
 import base64
+import os
 import re
 from typing import Any
 
@@ -17,6 +19,20 @@ from .jsonutil import canonical_json
 DEFAULT_FLAG_PATTERN = re.compile(
     r"(?P<prefix>DASCTF|XBEN|FLAG|flag|CTF|ctf)\{(?P<body>[^{}\r\n]{1,512})\}"
 )
+
+# Operator-side secrets.  These are never target data; leaking them would
+# expose the benchmark/platform or the model account.
+_OPERATOR_ENV_NAMES = {
+    "BENCHMARK_TOKEN",
+    "GLM_API_KEY",
+    "CTF_MODEL_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+}
+_OPERATOR_ENV_SUFFIXES = ("_API_KEY", "_ACCESS_KEY", "_SECRET", "_TOKEN")
+_MIN_OPERATOR_SECRET_LEN = 8
+_REGISTERED_OPERATOR_SECRETS: set[str] = set()
 
 _SENSITIVE_KEY = re.compile(
     r"(?i)(benchmark_token|authorization|api[_-]?key|access[_-]?token|"
@@ -44,69 +60,66 @@ def _is_sensitive_key(name: str) -> bool:
     return lowered in _SENSITIVE_EXACT or bool(_SENSITIVE_KEY.search(lowered))
 
 
-def redact_flags(text: str) -> str:
-    return DEFAULT_FLAG_PATTERN.sub(lambda m: f"{m.group('prefix')}{{<redacted>}}", text)
+def register_operator_secret(value: str) -> None:
+    """Register an operator secret obtained from config/env at runtime."""
+    text = str(value or "").strip()
+    if len(text) >= _MIN_OPERATOR_SECRET_LEN:
+        _REGISTERED_OPERATOR_SECRETS.add(text)
 
 
-def redact_text(text: str, *, redact_cookies: bool = True) -> str:
+def _operator_secret_values() -> list[str]:
+    values = set(_REGISTERED_OPERATOR_SECRETS)
+    for name, raw in os.environ.items():
+        upper = str(name).upper()
+        if upper in _OPERATOR_ENV_NAMES or upper.endswith(_OPERATOR_ENV_SUFFIXES):
+            text = str(raw or "").strip()
+            if len(text) >= _MIN_OPERATOR_SECRET_LEN:
+                values.add(text)
+    # Longest first so a secret that contains another is replaced as a unit.
+    return sorted(values, key=len, reverse=True)
+
+
+def redact_operator_secrets(text: str) -> str:
     if not text:
         return text
-    value = redact_flags(text)
-    # Header / key-value forms.  Keep the key, replace the value.
+    value = text
+    for secret in _operator_secret_values():
+        value = value.replace(secret, "<operator-secret-redacted>")
     value = re.sub(
         r"(?i)(BENCHMARK_TOKEN\s*[:=]\s*)([^\s,;\"']+)",
         r"\1<redacted>",
         value,
     )
-    value = re.sub(
-        r"(?i)(Authorization\s*[:=]\s*)([^\r\n]+)",
-        r"\1<redacted>",
-        value,
-    )
-    sensitive = (
-        r"api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|"
-        r"password|passwd|session[_-]?id"
-    )
-    if redact_cookies:
-        sensitive += r"|cookie"
-    value = re.sub(
-        rf"(?i)((?:{sensitive})\s*[\"']?\s*[:=]\s*[\"']?)([^\s,;\"'}}\]]+)",
-        r"\1<redacted>",
-        value,
-    )
     return value
+
+
+def redact_flags(text: str) -> str:
+    """Optional helper for callers that explicitly want flag masking."""
+    return DEFAULT_FLAG_PATTERN.sub(lambda m: f"{m.group('prefix')}{{<redacted>}}", text)
+
+
+def redact_text(text: str, *, redact_cookies: bool = True) -> str:
+    """Redact operator secrets only.
+
+    ``redact_cookies`` is kept for API compatibility but is ignored: target
+    cookies/passwords/API keys/flags are preserved in this lab-only project.
+    """
+    return redact_operator_secrets(text)
 
 
 def redact_url(url: str) -> str:
-    """Redact URL userinfo and obvious secret query parameters."""
-    value = redact_text(url)
-    value = re.sub(r"(?i)(https?://)([^/@\s]+)@", r"\1<redacted>@", value)
-    value = re.sub(
-        r"(?i)([?&](?:token|key|secret|password|passwd|sig|signature)=)([^&#\s]+)",
-        r"\1<redacted>",
-        value,
-    )
-    return value
+    """Preserve target URL details; only operator secrets are masked."""
+    return redact_operator_secrets(url)
 
 
 def redact_obj(value: Any, *, redact_cookies: bool = True) -> Any:
+    """Recursively mask operator secrets; target data is preserved."""
     if isinstance(value, str):
-        return redact_text(value, redact_cookies=redact_cookies)
+        return redact_operator_secrets(value)
     if isinstance(value, dict):
-        result = {}
-        for key, item in value.items():
-            name = str(key)
-            if (
-                redact_cookies
-                and _is_sensitive_key(name)
-                and not isinstance(item, (dict, list, tuple))
-            ):
-                result[name] = "<redacted>"
-            else:
-                result[name] = redact_obj(item, redact_cookies=redact_cookies)
-        return result
+        return {name: redact_obj(item) for name, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [redact_obj(v, redact_cookies=redact_cookies) for v in value]
+        return [redact_obj(v) for v in value]
     return value
 
 
@@ -153,10 +166,9 @@ def decode_preview(data: bytes, media_type: str, max_bytes: int) -> str:
     if is_text:
         text = chunk.decode("utf-8", errors="replace")
         suffix = "\n...[preview truncated]" if len(data) > max_bytes else ""
-        # Target cookies are useful evidence for the executor; flags and
-        # provider secrets are still redacted.  Logs/exports use the stricter
-        # default and hide cookie values.
-        return redact_text(text, redact_cookies=False) + suffix
+        # Target data is preserved for the model (this is an authorized lab);
+        # only operator secrets are masked.
+        return redact_operator_secrets(text) + suffix
     encoded = base64.b64encode(chunk).decode("ascii")
     suffix = "...[preview truncated]" if len(data) > max_bytes else ""
     return f"<binary {media_type}, base64>{encoded}{suffix}"

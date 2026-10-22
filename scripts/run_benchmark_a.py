@@ -34,6 +34,38 @@ def _load_budget_wall(path: Path) -> int:
     return int(value.get("max_wall_seconds") or 900)
 
 
+def _model_key_available(config_path: Path) -> bool:
+    """Check the configured role chains for at least one usable key.
+
+    The operator wrapper must not require a specific provider's key: the agent
+    config selects the models file, and the router itself enforces the explicit
+    chain.  Failing here only avoids starting a platform instance we cannot use.
+    """
+    try:
+        agent = json.loads(config_path.read_text(encoding="utf-8"))
+        models_path = Path(str(agent["models"]))
+        if not models_path.is_absolute():
+            models_path = config_path.parent / models_path
+        models = json.loads(models_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"cannot read model config: {exc}", file=sys.stderr)
+        return False
+    aliases = {
+        alias
+        for role in (models.get("roles") or {}).values()
+        for alias in (role.get("chain") or [])
+    }
+    envs = {
+        env
+        for alias in aliases
+        for env in ((models.get("models") or {}).get(alias) or {}).get("api_key_envs", [])
+    }
+    if any(os.environ.get(env) for env in envs):
+        return True
+    print(f"no model API key set (expected one of: {sorted(envs)})", file=sys.stderr)
+    return False
+
+
 def _close(platform: TsecClient, code: str) -> bool:
     for _ in range(3):
         try:
@@ -89,8 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     if not base or not token:
         print("BENCHMARK_BASE_URL/BENCHMARK_TOKEN missing", file=sys.stderr)
         return 3
-    if not os.environ.get("CTF_MODEL_API_KEY"):
-        print("CTF_MODEL_API_KEY missing", file=sys.stderr)
+    if not _model_key_available(Path(args.config)):
         return 3
 
     platform = TsecClient(base, token, timeout=60)

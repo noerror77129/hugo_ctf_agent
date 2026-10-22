@@ -53,7 +53,7 @@ def test_evaluate_returns_zero_for_offline_suite(tmp_path: Path, capsys):
     assert out.is_file()
 
 
-def test_status_and_export_are_redacted(tmp_path: Path, capsys):
+def test_status_and_export_preserve_target_data(tmp_path: Path, capsys):
     state = tmp_path / "state"
     board = Blackboard(state)
     run = make_run(board)
@@ -90,7 +90,7 @@ def test_status_and_export_are_redacted(tmp_path: Path, capsys):
     code = main(["status", run.run_id, "--state-dir", str(state)])
     assert code == 0
     status_output = capsys.readouterr().out
-    assert value not in status_output
+    assert run.run_id in status_output
 
     out = tmp_path / "export"
     code = main(["export", run.run_id, "--out", str(out), "--state-dir", str(state)])
@@ -98,8 +98,7 @@ def test_status_and_export_are_redacted(tmp_path: Path, capsys):
     exported = "\n".join(
         path.read_text(encoding="utf-8") for path in out.iterdir() if path.is_file()
     )
-    assert value not in exported
-    assert "<redacted>" in exported
+    assert value in exported
 
 
 def test_stop_transitions_a_paused_run_to_stopped(tmp_path: Path):

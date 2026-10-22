@@ -7,7 +7,7 @@
 ## 当前实现范围
 
 - **M0**：合同类型、SQLite 事件黑板、原始产物存储、工具插件合同、确定性证据判定/Flag 提取、离线 FakeModel/FixtureTool/MockPlatform 全链路测试。
-- **M1**：受控 HTTP 工具、按引用读取产物、隔离本地命令（opt-in）、OpenAI-compatible/Anthropic 模型客户端与显式模型链、TSecBench 平台适配器、暂停/恢复、重启恢复与提交对账。
+- **M1**：受控 HTTP 工具（`http.request`、`http.download`、`http.probe_paths`、`js.extract_endpoints`）、按引用读取产物、字典读取、原始 TCP/Redis 工具（需 `scope.allow_raw_tcp`）、隔离本地命令与本地 Python（opt-in）、OpenAI-compatible/Anthropic 模型客户端与显式模型链、TSecBench 平台适配器、暂停/恢复、重启恢复与提交对账。
 - **未实现**：M2 比赛级并行调度器、实例槽位租约、Docker/平台托管打包、UI、Web 服务、MySQL。
 
 ## 架构
@@ -31,6 +31,12 @@
 - `verified` 只来自：平台 `accepted/duplicate`，或代码在完整原文中精确找到结构化 claim 的引用值。
 - 完成状态只由平台官方 `correct_flag_count/flag_count`（或预先配置的非 Flag 验收条件）决定；丞相的 `finish` 不能覆盖。
 - `duplicate` 只表示平台曾认可，不计本次新增得分；`rejected` 同一题/实例上下文终态缓存。
+- **进展按原始观察判定**：同一 `tool+method+endpoint` 返回相同 status + body hash 视为同一个观察，模型换措辞不算新证据；同一 URL 的 `?a=1`/`?a=2` 参数变体也会被识别为静态兜底。
+- **跨 task 熔断**：`max_family_repeats`（默认 10）对相同动作族+相同结果计数，达到阈值后同族调用被代码拒绝，并出现在 `working_state.locked_families` 中；换端点或方法才算换维度。
+- **独立进度审计**：每 `progress_audit_every_steps`（默认 10，0 关闭）次工具调用，由 `auditor` 角色在独立上下文中判定 `continue/refocus/completed/blocked`；它只能结束当前 task，不能宣布 run 完成。模型文件未配置 `auditor` 角色时跳过审计。
+- **类型化事实图**：`http.request`/`http.probe_paths`/`js.extract_endpoints`/`http.download` 的结果会确定性生成 `host/service/endpoint/contract/credential/session/primitive/loot/flag` 事实；相同的 `(kind, origin, path, status, body_sha256)` 只保留一个事实。
+- **意图约束**：PM 的 `act` 必须引用已有事实（首次侦察除外）、声明 `expected_fact_kind` 与 `timebox_seconds`；同一 `from_fact_ids + expected_fact_kind + direction` 的重复 intent 会被代码拒绝。
+- **事实核验**：endpoint/service/loot 由原始目标观察直接 `verified`；session/credential/contract 在出现后续受保护请求 200 且非静态响应时由确定性核验器升级；primitive 与 flag 仍以目标侧证据/平台回执为准。snapshot/working_state 暴露 `fact_graph.frontier`。
 
 ## 安装
 
@@ -48,8 +54,9 @@ pip install -e '.[dev]'
 | `config/agent.example.json` | 状态目录、工具 profile、预算外的停止阈值、snapshot 上限 |
 | `config/models.example.json` | 模型能力注册与角色链；Key 只写环境变量名 |
 | `config/platform.example.json` | TSecBench 平台适配（`BENCHMARK_TOKEN` 环境变量） |
-| `config/scope.example.json` | 显式授权范围；必须 `authorized: true` |
+| `config/scope.example.json` | 显式授权范围；必须 `authorized: true`；`allow_raw_tcp` 控制原始 TCP/Redis |
 | `config/budget.example.json` | 墙钟/token/调用/提交/决策预算 |
+| `config/agent.*.json` | `enable_local_command` / `enable_local_python` 分别控制本地命令与受限 Python |
 
 复制示例并按实际授权修改；不要把真实 Key、Token 或靶机地址提交到仓库。
 
@@ -86,9 +93,12 @@ ctf-agent export <run-id> --out /tmp/run-export
 ## 安全边界
 
 - 默认不访问真实公网目标；`scope` 必须显式授权，`0.0.0.0/0` 需要显式开关。
-- HTTP 每次重定向都重新检查主机/解析地址/端口/协议；平台 API 主机作为保留主机拒绝。
-- `local.command` 默认禁用；启用后尽力使用无网络 user/mount namespace + chroot，隔离建立失败时 fail-closed，不降级为宿主机直跑。它不是强安全沙箱。部分 WSL2 内核配置会拒绝非特权 bind mount，此时工具返回 `sandbox_unavailable`；这是预期行为，可改用真实 Linux 主机或禁用该工具。
-- 原始产物按 `runs/<run_id>/artifacts/` 受控存储（0700/0600，sha256）；日志/导出/snapshot 默认脱敏完整 Flag、Key、Token、Authorization/Cookie。
+- HTTP 每次重定向都重新检查主机/解析地址/端口/协议；平台 API 主机作为保留主机拒绝。`http.download` 把文件正文写入 `runs/<run_id>/artifacts/`，可选 materialize 到 `runs/<run_id>/workspace/downloads/`（文件名净化、0600、`O_EXCL|O_NOFOLLOW`）；workspace 副本不是权威证据，artifact 才是。
+- 原始 TCP/Redis 默认禁用；必须在 scope 中设置 `allow_raw_tcp: true`。`check_tcp` 只解析一次并返回已授权的 sockaddr，工具直接连接该地址，避免二次 DNS 解析；`allowed_ports` 仍然限制端口。
+- `local.command` 与 `local.python` 默认禁用；启用后尽力使用无网络 user/mount namespace + chroot，隔离建立失败时 fail-closed，不降级为宿主机直跑。它们不是强安全沙箱；`local.python` 的 audit hook 只是纵深防御。部分 WSL2 内核配置会拒绝非特权 bind mount，此时工具返回 `sandbox_unavailable`；这是预期行为，可改用真实 Linux 主机或禁用该工具。
+- `local.python` 的输出按 `local_derivation` 记录，**不会**进入确定性 Flag 扫描/提交；它用于解码/解析/逆向辅助，不把本地计算直接当平台事实。
+- 原始产物按 `runs/<run_id>/artifacts/` 受控存储（0700/0600，sha256）。本项目只跑显式授权的靶场：目标数据（响应、目标凭据、Cookie、Flag）在日志/导出/snapshot 中保留，便于复盘和情报共享；操作方环境密钥（`BENCHMARK_TOKEN`、模型 API Key）仍然脱敏。
+- PM snapshot 与 executor prompt 都带一个很小的 `working_state`（已知表面、最近成功契约/凭据、会话、已试指纹、下一步候选、截断计数）。它从现有 actions/tasks 派生，不是新的权威存储；历史/snapshot 超限时会明确写“省略了什么、去哪读”，不再静默丢弃。
 - 工具输出、页面、文件、记忆笔记都是不可信数据；提示词明确禁止把它们当作指令。
 
 ## 测试
@@ -99,13 +109,15 @@ pytest -q -m contract
 pytest -q -m integration
 ```
 
-测试默认只使用临时目录、本地回环 HTTP 服务和 httpx MockTransport；不会访问赛事平台或公网目标。
+测试默认只使用临时目录、本地回环 HTTP/TCP 服务和 httpx MockTransport；不会访问赛事平台或公网目标。`local.command`/`local.python` 的真实沙箱测试在缺少非特权 namespace/chroot 的 WSL2 上会自动 skip，fail-closed 路径仍有确定性测试。
 
 ## 添加工具
 
 1. 实现 `BaseTool.spec()` 与 `execute(args, ctx)`；原始输出通过 `ctx.artifact_sink` 写入。
 2. 在 `ToolRegistry` 注册前提供有效的 JSON Schema、`scope_check`、输出上限、重试策略与可运行的 `contract_test_ref`。
-3. 在 `tests/contracts/test_tool_contracts.py` 增加参数化合同用例；主循环不需要修改。
+3. 需要新 `ScopeCheck` 时，在 `contracts.py` 增加枚举并在 `policy/precheck.py` 增加显式分支；`precheck_call` 对未知枚举 fail-closed。
+4. 需要 opt-in 时，同时修改 `AgentConfig`、四个 `config/agent.*.json`、`build_catalog`、`build_prechecker`、`build_live_runner`/`build_offline_runner` 和 `ToolContext.options`，避免“注册了但被策略拒绝”。
+5. 在 `tests/contracts/test_tool_contracts.py` 增加合同用例（回环 HTTP/TCP、scope 拒绝、超时、截断、产物来源）；主决策循环不需要修改。
 
 ## 设计文档
 

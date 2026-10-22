@@ -36,11 +36,15 @@ from .policy.precheck import Prechecker
 from .policy.scope import ScopeChecker
 from .tools.artifact_read import ArtifactReadTool
 from .tools.fixture_replay import FixtureReplayTool
+from .tools.http_download import HttpDownloadTool
 from .tools.http_probe import HttpProbeTool
 from .tools.http_request import HttpRequestTool
 from .tools.js_endpoints import JsEndpointTool
 from .tools.local_command import LocalCommandTool
+from .tools.local_python import LocalPythonTool
+from .tools.redis_command import RedisCommandTool
 from .tools.registry import ToolRegistry
+from .tools.tcp_exchange import TcpExchangeTool
 from .tools.wordlists import WordlistTool
 
 
@@ -51,18 +55,24 @@ def build_catalog(
     *,
     profile: str = "production",
     enable_local_command: bool = False,
+    enable_local_python: bool = False,
     fixture_responses: dict[str, dict[str, Any]] | None = None,
     strict_contracts: bool = True,
 ) -> ToolRegistry:
     tools = [
         HttpRequestTool(),
+        HttpDownloadTool(),
         ArtifactReadTool(),
         HttpProbeTool(),
         JsEndpointTool(),
         WordlistTool(),
+        TcpExchangeTool(),
+        RedisCommandTool(),
     ]
     if enable_local_command:
         tools.append(LocalCommandTool())
+    if enable_local_python:
+        tools.append(LocalPythonTool())
     if profile == "test":
         tools.append(FixtureReplayTool(fixture_responses or {}))
     return ToolRegistry(
@@ -100,6 +110,9 @@ def build_platform_from_config(platform_config: PlatformConfig | None) -> Any | 
             f"platform environment variables are missing: "
             f"{platform_config.base_url_env}, {platform_config.token_env}"
         )
+    from .redaction import register_operator_secret
+
+    register_operator_secret(token)
     client = TsecClient(base_url, token, timeout=float(platform_config.timeout_seconds))
     client.submit_idempotent = bool(platform_config.submit_idempotent)
     return client
@@ -123,7 +136,11 @@ def build_prechecker(
             return False
         return ref.run_id == run.run_id or artifact_id in run.carryover_refs
 
-    high_risk = {"local.command"} if config.enable_local_command else set()
+    high_risk: set[str] = set()
+    if config.enable_local_command:
+        high_risk.add("local.command")
+    if getattr(config, "enable_local_python", False):
+        high_risk.add("local.python")
     return Prechecker(
         scope_checker,
         known_artifact=known_artifact,
@@ -157,6 +174,7 @@ def _scope_signature(scope: Scope) -> tuple:
         tuple(scope.deny_cidrs),
         scope.allow_insecure_tls,
         scope.allow_broad_cidrs,
+        scope.allow_raw_tcp,
     )
 
 
@@ -250,6 +268,7 @@ def build_live_runner(
     catalog = build_catalog(
         profile=loaded.agent.tool_profile,
         enable_local_command=loaded.agent.enable_local_command,
+        enable_local_python=loaded.agent.enable_local_python,
         strict_contracts=loaded.agent.strict_contracts,
     )
     models = build_models_from_config(
@@ -269,7 +288,7 @@ def build_live_runner(
     extractor = RegexFlagExtractor()
     submitter = SubmitterImpl(board, platform) if platform is not None else None
     pm = PrimeMinister(models)
-    executor = LlmExecutor(models, catalog)
+    executor = LlmExecutor(models, catalog, loaded.agent)
     deps = RunnerDeps(
         blackboard=board,
         catalog=catalog,
@@ -301,6 +320,7 @@ def build_offline_runner(
     cleanup: Callable[[], None] | None = None,
     success_criteria: SuccessCriteria | None = None,
     enable_local_command: bool = False,
+    enable_local_python: bool = False,
 ) -> tuple[Runner, Blackboard]:
     board = Blackboard(state_dir)
     if board.get_run(run.run_id).run_id != run.run_id:
@@ -310,16 +330,26 @@ def build_offline_runner(
     catalog = build_catalog(
         profile="test",
         enable_local_command=enable_local_command,
+        enable_local_python=enable_local_python,
         fixture_responses=fixture_responses,
+    )
+    # Keep the catalog and prechecker opt-ins identical for this offline
+    # composition path; otherwise a tool can be registered but immediately
+    # denied (or vice versa).
+    effective_config = config.model_copy(
+        update={
+            "enable_local_command": enable_local_command,
+            "enable_local_python": enable_local_python,
+        }
     )
     scope_checker = build_scope_checker()
     prechecker = build_prechecker(
-        scope_checker=scope_checker, board=board, run=run, config=config
+        scope_checker=scope_checker, board=board, run=run, config=effective_config
     )
     assessor = build_assessor(board)
     submitter = SubmitterImpl(board, platform)
     pm = PrimeMinister(script)
-    executor = LlmExecutor(script, catalog)
+    executor = LlmExecutor(script, catalog, effective_config)
     deps = RunnerDeps(
         blackboard=board,
         catalog=catalog,
@@ -332,9 +362,9 @@ def build_offline_runner(
         extractor=RegexFlagExtractor(),
         submitter=submitter,
         memory=NullMemoryReader(),
-        config=config,
+        config=effective_config,
         clock=board.clock,
         cleanup=cleanup,
-        success_criteria=success_criteria or config.success_criteria,
+        success_criteria=success_criteria or effective_config.success_criteria,
     )
     return Runner(deps, run.run_id), board

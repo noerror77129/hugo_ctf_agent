@@ -1,22 +1,28 @@
 from .artifact_read import ArtifactReadTool
 from .base import BaseTool, ToolContext
 from .fixture_replay import FixtureReplayTool
+from .http_download import HttpDownloadTool
 from .http_probe import HttpProbeTool
 from .http_request import HttpRequestTool
 from .js_endpoints import JsEndpointTool
-from .wordlists import WordlistTool
 from .local_command import LocalCommandTool
+from .redis_command import RedisCommandTool
+from .tcp_exchange import TcpExchangeTool
+from .wordlists import WordlistTool
 from .registry import ToolRegistry
 
 __all__ = [
     "ArtifactReadTool",
     "BaseTool",
     "FixtureReplayTool",
+    "HttpDownloadTool",
     "HttpProbeTool",
     "HttpRequestTool",
     "JsEndpointTool",
-    "WordlistTool",
     "LocalCommandTool",
+    "RedisCommandTool",
+    "TcpExchangeTool",
+    "WordlistTool",
     "ToolContext",
     "ToolRegistry",
 ]

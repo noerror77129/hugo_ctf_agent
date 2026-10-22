@@ -6,6 +6,7 @@
   "tool_profile": "production",
   "strict_contracts": false,
   "enable_local_command": false,
+  "enable_local_python": false,
   "local_command_allowlist": [
     "python3",
     "file",
@@ -27,6 +28,10 @@
   "max_repeated_action": 2,
   "max_consecutive_rejections": 4,
   "max_inspect_without_new": 2,
+  "max_direction_stalled_tasks": 2,
+  "max_family_repeats": 10,
+  "progress_audit_every_steps": 10,
+  "require_fact_grounding": false,
   "snapshot": {
     "schema_version": 1,
     "max_verified_claims": 25,

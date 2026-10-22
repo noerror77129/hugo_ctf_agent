@@ -97,11 +97,15 @@ class Prechecker:
         except ValidationError as exc:
             return _deny("schema", f"invalid arguments: {exc.message}")
 
-        if spec.scope_check == ScopeCheck.HTTP_URL and "authorized_target" not in spec.scope_tags:
-            return _deny("scope", "network tools must declare the authorized_target scope tag")
-        if spec.scope_check in {ScopeCheck.ARTIFACT_REF, ScopeCheck.COMMAND_ARGV} and (
-            "local_workspace" not in spec.scope_tags
+        if spec.scope_check in {ScopeCheck.HTTP_URL, ScopeCheck.TCP} and (
+            "authorized_target" not in spec.scope_tags
         ):
+            return _deny("scope", "network tools must declare the authorized_target scope tag")
+        if spec.scope_check in {
+            ScopeCheck.ARTIFACT_REF,
+            ScopeCheck.COMMAND_ARGV,
+            ScopeCheck.LOCAL_PYTHON,
+        } and "local_workspace" not in spec.scope_tags:
             return _deny("scope", "local tools must declare the local_workspace scope tag")
         if spec.scope_check == ScopeCheck.HTTP_URL:
             url = str(call.arguments.get("url") or call.arguments.get("base_url") or "")
@@ -130,6 +134,23 @@ class Prechecker:
                     return _deny("scope", "invalid Host header")
                 if self.scope_checker.is_reserved_host(parts[0], parts[1]):
                     return _deny("scope", "Host header targets the reserved platform endpoint")
+        elif spec.scope_check == ScopeCheck.TCP:
+            host = str(call.arguments.get("host") or "").strip()
+            if not host:
+                return _deny("scope", "TCP tool requires host")
+            try:
+                port = int(call.arguments.get("port"))
+            except (TypeError, ValueError):
+                return _deny("schema", "TCP tool requires an integer port")
+            if (
+                call.arguments.get("tls")
+                and call.arguments.get("verify_tls") is False
+                and not run.scope.allow_insecure_tls
+            ):
+                return _deny("scope", "verify_tls=false is not authorized by the scope")
+            allowed, reason, _addresses = self.scope_checker.check_tcp(host, port, run.scope)
+            if not allowed:
+                return _deny("scope", reason)
         elif spec.scope_check == ScopeCheck.ARTIFACT_REF:
             artifact_id = str(call.arguments.get("artifact_id", ""))
             if not self.known_artifact(artifact_id):
@@ -144,6 +165,24 @@ class Prechecker:
             basename = os.path.basename(str(argv[0]))
             if basename not in self.local_command_allowlist:
                 return _deny("sandbox", f"command is not in the local allowlist: {basename}")
+        elif spec.scope_check == ScopeCheck.LOCAL_PYTHON:
+            sources = [
+                name
+                for name in ("stdin", "stdin_base64", "stdin_artifact_id")
+                if call.arguments.get(name) is not None
+            ]
+            if len(sources) > 1:
+                return _deny("limit", "local.python accepts at most one stdin source")
+            if "stdin_artifact_id" in sources:
+                artifact_id = str(call.arguments.get("stdin_artifact_id", ""))
+                if not self.known_artifact(artifact_id):
+                    return _deny("artifact", f"unknown or inaccessible artifact: {artifact_id}")
+            if "\x00" in str(call.arguments.get("code") or ""):
+                return _deny("limit", "local.python code must not contain NUL bytes")
+        elif spec.scope_check != ScopeCheck.NONE:
+            # Fail closed: a new ScopeCheck variant must add an explicit branch
+            # here instead of silently inheriting an allow decision.
+            return _deny("scope", f"unsupported scope check: {spec.scope_check.value}")
         return PolicyDecision(allowed=True)
 
 

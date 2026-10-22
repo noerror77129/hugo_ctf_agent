@@ -1,46 +1,115 @@
 # 实现决策记录
 
-本文件记录与 `设计方案.md` 的实现细节偏差、原因和可测收益。设计中的职责边界和证据规则不变。
-
 1. **同步单线程实现**
+
    - 原因：M0/M1 明确是单 run 单任务；同步 HTTP/子进程/模型调用更容易保证“短 SQLite 事务、不在事务中做网络 I/O”，也便于复现测试。
    - 收益：暂停/恢复和崩溃恢复路径简单；测试无需事件循环。M2 若需要独立 run 并发，可为每个 run 使用独立线程和 SQLite 连接。
-
 2. **文本 JSON 协议，不使用 provider 原生工具调用**
+
    - 原因：避免第二套工具调用配对/恢复逻辑；不同供应商的 JSON mode 与工具协议差异大。
    - 收益：模型层只依赖 chat/messages 接口；PM/executor 统一做“解析 + schema 校验 + 最多一次修复”。
-
 3. **`Evidence` 与 `Claim` 合并为 `Claim`**
+
    - 原因：两者字段高度重合，分开会产生两个“最终事实”存储，违反设计的单一权威状态原则。
    - 收益：每条 claim 自带来源、强度、证据引用和验证依据；snapshot 只做一个投影。
-
 4. **平台不提供 instance_id 时派生**
+
    - 原因：TSecBench `start` 只返回 `unique_code` 和 `container_addr`。
    - 实现：`sha256(challenge_id + sorted(container_addr) + start_timestamp)` 截断为 `inst-...`，并把地址写入 progress；恢复时地址变化视为实例变化，拒绝目标事实 carryover。
-
 5. **`local.command` 是尽力隔离，不是强沙箱**
+
    - 原因：无容器/专用沙箱运行时的前提下无法承诺强隔离；设计只要求隔离环境中的数据处理。
    - 实现：默认禁用；优先 user+mount+pid+net namespace + 最小 chroot；隔离探测或建立失败返回 `sandbox_unavailable`，不降级为宿主机直跑。运行环境仍应把本机视为受控分析机。
    - 已知环境限制：部分 WSL2 内核允许 tmpfs 但拒绝非特权 bind mount，导致 chroot 根构建失败；工具按设计 fail-closed，合同测试自动 skip。真实 Linux 主机或具备可用命名空间/绑定挂载的环境可正常使用。
-
 6. **提交未知结果默认不自动重发**
+
    - 原因：网络超时/5xx 无法判断平台是否已收到；盲目重发可能触发平台侧影响或重复预算消耗。
    - 实现：发送前持久化 pending，发送前写 `attempted_at`；恢复/未知时先查官方进度。若进度上升，记录 `progress_reconciled` 和官方增量，但不把候选伪造成 `accepted`。平台适配器声明 `submit_idempotent`，为未来受控重试预留字段，但 M1 默认不自动重试。
-
 7. **单 SQLite 存储**
+
    - 原因：M0/M1 不需要分布式状态；SQLite WAL + 单写者足够。
    - 收益：事件、动作、claim、提交、用量可在一个短事务内一致落盘；测试可直接打开 DB 验证恢复。
-
 8. **非 Flag 题的完成条件**
-   - 实现：`success_criteria` 支持 `required_claim_types` / `required_claim_patterns` / `require_verified`。未配置时模型 `finish` 只会把 run 置为 `stopped`，不会伪造成 `completed`。
 
+   - 实现：`success_criteria` 支持 `required_claim_types` / `required_claim_patterns` / `require_verified`。未配置时模型 `finish` 只会把 run 置为 `stopped`，不会伪造成 `completed`。
 9. **`local_derivation` 不进入确定性 Flag 扫描**
+
    - 原因：本地命令由模型提供 argv/stdin，输出可能只是模型自造文本；把它当作可提交候选会绕过“模型文本不能单独证明目标事实”的红线。
    - 实现：本地命令输出仍记录为 `local_derivation` 观察/弱证据，但 FlagExtractor 只扫描 `target_direct`、`target_script`、`artifact` 来源；需要本地推导的题应先回到目标侧复核或由目标侧脚本产出。
-
 10. **DNS rebinding 的残余风险**
-   - 实现：`ScopeChecker` 在请求前解析主机并检查全部解析地址；平台端点的解析地址也会被预留，别名/IPv4-mapped IPv6 同样命中。`Host` 头若指向预留平台端点会被拒绝。
-   - 残余风险：httpx 在连接时会再次解析 DNS，恶意 DNS 服务器仍可能在检查与连接之间切换地址（TOCTOU）。对高对抗环境，下一步应固定已校验 IP 并保留 Host/SNI；M1 的范围检查是必要但不充分的控制。
+
+- 实现：`ScopeChecker` 在请求前解析主机并检查全部解析地址；平台端点的解析地址也会被预留，别名/IPv4-mapped IPv6 同样命中。`Host` 头若指向预留平台端点会被拒绝。
+- 残余风险：httpx 在连接时会再次解析 DNS，恶意 DNS 服务器仍可能在检查与连接之间切换地址（TOCTOU）。对高对抗环境，下一步应固定已校验 IP 并保留 Host/SNI；M1 的范围检查是必要但不充分的控制。
 
 11. **没有实现 M2**
-   - 原因：设计明确要求先通过 M0/M1 合同与受控端到端，再用盲测决定是否增加比赛调度器。当前 `scheduler/` 不在本次交付中，避免提前引入槽位租约和并行复杂度。
+
+- 原因：设计明确要求先通过 M0/M1 合同与受控端到端，再用盲测决定是否增加比赛调度器。当前 `scheduler/` 不在本次交付中，避免提前引入槽位租约和并行复杂度。
+
+12. **`http.download` 归档文件正文而不是完整 HTTP 报文**
+
+- 原因：下载的目标是文件/压缩包/二进制，模型和后续本地工具需要正文；状态行/响应头作为 metadata 保存即可。
+- 实现：默认 16 MiB、硬上限 64 MiB；流式写入 workspace 临时文件后再按 64 KiB 块写入 artifact store，避免大响应常驻内存；`Accept-Encoding: identity` + `iter_raw()` 保存线上表示。截断时 `raw_complete=false`，不进入 Flag 扫描。
+- materialize 只写 `runs/<run_id>/workspace/downloads/`，文件名净化并验证仍在 workspace 内；artifact 始终是权威来源，workspace 副本不被恢复流程扫描。
+
+13. **原始 TCP 是独立授权，不是 HTTP scope 的隐含扩展**
+
+- 原因：A 组 scope 只声明授权 Web 目标；如果 raw TCP 复用 `allowed_schemes`，一个仅授权 HTTP 的范围会静默允许 telnet/Redis。
+- 实现：`Scope.allow_raw_tcp` 默认 false；`ScopeChecker.check_tcp` 只解析一次并返回已检查的 `(family, sockaddr)`，`tcp.exchange`/`redis.command` 直接连接该地址，避免二次 DNS 解析；`allowed_ports` 仍然限制端口。
+- `tcp.exchange` 的读取以 EOF/分隔符/空闲超时/字节上限结束；空闲超时但有数据时视为一次完整的有界交换（`read_timed_out=true`），字节上限截断才是 `raw_complete=false`。
+- `redis.command` 只做 RESP2 的常见类型解析；解析失败仍归档原始回复并返回 `parse_error`，不把解析失败当成“无响应”。
+
+14. **`local.python` 是分析工具，不参与提旗**
+
+- 原因：用户明确选择保持 `local_derivation` 不扫描/不自动提交的红线，避免模型自造文本进入提交链路。F 组本地算出的 flag 仍需目标侧复核或后续单独的证据策略调整。
+- 实现：opt-in（`enable_local_python`）、高风险管理工具；复用 `local.command` 的 namespace/chroot 沙箱，`python3 -I -S -B`，前置 audit hook 阻断 socket/subprocess/os.exec/fork/ctypes 事件。沙箱不可用则 fail-closed。
+- audit hook 只是纵深防御；namespace/chroot 才是边界。若同时启用 `local.command` 且允许 `python3`，模型可以绕过 audit hook 执行等价 Python。
+
+15. **Cookie jar 的 last-known-good 是窄启发式**
+
+- 原因：a-01 出现登录跳转携带的 flash session 覆盖已认证会话；仅匹配字面 `/login` 不够。
+- 实现：2xx 非登录页面建立 last-good 快照；登录样式的 3xx（`login/signin/sign-in/sso/auth`）和 401/403 不覆盖已有会话，必要时回滚 last-good；`session_restored` 写入 HTTP metadata。
+- 这是启发式而不是认证证明：模型仍须用受保护页面 200 且无登录表单来复核会话。
+
+16. **浏览器、SSH/pivot、状态化 TCP 会话暂不实现**
+
+- 原因：浏览器需要 Playwright/Chromium 重依赖；SSH/pivot 需要 SSH 客户端或目标侧植入物、多跳授权和长会话状态，当前 scope 模型无法安全表达后跳地址；状态化 TCP 会话需要连接注册表、清理和并发状态。
+- 现状：A/C 组证据显示静态 HTML/JS 提取 + `http.download` + `tcp.exchange` 已覆盖主要入口；等盲测明确这些是唯一阻塞点再加。
+
+17. **`http.request.multipart` 增加 `content_base64`**
+
+- 原因：上传/转换题需要内联二进制或小文件，不应让模型手写 boundary 或先额外创建 artifact。
+- 实现：每个 part 只能是 `value`/`artifact_id`/`content_base64` 之一；base64 严格解码、单 part 上限 8 MiB；解码后的内容参与 `request_echo_values` 回显抑制。
+
+18. **进展按原始观察判定，不按模型措辞判定**
+
+- 原因：a-07/a-09 复跑中，模型对同一个静态页写出了 181 条不同措辞的 claim，`no_progress` 始终为 0；同时同一请求跨 task 重复 34 次未被拦截。继续用 `claim.text` 作为证据签名等于奖励“换说法”。
+- 实现：`ctf_agent/progress.py` 统一定义观察指纹：`(tool, method, endpoint, status, body_sha256)`；同一端点的相同响应只算一次进展。claim 只有在包含精确 `quoted_value` 时才补充证据，纯总结文本不再计入。
+- 收益：重复静态页/固定错误体不再重置无进展计数；模型自述与目标事实分离得更彻底。
+
+19. **静态兜底按请求形状分组，熔断跨 task 生效**
+
+- 原因：原 `static_fallbacks` 只在“不同 URL”命中同一 body hash 时触发；实际最常见的是同一 URL 的 `?action=a/b/c`。原 `max_repeated_action` 的计数器属于每个 task，新 task 清零，跨 task 无法拦截。
+- 实现：静态兜底按 `(method, status, body_sha256)` 分组，统计不同请求形状（参数值也计入）；`max_family_repeats`（默认 10）按 `tool+method+endpoint` 统计相同结果指纹，达到阈值后拒绝同族调用并在 `working_state.locked_families` 中暴露。换端点/方法会自然进入新族。
+- 收益：同一端点换参数打同一页面的行为在第一次达到阈值后即被代码拒绝，不再依赖 PM 自觉。
+
+20. **独立进度审计（每 N 次工具调用）**
+
+- 原因：确定性计数器仍可能被“换端点但同样无信息”绕过；旧项目的 branch audit 每 10 步由独立上下文判定 `continue/refocus/completed/blocked`，这是它能在一轮失败后转向的关键。
+- 实现：`progress_audit_every_steps`（默认 10，0 关闭）触发一次独立模型调用，角色为 `auditor`（未配置该角色的模型文件会跳过，不静默改用其他角色），输入任务目标、最近工具结果（含 body hash）和 `working_state`；只允许结束当前 task，不能宣布 run 完成。审计失败非致命。
+- 收益：把“是否在原地打转”的判断从执行器上下文里拿出来，避免执行器为自己的重复行为辩护。
+
+21. **类型化事实图与意图边（Sapper 式参与图）**
+
+- 原因：a-07/a-09 复跑显示，自由 task + claim 文本让模型可以用换措辞制造“进展”；系统只有在事后才能判断重复。Sapper 的做法是把已确认观察变成不可变 typed facts，把动作变成从事实出发、以新事实为终点的 intent。
+- 实现：`facts` 表（kind/title/description/data/evidence_refs/status/hash）；`intents` 表（from_fact_ids/expected_fact_kind/timebox/status/produced_fact_id）；工具结果由 `ctf_agent/facts.py` 确定性生成事实，相同 `(kind, origin, path, status, body_sha256)` 只保留一个。
+- 收益：frontier 只从已验证事实和未完成 intent 计算；没有新事实的 task 不再被当成进展；凭据/会话/端点可以跨 task 复用，而不是埋在对话历史里。
+
+22. **PM 的 act 必须被事实约束**
+
+- 实现：`TaskDecision` 增加 `from_fact_ids`、`expected_fact_kind`、`timebox_seconds`、`doc`；runner 在创建 task 前校验事实 id 存在、属于当前 run、且同一 `from_fact_ids + expected_fact_kind + direction` 的 open/running/done intent 不存在重复；失败则记 `intent_rejected` 并计入连续拒绝。
+- 收益：模型不能凭空开新方向，也不能用改措辞重试；intent 的产出类型是可检查的合同。
+
+23. **事实核验与 timebox**
+
+- 实现：`ctf_agent/verify.py` 对 session/credential/contract 做确定性升级：session 需要后续带同一 cookie、不同路径、200 且非静态 body 的请求；credential 需要同 origin 的已验证 session；contract 需要非静态 2xx。intent 超过 `timebox_seconds` 且未产出期望类型事实时标记 `expired`。
+- 边界：primitive 无法确定性核验，保持 `unverified` 并留在 frontier；flag 仍只由平台回执升级为 verified。模型声明的事实必须有当前 run 的 artifact/action 证据，否则丢弃。

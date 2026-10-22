@@ -51,6 +51,23 @@ def test_agent_config_rejects_unknown_and_literal_secrets():
         )
 
 
+def test_local_python_and_raw_tcp_are_fail_closed_by_default():
+    config = AgentConfig.model_validate({"schema_version": 1, "state_dir": "."})
+    assert config.enable_local_python is False
+    assert config.enable_local_command is False
+    from ctf_agent.contracts import Scope
+
+    scope = Scope.model_validate(
+        {
+            "schema_version": 1,
+            "scope_id": "scope-default",
+            "authorized": True,
+            "allowed_hosts": ["127.0.0.1"],
+        }
+    )
+    assert scope.allow_raw_tcp is False
+
+
 def test_models_config_requires_roles_and_known_chain():
     spec = ModelSpecConfig(
         provider="openai_compatible",
@@ -120,27 +137,28 @@ def test_scope_file_requires_explicit_authorization(tmp_path: Path):
         load_scope(path)
 
 
-def test_redaction_covers_flags_keys_and_urls():
+def test_redaction_preserves_target_data_and_masks_operator_secrets(monkeypatch):
+    monkeypatch.setenv("BENCHMARK_TOKEN", "operator-token-abc123")
     text = (
-        "Authorization: Bearer top-secret\n"
-        "BENCHMARK_TOKEN=abc123\n"
-        "api_key=sk-123 flag{real-flag} password=hunter2"
+        "Authorization: Bearer target-secret\n"
+        "BENCHMARK_TOKEN=operator-token-abc123\n"
+        "api_key=sk-target flag{real-flag} password=hunter2 Cookie: sid=abc"
     )
     redacted = redact_text(text)
-    assert "top-secret" not in redacted
-    assert "abc123" not in redacted
-    assert "sk-123" not in redacted
-    assert "hunter2" not in redacted
-    assert "flag{real-flag}" not in redacted
-    assert "flag{<redacted>}" in redacted
+    # Operator secret is masked.
+    assert "operator-token-abc123" not in redacted
+    # Target data is preserved for this authorized lab.
+    assert "target-secret" in redacted
+    assert "sk-target" in redacted
+    assert "hunter2" in redacted
+    assert "flag{real-flag}" in redacted
+    assert "sid=abc" in redacted
 
-    url = redact_url("https://user:pass@host/path?token=abc&x=1")
-    assert "user:pass" not in url
-    assert "abc" not in url.split("token=")[1].split("&")[0]
+    url = "https://user:pass@host/path?token=abc&x=1"
+    assert redact_url(url) == url
 
-    nested = redact_obj({"token": "secret", "value": "FLAG{abc}", "n": 1})
-    assert nested["token"] == "<redacted>" or "secret" not in str(nested)
-    assert "FLAG{abc}" not in str(nested)
+    nested = {"token": "target-token", "value": "FLAG{abc}", "n": 1}
+    assert redact_obj(nested) == nested
 
 
 def test_token_estimate_is_conservative_for_cjk():
@@ -148,22 +166,21 @@ def test_token_estimate_is_conservative_for_cjk():
     assert estimate_tokens("abcd" * 10) == 10
 
 
-def test_model_preview_keeps_target_cookies_but_redacts_flags():
+def test_model_preview_preserves_target_data():
     raw = b"HTTP/1.1 200 OK\r\nSet-Cookie: session=target-session\r\n\r\nflag{preview-flag}"
     preview = decode_preview(raw, "text/plain", 1024)
     assert "target-session" in preview
-    assert "flag{preview-flag}" not in preview
-    assert "flag{<redacted>}" in preview
-    # Logs/exports use the strict default.
-    assert "target-session" not in redact_text("Cookie: session=target-session")
+    assert "flag{preview-flag}" in preview
+    assert "target-session" in redact_text("Cookie: session=target-session")
 
 
-def test_logging_formatter_redacts_before_output():
+def test_logging_formatter_masks_operator_secrets_only(monkeypatch):
     import io
     import logging
 
     from ctf_agent.logging import RedactingFormatter
 
+    monkeypatch.setenv("BENCHMARK_TOKEN", "operator-log-secret-123")
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(RedactingFormatter("%(message)s"))
@@ -171,8 +188,13 @@ def test_logging_formatter_redacts_before_output():
     logger.handlers = [handler]
     logger.propagate = False
     logger.setLevel(logging.INFO)
-    logger.info("Authorization: Bearer secret flag{log-secret} password=hunter2")
+    logger.info(
+        "BENCHMARK_TOKEN=operator-log-secret-123 "
+        "Authorization: Bearer target-secret "
+        "flag{log-secret} password=hunter2"
+    )
     output = stream.getvalue()
-    assert "secret" not in output
-    assert "flag{log-secret}" not in output
-    assert "hunter2" not in output
+    assert "operator-log-secret-123" not in output
+    assert "target-secret" in output
+    assert "flag{log-secret}" in output
+    assert "hunter2" in output

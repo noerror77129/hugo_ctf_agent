@@ -172,6 +172,68 @@ class ScopeChecker:
                 return False, f"resolved address {candidate} is outside allowed CIDRs"
         return True, ""
 
+    def check_tcp(self, host: str, port: int, scope: Scope) -> tuple[bool, str, list[tuple[int, tuple]]]:
+        """Authorize a raw TCP endpoint and return the checked sockaddrs.
+
+        Resolution happens exactly once.  Callers must connect to one of the
+        returned ``(family, sockaddr)`` tuples instead of re-resolving the
+        hostname, which closes the DNS-rebinding TOCTOU gap for this path.
+        """
+        if not scope.allow_raw_tcp:
+            return False, "raw TCP is not authorized by the scope", []
+        normalized = str(host).strip().lower().rstrip(".")
+        if not normalized or any(char in normalized for char in "\x00\r\n /"):
+            return False, "invalid TCP host", []
+        if normalized.startswith("[") and normalized.endswith("]"):
+            normalized = normalized[1:-1]
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return False, "invalid TCP port", []
+        if not 1 <= port <= 65535:
+            return False, f"port out of range: {port}", []
+        if scope.allowed_ports and port not in scope.allowed_ports:
+            return False, f"port not authorized: {port}", []
+        if normalized in scope.deny_hosts:
+            return False, f"host explicitly denied: {normalized}", []
+
+        address = _ip(normalized)
+        if address is not None:
+            allowed, reason = self._check_ip(address, normalized, port, scope)
+            if not allowed:
+                return False, reason, []
+            family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+            return True, "", [(family, (str(address), port))]
+
+        try:
+            infos = socket.getaddrinfo(normalized, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            return False, f"DNS resolution failed for {normalized}: {exc}", []
+        explicitly_allowed = normalized in scope.allowed_hosts
+        resolved: list[tuple[int, tuple]] = []
+        seen: set[tuple[int, tuple]] = set()
+        for family, _socktype, _proto, _canonname, sockaddr in infos:
+            if family not in {socket.AF_INET, socket.AF_INET6}:
+                continue
+            candidate = _ip(sockaddr[0])
+            if candidate is None:
+                return False, f"invalid resolved address: {sockaddr[0]}", []
+            if self._reserved_address(candidate, port):
+                return False, "resolved address is the reserved platform endpoint", []
+            denied = self._denied(candidate, scope)
+            if denied:
+                return False, f"resolved address {candidate} is denied: {denied}", []
+            if not explicitly_allowed and not self._in_cidrs(candidate, scope.allowed_cidrs):
+                return False, f"resolved address {candidate} is outside allowed CIDRs", []
+            key = (family, tuple(sockaddr))
+            if key not in seen:
+                seen.add(key)
+                resolved.append((family, tuple(sockaddr)))
+        if not resolved:
+            return False, f"DNS resolution returned no addresses for {normalized}", []
+        resolved.sort(key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+        return True, "", resolved
+
     def check_resolved(self, host: str, ips: list[str], port: int, scheme: str,
                        scope: Scope) -> tuple[bool, str]:
         normalized = host.lower().rstrip(".")

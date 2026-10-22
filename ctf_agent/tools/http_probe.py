@@ -28,7 +28,7 @@ from ..redaction import redact_url
 from ..timeutil import utc_now
 from .base import BaseTool, ToolContext
 from ..cookies import get_jar
-from .http_request import _checked_headers
+from .http_common import checked_headers as _checked_headers
 
 
 class HttpProbeTool(BaseTool):
@@ -151,13 +151,13 @@ class HttpProbeTool(BaseTool):
                                 "content_type": response.headers.get("content-type"),
                                 "location": redact_url(response.headers.get("location", "")),
                             }
-                            if jar is not None:
-                                jar.update_from_headers(
-                                    full,
-                                    list(response.headers.get_list("set-cookie")),
-                                    status_code=response.status_code,
-                                    location=response.headers.get("location"),
-                                )
+                            if jar is not None and jar.observe(
+                                full,
+                                list(response.headers.get_list("set-cookie")),
+                                status_code=response.status_code,
+                                location=response.headers.get("location"),
+                            ):
+                                result["session_restored"] = True
                             results.append(result)
                     except httpx.TimeoutException:
                         results.append(
@@ -179,7 +179,16 @@ class HttpProbeTool(BaseTool):
                 started_at=started,
             )
         payload = {"base_url": redact_url(base_url), "method": method, "results": results}
-        preview = json.dumps(payload, ensure_ascii=False)[: self.spec().max_preview_bytes]
+        payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        preview = payload_bytes.decode("utf-8")[: self.spec().max_preview_bytes]
+        ref = self._write_artifact(
+            ctx,
+            payload_bytes,
+            media_type="application/json",
+            observation_source=ObservationSource.LOCAL_DERIVATION,
+            source_action_id=action_id or None,
+            max_output_bytes=self.spec().max_output_bytes,
+        )
         return ToolResult(
             action_id=action_id,
             tool_id=self.spec().tool_id,
@@ -189,7 +198,7 @@ class HttpProbeTool(BaseTool):
             finished_at=utc_now(),
             duration_ms=int((utc_now() - started).total_seconds() * 1000),
             preview=preview,
-            artifact_refs=[],
+            artifact_refs=[ref],
             metadata=payload,
-            raw_complete=False,
+            raw_complete=ref.raw_complete,
         )

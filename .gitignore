@@ -12,4 +12,5 @@ runs/
 *.sqlite3-shm
 *.log
 .env
+vpn/
 .DS_Store

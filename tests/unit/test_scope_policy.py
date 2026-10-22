@@ -7,7 +7,7 @@ import pytest
 
 from ctf_agent.bootstrap import build_catalog
 from ctf_agent.blackboard.store import Blackboard
-from ctf_agent.contracts import TaskDecision, TaskRecord
+from ctf_agent.contracts import TaskDecision, TaskRecord, ToolCall
 from ctf_agent.policy.precheck import Prechecker
 from ctf_agent.policy.scope import ScopeChecker
 from helpers import make_budget, make_run, make_scope
@@ -102,6 +102,74 @@ def test_command_scope_denies_network_tools():
     checker = ScopeChecker()
     assert not checker.check_command(["curl", "http://x"])[0]
     assert checker.check_command(["python3", "-c", "print(1)"])[0]
+
+
+def test_check_tcp_requires_raw_tcp_authorization():
+    checker = ScopeChecker()
+    scope = make_scope(allowed_hosts=["127.0.0.1"])
+    allowed, reason, addresses = checker.check_tcp("127.0.0.1", 8080, scope)
+    assert not allowed
+    assert "raw TCP" in reason
+    assert addresses == []
+
+
+def test_check_tcp_checks_port_and_deny_list():
+    checker = ScopeChecker()
+    scope = make_scope(
+        allowed_hosts=["127.0.0.1"], allowed_ports=[6379], allow_raw_tcp=True
+    )
+    allowed, reason, addresses = checker.check_tcp("127.0.0.1", 6379, scope)
+    assert allowed
+    assert addresses == [(socket.AF_INET, ("127.0.0.1", 6379))]
+    assert not checker.check_tcp("127.0.0.1", 6380, scope)[0]
+
+    denied = make_scope(
+        allowed_hosts=["127.0.0.1"],
+        allow_raw_tcp=True,
+        deny_hosts=["127.0.0.1"],
+    )
+    assert not checker.check_tcp("127.0.0.1", 6379, denied)[0]
+
+
+def test_check_tcp_resolves_once_and_checks_all_addresses(monkeypatch):
+    checker = ScopeChecker()
+    scope = make_scope(allowed_cidrs=["10.0.0.0/24"], allow_raw_tcp=True)
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))
+        ],
+    )
+    allowed, reason, addresses = checker.check_tcp("internal.test", 6379, scope)
+    assert allowed
+    assert addresses == [(socket.AF_INET, ("10.0.0.5", 6379))]
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port)),
+        ],
+    )
+    assert not checker.check_tcp("internal.test", 6379, scope)[0]
+
+
+def test_check_tcp_reserved_endpoint_and_dns_failure(monkeypatch):
+    checker = ScopeChecker({"127.0.0.1:6379"})
+    scope = make_scope(allowed_hosts=["127.0.0.1"], allow_raw_tcp=True)
+    assert not checker.check_tcp("127.0.0.1", 6379, scope)[0]
+
+    def fail(*args, **kwargs):
+        raise socket.gaierror("no such host")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail)
+    allowed, reason, addresses = checker.check_tcp("missing.test", 6379, scope)
+    assert not allowed
+    assert "DNS" in reason
+    assert addresses == []
 
 
 def test_precheck_decision_and_call(board: Blackboard):
@@ -210,6 +278,86 @@ def test_precheck_decision_and_call(board: Blackboard):
         idempotency_key="idem-cmd",
     )
     decision = prechecker.precheck_call(denied_cmd, local_spec, task3, run, budget)
+    assert not decision.allowed and decision.reason_code == "scope"
+
+
+def test_precheck_tcp_and_local_python(board: Blackboard):
+    run = make_run(
+        board,
+        scope=make_scope(
+            allowed_hosts=["127.0.0.1"],
+            allowed_ports=[6379],
+            allow_raw_tcp=True,
+        ),
+    )
+    catalog = build_catalog(profile="production", enable_local_python=True)
+    checker = ScopeChecker()
+    prechecker = Prechecker(
+        checker,
+        known_artifact=lambda artifact_id: artifact_id == "art-known",
+        allowed_high_risk_tools={"local.python"},
+    )
+    budget = board.budget_state(run.run_id)
+
+    tcp_decision = TaskDecision(
+        kind="act",
+        hypothesis="redis",
+        objective="query redis",
+        expected_observation="reply",
+        allowed_capabilities=["tcp.exchange"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=1,
+        max_seconds=10,
+    )
+    tcp_task = board.create_task(run, tcp_decision, "task-tcp")
+    tcp_spec = catalog.get("tcp.exchange").spec()
+    tcp_call = ToolCall(
+        action_id="act-tcp",
+        run_id=run.run_id,
+        task_id=tcp_task.task_id,
+        tool_id="tcp.exchange",
+        tool_version="1",
+        arguments={"host": "127.0.0.1", "port": 6379},
+        idempotency_key="idem-tcp",
+    )
+    assert prechecker.precheck_call(tcp_call, tcp_spec, tcp_task, run, budget).allowed
+    bad_port = tcp_call.model_copy(
+        update={"arguments": {"host": "127.0.0.1", "port": 6380}}
+    )
+    assert not prechecker.precheck_call(bad_port, tcp_spec, tcp_task, run, budget).allowed
+
+    py_decision = TaskDecision(
+        kind="act",
+        hypothesis="decode",
+        objective="decode data",
+        expected_observation="stdout",
+        allowed_capabilities=["local.python"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=1,
+        max_seconds=10,
+    )
+    py_task = board.create_task(run, py_decision, "task-py")
+    py_spec = catalog.get("local.python").spec()
+    py_call = ToolCall(
+        action_id="act-py",
+        run_id=run.run_id,
+        task_id=py_task.task_id,
+        tool_id="local.python",
+        tool_version="1",
+        arguments={"code": "print(1)"},
+        idempotency_key="idem-py",
+    )
+    assert prechecker.precheck_call(py_call, py_spec, py_task, run, budget).allowed
+    bad_artifact = py_call.model_copy(
+        update={"arguments": {"code": "print(1)", "stdin_artifact_id": "art-missing"}}
+    )
+    decision = prechecker.precheck_call(bad_artifact, py_spec, py_task, run, budget)
+    assert not decision.allowed and decision.reason_code == "artifact"
+
+    no_raw_tcp = make_scope(allowed_hosts=["127.0.0.1"], allowed_ports=[6379])
+    run2 = make_run(board, scope=no_raw_tcp, instance_id="inst-no-tcp")
+    task2 = board.create_task(run2, tcp_decision, "task-tcp-2")
+    decision = prechecker.precheck_call(tcp_call, tcp_spec, task2, run2, budget)
     assert not decision.allowed and decision.reason_code == "scope"
 
 

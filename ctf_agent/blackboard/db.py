@@ -119,6 +119,47 @@ CREATE TABLE IF NOT EXISTS claims (
 );
 CREATE INDEX IF NOT EXISTS idx_claims_run ON claims(run_id, status);
 
+CREATE TABLE IF NOT EXISTS facts (
+    fact_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    data_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL,
+    observation_source TEXT NOT NULL,
+    evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+    source_action_id TEXT,
+    source_intent_id TEXT,
+    verified_by TEXT,
+    verification_basis TEXT,
+    fact_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(run_id, fact_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_facts_run ON facts(run_id, kind, status);
+
+CREATE TABLE IF NOT EXISTS intents (
+    intent_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    task_id TEXT,
+    from_fact_ids_json TEXT NOT NULL DEFAULT '[]',
+    expected_fact_kind TEXT,
+    direction TEXT NOT NULL DEFAULT 'other',
+    objective TEXT NOT NULL DEFAULT '',
+    hypothesis TEXT,
+    expected_observation TEXT,
+    timebox_seconds INTEGER,
+    status TEXT NOT NULL,
+    produced_fact_id TEXT,
+    failure_reason TEXT,
+    deviations_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_intents_run ON intents(run_id, status, created_at);
+
 CREATE TABLE IF NOT EXISTS flag_candidates (
     candidate_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,

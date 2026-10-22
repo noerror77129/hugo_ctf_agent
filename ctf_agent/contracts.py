@@ -81,6 +81,36 @@ class ClaimStrength(str, Enum):
     STRONG = "strong"
 
 
+class FactKind(str, Enum):
+    """Typed engagement facts (Sapper-style), deliberately generic."""
+
+    HOST = "host"
+    SERVICE = "service"
+    ENDPOINT = "endpoint"
+    CONTRACT = "contract"
+    CREDENTIAL = "credential"
+    SESSION = "session"
+    PRIMITIVE = "primitive"
+    LOOT = "loot"
+    FLAG = "flag"
+    OTHER = "other"
+
+
+class FactStatus(str, Enum):
+    UNVERIFIED = "unverified"
+    VERIFIED = "verified"
+    REFUTED = "refuted"
+
+
+class IntentStatus(str, Enum):
+    OPEN = "open"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+    EXPIRED = "expired"
+    REJECTED = "rejected"
+
+
 class CandidateStatus(str, Enum):
     NEW = "new"
     ECHO_SUPPRESSED = "echo_suppressed"
@@ -139,8 +169,10 @@ class SideEffectClass(str, Enum):
 
 class ScopeCheck(str, Enum):
     HTTP_URL = "http_url"
+    TCP = "tcp"
     ARTIFACT_REF = "artifact_ref"
     COMMAND_ARGV = "command_argv"
+    LOCAL_PYTHON = "local_python"
     NONE = "none"
 
 
@@ -170,6 +202,9 @@ class Scope(_Base):
     deny_cidrs: list[str] = Field(default_factory=lambda: list(DEFAULT_DENY_CIDRS))
     allow_insecure_tls: bool = False
     allow_broad_cidrs: bool = False
+    # Raw TCP is a separate authorization from HTTP(S).  A web-only scope must
+    # not silently authorize telnet/Redis/custom protocols.
+    allow_raw_tcp: bool = False
 
     @field_validator("allowed_hosts", "deny_hosts")
     @classmethod
@@ -321,6 +356,9 @@ class TaskDecision(_Base):
     kind: DecisionKind
 
     # act
+    # General direction label used for stall detection.  It is not a
+    # challenge-specific hint; unknown/blank values normalize to "other".
+    direction: str = Field(default="other", max_length=64)
     hypothesis: str | None = Field(default=None, max_length=4000)
     objective: str | None = Field(default=None, max_length=2000)
     expected_observation: str | None = Field(default=None, max_length=2000)
@@ -329,6 +367,14 @@ class TaskDecision(_Base):
     max_tool_calls: int | None = None
     max_seconds: int | None = None
     stop_on: list[str] = Field(default_factory=list)
+
+    # Intent graph: an act is an edge from existing facts toward a new typed
+    # fact.  Optional for backward compatibility; the planner prompt requires
+    # them for new acts and the runner validates any that are supplied.
+    from_fact_ids: list[str] = Field(default_factory=list)
+    expected_fact_kind: FactKind | None = None
+    timebox_seconds: int | None = None
+    doc: str | None = Field(default=None, max_length=3000)
 
     # inspect
     artifact_refs: list[str] = Field(default_factory=list)
@@ -339,6 +385,12 @@ class TaskDecision(_Base):
     reason: str | None = Field(default=None, max_length=4000)
     proposed_outcome: str | None = None
     evidence_refs: list[str] = Field(default_factory=list)
+
+    @field_validator("direction")
+    @classmethod
+    def _normalize_direction(cls, value: str) -> str:
+        text = str(value or "").strip().lower()
+        return text[:64] or "other"
 
     @model_validator(mode="after")
     def _conditional_fields(self) -> "TaskDecision":
@@ -361,6 +413,8 @@ class TaskDecision(_Base):
                 raise ValueError("act decision requires allowed_capabilities")
             if int(self.max_tool_calls or 0) <= 0 or int(self.max_seconds or 0) <= 0:
                 raise ValueError("act decision limits must be positive")
+            if self.timebox_seconds is not None and int(self.timebox_seconds) <= 0:
+                raise ValueError("timebox_seconds must be positive")
             forbidden = self.model_fields_set & {
                 "artifact_refs",
                 "offset_bytes",
@@ -377,6 +431,7 @@ class TaskDecision(_Base):
             if self.offset_bytes < 0 or not 1 <= self.limit_bytes <= 65536:
                 raise ValueError("inspect byte range is invalid")
             forbidden = self.model_fields_set & {
+                "direction",
                 "hypothesis",
                 "objective",
                 "expected_observation",
@@ -385,6 +440,10 @@ class TaskDecision(_Base):
                 "max_tool_calls",
                 "max_seconds",
                 "stop_on",
+                "from_fact_ids",
+                "expected_fact_kind",
+                "timebox_seconds",
+                "doc",
                 "reason",
                 "proposed_outcome",
                 "evidence_refs",
@@ -395,6 +454,7 @@ class TaskDecision(_Base):
             if not self.reason:
                 raise ValueError("finish decision requires reason")
             forbidden = self.model_fields_set & {
+                "direction",
                 "hypothesis",
                 "objective",
                 "expected_observation",
@@ -403,6 +463,10 @@ class TaskDecision(_Base):
                 "max_tool_calls",
                 "max_seconds",
                 "stop_on",
+                "from_fact_ids",
+                "expected_fact_kind",
+                "timebox_seconds",
+                "doc",
                 "artifact_refs",
                 "offset_bytes",
                 "limit_bytes",
@@ -433,6 +497,10 @@ class TaskOutcome(_Base):
     accepted_new_flags: int = 0
     tool_calls: int = 0
     model_format_error: bool = False
+    # Model-declared typed facts.  They stay unverified until the verifier
+    # accepts their evidence; deterministic tool ingestion does not use this.
+    fact_drafts: list[dict[str, Any]] = Field(default_factory=list)
+    deviations: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +637,55 @@ class Claim(_Base):
     quoted_value: str | None = Field(default=None, max_length=4096, repr=False)
     claim_hash: str
     created_at: datetime = Field(default_factory=utc_now)
+
+
+class Fact(_Base):
+    """An immutable typed engagement fact.
+
+    Facts are the unit of progress.  Unlike free-form claims, a fact has a
+    kind, structured data, and evidence refs; the frontier is computed from
+    facts and intents, not from model prose.
+    """
+
+    schema_version: Literal[1] = SCHEMA_VERSION
+    fact_id: str
+    run_id: str
+    kind: FactKind
+    title: str = Field(max_length=120)
+    description: str = Field(default="", max_length=1000)
+    data: dict[str, Any] = Field(default_factory=dict)
+    status: FactStatus = FactStatus.UNVERIFIED
+    observation_source: ObservationSource = ObservationSource.MODEL_TEXT
+    evidence_refs: list[str] = Field(default_factory=list)
+    source_action_id: str | None = None
+    source_intent_id: str | None = None
+    verified_by: str | None = None
+    verification_basis: str | None = None
+    fact_hash: str
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class IntentRecord(_Base):
+    """One bounded engagement intent (edge from facts to an expected fact)."""
+
+    schema_version: Literal[1] = SCHEMA_VERSION
+    intent_id: str
+    run_id: str
+    task_id: str | None = None
+    from_fact_ids: list[str] = Field(default_factory=list)
+    expected_fact_kind: FactKind | None = None
+    direction: str = "other"
+    objective: str = Field(default="", max_length=2000)
+    hypothesis: str | None = Field(default=None, max_length=4000)
+    expected_observation: str | None = Field(default=None, max_length=2000)
+    timebox_seconds: int | None = None
+    status: IntentStatus = IntentStatus.OPEN
+    produced_fact_id: str | None = None
+    failure_reason: str | None = None
+    deviations: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
 
 
 class FlagCandidate(_Base):
@@ -740,6 +857,10 @@ class Snapshot(_Base):
     official: dict[str, Any]
     budget: dict[str, Any]
     facts: dict[str, Any]
+    # Typed fact graph: facts, frontier, intents and counts.  Separate from
+    # ``facts`` (claim groups) above for backward compatibility.
+    fact_graph: dict[str, Any] = Field(default_factory=dict)
+    working_state: dict[str, Any] = Field(default_factory=dict)
     artifacts: list[dict[str, Any]] = Field(default_factory=list)
     recent_events: list[dict[str, Any]] = Field(default_factory=list)
     capabilities: list[dict[str, Any]] = Field(default_factory=list)

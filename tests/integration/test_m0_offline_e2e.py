@@ -26,8 +26,8 @@ pytestmark = pytest.mark.integration
 
 
 def _act(hypothesis: str = "fixture contains a flag", capabilities=None,
-         max_tool_calls: int = 3) -> dict:
-    return {
+         max_tool_calls: int = 3, **overrides) -> dict:
+    data = {
         "kind": "act",
         "hypothesis": hypothesis,
         "objective": "read the fixture and inspect the raw response",
@@ -37,6 +37,8 @@ def _act(hypothesis: str = "fixture contains a flag", capabilities=None,
         "max_seconds": 30,
         "stop_on": ["hypothesis_confirmed", "hypothesis_rejected"],
     }
+    data.update(overrides)
+    return data
 
 
 def _tool(fixture_id: str = "resp1", note: str | None = None) -> dict:
@@ -560,3 +562,115 @@ def test_planner_over_budget_is_clamped_not_rejected(tmp_path):
     finally:
         board.close()
 
+
+
+def test_act_records_intent_and_closes_it(tmp_path):
+    seed = Blackboard(tmp_path / "state")
+    run = make_run(seed)
+    seed.close()
+    platform = make_platform()
+    outcome, board, platform, _ = _execute(
+        tmp_path,
+        run=run,
+        script_items=[
+            (
+                "prime_minister",
+                _act(
+                    direction="recon",
+                    from_fact_ids=[],
+                    expected_fact_kind="endpoint",
+                    timebox_seconds=20,
+                ),
+            ),
+            ("executor", _tool()),
+            ("executor", _done()),
+            ("prime_minister", _finish()),
+        ],
+        fixtures={"resp1": {"body": "hello", "source_class": "target_direct"}},
+        platform=platform,
+    )
+    try:
+        intents = board.list_intents(run.run_id)
+        assert len(intents) == 1
+        intent = intents[0]
+        assert intent.expected_fact_kind.value == "endpoint"
+        assert intent.timebox_seconds == 20
+        assert intent.status.value in {"failed", "expired"}
+        assert intent.finished_at is not None
+    finally:
+        board.close()
+
+
+def test_act_with_unknown_fact_is_rejected_before_task_creation(tmp_path):
+    seed = Blackboard(tmp_path / "state")
+    run = make_run(seed)
+    seed.close()
+    platform = make_platform()
+    outcome, board, platform, _ = _execute(
+        tmp_path,
+        run=run,
+        script_items=[
+            (
+                "prime_minister",
+                _act(
+                    direction="auth",
+                    from_fact_ids=["fact-missing"],
+                    expected_fact_kind="credential",
+                ),
+            ),
+            ("prime_minister", _finish()),
+        ],
+        fixtures={},
+        platform=platform,
+    )
+    try:
+        assert board.list_tasks(run.run_id) == []
+        events = board.list_events(run.run_id, limit=1000)
+        rejected = [event for event in events if event.type == "intent_rejected"]
+        assert rejected
+        assert "unknown fact ids" in str(rejected[0].payload)
+    finally:
+        board.close()
+
+
+def test_require_fact_grounding_rejects_ungrounded_act(tmp_path):
+    from ctf_agent import facts as fact_ingest
+
+    seed = Blackboard(tmp_path / "state")
+    run = make_run(seed)
+    fact_ingest_fact = fact_ingest.model_fact(
+        run,
+        {
+            "kind": "endpoint",
+            "title": "homepage",
+            "description": "GET / -> 200",
+            "data": {"url": "http://127.0.0.1:8080/", "status": 200},
+        },
+        intent_id=None,
+        action_id=None,
+        evidence_refs=["art-seed"],
+    )
+    # Facts must reference a real artifact; insert the artifact row directly
+    # is unnecessary because grounding only checks fact existence.
+    seed.add_fact(fact_ingest_fact)
+    seed.close()
+    platform = make_platform()
+    outcome, board, platform, _ = _execute(
+        tmp_path,
+        run=run,
+        script_items=[
+            ("prime_minister", _act(direction="auth", hypothesis="no facts cited")),
+            ("prime_minister", _finish()),
+        ],
+        fixtures={},
+        platform=platform,
+        agent=make_agent(require_fact_grounding=True),
+    )
+    try:
+        events = board.list_events(run.run_id, limit=1000)
+        rejected = [event for event in events if event.type == "intent_rejected"]
+        assert rejected
+        assert "expected_fact_kind" in str(rejected[0].payload)
+        assert board.list_tasks(run.run_id) == []
+    finally:
+        board.close()

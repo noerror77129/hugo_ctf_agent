@@ -165,6 +165,7 @@ class AgentConfig(_ConfigBase):
     tool_profile: Literal["production", "test"] = "production"
     strict_contracts: bool = True
     enable_local_command: bool = False
+    enable_local_python: bool = False
     local_command_allowlist: list[str] = Field(
         default_factory=lambda: [
             "python3",
@@ -189,6 +190,15 @@ class AgentConfig(_ConfigBase):
     max_repeated_action: int = 2
     max_consecutive_rejections: int = 4
     max_inspect_without_new: int = 2
+    max_direction_stalled_tasks: int = 2
+    # Run-scoped circuit breaker: identical result for the same
+    # tool+method+endpoint family this many times locks the family.
+    max_family_repeats: int = 10
+    # Independent progress audit cadence in executed tool calls (0 disables).
+    progress_audit_every_steps: int = 10
+    # When true, an act must cite existing facts and declare the expected
+    # fact kind once the run has any facts.  Benchmark configs enable it.
+    require_fact_grounding: bool = False
     snapshot: SnapshotLimits = Field(default_factory=SnapshotLimits)
     success_criteria: SuccessCriteria | None = None
     cleanup_instances: bool = True
@@ -201,6 +211,8 @@ class AgentConfig(_ConfigBase):
         "max_repeated_action",
         "max_consecutive_rejections",
         "max_inspect_without_new",
+        "max_direction_stalled_tasks",
+        "max_family_repeats",
         "local_command_timeout_seconds",
         "local_command_max_output_bytes",
     )
@@ -208,6 +220,13 @@ class AgentConfig(_ConfigBase):
     def _positive(cls, value: int) -> int:
         if int(value) <= 0:
             raise ValueError("value must be positive")
+        return int(value)
+
+    @field_validator("progress_audit_every_steps")
+    @classmethod
+    def _nonnegative(cls, value: int) -> int:
+        if int(value) < 0:
+            raise ValueError("value must be zero or positive")
         return int(value)
 
 

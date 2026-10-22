@@ -24,6 +24,9 @@ class ScriptedModelGateway:
         self.queue: list[ScriptedItem] = []
         self.prompts: list[dict[str, Any]] = []
         self.usage_store = usage_store
+        # Optional roles let the executor enable the independent progress
+        # audit in tests without a real ModelsConfig.
+        self.roles: set[str] = {"prime_minister", "executor"}
 
     def add(self, role: str, payload: str | dict[str, Any], *,
             expect_contains: str | None = None, fail: str | None = None) -> "ScriptedModelGateway":

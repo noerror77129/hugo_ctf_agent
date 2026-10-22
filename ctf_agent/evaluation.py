@@ -148,6 +148,7 @@ def _execute_case(case: dict[str, Any], errors: list[str]) -> dict[str, Any]:
         "state_dir": ".",
         "tool_profile": "test",
         "enable_local_command": False,
+        "enable_local_python": False,
         "log_level": "WARNING",
     }
     config_data.update(case.get("agent") or {})

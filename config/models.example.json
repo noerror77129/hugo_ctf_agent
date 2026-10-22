@@ -55,6 +55,10 @@
     "executor": {
       "required_capabilities": [],
       "chain": ["exec-primary"]
+    },
+    "auditor": {
+      "required_capabilities": [],
+      "chain": ["exec-primary"]
     }
   }
 }

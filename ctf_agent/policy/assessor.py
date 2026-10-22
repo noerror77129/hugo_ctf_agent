@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import base64
 from typing import Any, Callable
-from urllib.parse import unquote, unquote_plus
+from urllib.parse import parse_qsl, unquote, unquote_plus
 
 from ..contracts import (
     ArtifactRef,
@@ -34,6 +34,28 @@ FLAG_SCAN_SOURCES = {
     ObservationSource.TARGET_SCRIPT,
     ObservationSource.ARTIFACT,
 }
+
+
+def _request_field_names(arguments: dict[str, Any]) -> list[str]:
+    names: set[str] = set()
+    json_body = arguments.get("json")
+    if isinstance(json_body, dict):
+        names.update(str(key) for key in json_body)
+    data = arguments.get("data")
+    if isinstance(data, str):
+        names.update(
+            name for name, _value in parse_qsl(data, keep_blank_values=True)
+        )
+    multipart = arguments.get("multipart")
+    if isinstance(multipart, dict):
+        names.update(str(key) for key in multipart)
+    params = arguments.get("params")
+    if isinstance(params, dict):
+        names.update(str(key) for key in params)
+    headers = arguments.get("headers")
+    if isinstance(headers, dict):
+        names.update(str(key) for key in headers)
+    return sorted(names)[:24]
 
 
 def _string_variants(value: str) -> set[str]:
@@ -250,9 +272,13 @@ class Assessor:
         ref = result.artifact_refs[0]
         metadata = result.metadata
         if call.tool_id == "http.request":
+            redirects = metadata.get("redirects") or []
+            fields = _request_field_names(call.arguments)
             text = (
                 f"HTTP {metadata.get('method', '')} {redact_url(str(metadata.get('url', '')))} "
                 f"-> {metadata.get('status_code')} "
+                f"final={redact_url(str(metadata.get('final_url', '')))} "
+                f"redirects={len(redirects)} fields={fields} "
                 f"({metadata.get('bytes_read', 0)} bytes, sha256 {ref.sha256[:12]})"
             )
             claim_type = "http_observation"
@@ -266,6 +292,57 @@ class Assessor:
         elif call.tool_id == "local.command":
             text = (
                 f"本地命令 {metadata.get('argv', ['?'])[0]} exit={metadata.get('exit_code')} "
+                f"(sha256 {ref.sha256[:12]})"
+            )
+            claim_type = "local_observation"
+        elif call.tool_id == "http.download":
+            text = (
+                f"HTTP download {redact_url(str(metadata.get('url', '')))} "
+                f"-> {metadata.get('status_code')} "
+                f"file={metadata.get('filename')} "
+                f"materialized={metadata.get('sandbox_path')} "
+                f"({metadata.get('bytes_read', 0)} bytes, sha256 {ref.sha256[:12]})"
+            )
+            claim_type = "download_observation"
+        elif call.tool_id == "http.probe_paths":
+            results = metadata.get("results") or []
+            hits = [
+                f"{item.get('path')}={item.get('status')}"
+                for item in results
+                if isinstance(item, dict)
+                and item.get("status") not in (None, 404)
+            ][:10]
+            text = (
+                f"probe {redact_url(str(metadata.get('base_url', '')))} "
+                f"-> {len(results)} paths; hits: {', '.join(hits) or 'none'}"
+            )
+            claim_type = "surface_observation"
+        elif call.tool_id == "js.extract_endpoints":
+            endpoints = [str(item) for item in (metadata.get("endpoints") or [])]
+            text = (
+                f"js.extract_endpoints -> {len(endpoints)} endpoints: "
+                f"{', '.join(endpoints[:10]) or 'none'}"
+            )
+            claim_type = "surface_observation"
+        elif call.tool_id == "tcp.exchange":
+            text = (
+                f"TCP {metadata.get('host')}:{metadata.get('port')} "
+                f"-> {metadata.get('bytes_read', 0)} bytes "
+                f"(sha256 {ref.sha256[:12]})"
+            )
+            claim_type = "tcp_observation"
+        elif call.tool_id == "redis.command":
+            text = (
+                f"Redis {metadata.get('host')}:{metadata.get('port')} "
+                f"commands={len(metadata.get('commands') or [])} "
+                f"-> {metadata.get('bytes_read', 0)} bytes "
+                f"(sha256 {ref.sha256[:12]})"
+            )
+            claim_type = "redis_observation"
+        elif call.tool_id == "local.python":
+            text = (
+                f"local.python exit={metadata.get('exit_code')} "
+                f"code_sha256 {str(metadata.get('code_sha256', ''))[:12]} "
                 f"(sha256 {ref.sha256[:12]})"
             )
             claim_type = "local_observation"

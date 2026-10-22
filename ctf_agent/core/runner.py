@@ -23,7 +23,12 @@ from ..contracts import (
     Claim,
     ClaimStatus,
     ClaimStrength,
+    Fact,
+    FactKind,
+    FactStatus,
     FailureClass,
+    IntentRecord,
+    IntentStatus,
     ObservationOutcome,
     ObservationSource,
     Run,
@@ -39,6 +44,9 @@ from ..contracts import (
     ToolResultStatus,
     ToolSpec,
 )
+from .. import facts as fact_ingest
+from .. import progress as progress_signals
+from .. import verify as fact_verify
 from ..errors import (
     ArtifactAccessError,
     BudgetExhausted,
@@ -147,11 +155,20 @@ class ObservationSinkImpl:
         self.last_context: dict[str, Any] | None = None
         self.recent_signatures: dict[str, tuple[int, int]] = {}
         self.evidence_signatures = evidence_signatures
+        self.new_facts: list[str] = []
         self.cookie_jar = cookie_jar or OriginCookieJar()
         self.started = time.monotonic()
 
     def budget_state(self) -> BudgetState:
         return self.board.budget_state(self.run.run_id)
+
+    def working_state(self) -> dict[str, Any]:
+        return self.board.working_state(
+            self.run.run_id,
+            max_family_repeats=int(
+                getattr(self.deps.config, "max_family_repeats", 0) or 0
+            ),
+        )
 
     def should_stop(self) -> bool:
         if self.stop:
@@ -192,6 +209,26 @@ class ObservationSinkImpl:
                 "identical tool call produced no new evidence; change the hypothesis or arguments",
             )
 
+        # Run-scoped circuit breaker: task-local counters reset at every task,
+        # so a planner could otherwise re-issue the same request forever.
+        family_threshold = int(
+            getattr(self.deps.config, "max_family_repeats", 0) or 0
+        )
+        if family_threshold > 0:
+            locked = self.board.family_locked(
+                self.run.run_id, call.tool_id, call.arguments, family_threshold
+            )
+            if locked:
+                return self._rejected(
+                    call,
+                    "family_locked",
+                    (
+                        f"request family {locked['family']} already returned the "
+                        f"same result {locked['repeats']} times; change endpoint, "
+                        "method or direction instead of another parameter variant"
+                    ),
+                )
+
         precheck = self.deps.prechecker.precheck_call(call, spec, task, self.run, budget)
         if not precheck.allowed:
             self.board.append_event(
@@ -227,6 +264,9 @@ class ObservationSinkImpl:
                 "action_id": call.action_id,
                 "timeout_seconds": call.timeout_seconds or spec.default_timeout_seconds,
                 "enable_local_command": bool(self.deps.config.enable_local_command),
+                "enable_local_python": bool(
+                    getattr(self.deps.config, "enable_local_python", False)
+                ),
                 "local_command_allowlist": list(self.deps.config.local_command_allowlist),
                 "local_command_timeout_seconds": self.deps.config.local_command_timeout_seconds,
                 "state_dir": str(self.board.state_dir),
@@ -251,6 +291,26 @@ class ObservationSinkImpl:
             }
         )
         assessment = self.deps.assessor.assess(self.run, call, spec, result)
+        # Progress is decided by what the target returned, not by how the model
+        # describes it.  Repeating the same endpoint/status/body is not progress
+        # even if the next claim is worded differently.
+        observation = progress_signals.observation_signature(
+            call.tool_id, call.arguments, result.model_dump(mode="json")
+        )
+        if observation:
+            self._mark_evidence(observation)
+        # Deterministic engagement facts.  These do not depend on model text
+        # and are what the frontier is computed from.
+        for fact in fact_ingest.ingest_observation(
+            self.run,
+            call,
+            result,
+            observation_source=assessment.observation_source,
+            raw_complete=assessment.raw_complete,
+        ):
+            stored, created = self.board.add_fact(fact)
+            if created:
+                self.new_facts.append(stored.fact_id)
         failure = assessment.failure_class.value
         if result.status in {
             ToolResultStatus.TIMEOUT,
@@ -268,14 +328,7 @@ class ObservationSinkImpl:
             self.run, task, call, spec, result, assessment
         )
         if automatic is not None:
-            stored = self.board.add_claim(automatic)
-            if (
-                stored.claim_id == automatic.claim_id
-                and automatic.status in {ClaimStatus.OBSERVED, ClaimStatus.VERIFIED}
-                and automatic.strength != ClaimStrength.NONE
-            ):
-                self._mark_evidence(f"claim|{automatic.claim_type}|{automatic.text}")
-            claims.append(stored)
+            claims.append(self.board.add_claim(automatic))
 
         raw_bytes = None
         if result.artifact_refs:
@@ -355,6 +408,17 @@ class ObservationSinkImpl:
                         SubmissionStatus.DUPLICATE,
                     }:
                         self.accepted_new_flags += max(0, int(receipt.new_flag_count))
+                        self.board.add_fact(
+                            fact_ingest.flag_fact(
+                                self.run,
+                                value_sha256=stored.value_sha256,
+                                evidence=[stored.evidence_ref]
+                                if stored.evidence_ref
+                                else [],
+                                action_id=stored.action_id,
+                                accepted=True,
+                            )
+                        )
                         self.stop = True
                         updated = self.board.get_run(self.run.run_id)
                         if updated.official_is_completed or (
@@ -417,8 +481,12 @@ class ObservationSinkImpl:
                 tainted_hashes=tainted,
             )
             stored = self.board.add_claim(claim)
-            if stored.claim_id == claim.claim_id:
-                self._mark_evidence(f"claim|{claim.claim_type}|{claim.text}")
+            if stored.claim_id == claim.claim_id and claim.quoted_value:
+                # A claim only adds evidence when it pins an exact raw value;
+                # paraphrased summaries of an already-seen response do not.
+                self._mark_evidence(
+                    f"claim|{claim.claim_type}|{claim.quoted_value}"
+                )
             created.append(stored)
         return created
 
@@ -475,6 +543,18 @@ class ObservationSinkImpl:
         )
 
 
+_MAX_RUN_FORMAT_ERRORS = 3
+
+
+def _direction_is_stalled(
+    direction_state: dict[str, Any], direction: str, threshold: int
+) -> bool:
+    if threshold <= 0:
+        return False
+    state = direction_state.get(direction) or {}
+    return int(state.get("budget_exhausted_streak", 0)) >= threshold
+
+
 def _clamp_act_decision(decision: TaskDecision, run: Run,
                         budget: BudgetState) -> tuple[TaskDecision, dict[str, Any] | None]:
     """Clamp model-requested task limits to the code-enforced budget.
@@ -507,6 +587,13 @@ def _clamp_act_decision(decision: TaskDecision, run: Run,
             "requested": requested_seconds,
             "applied": cap_seconds,
         }
+    applied_timebox = decision.timebox_seconds
+    if applied_timebox is not None and int(applied_timebox) > applied_seconds:
+        changes["timebox_seconds"] = {
+            "requested": int(applied_timebox),
+            "applied": applied_seconds,
+        }
+        applied_timebox = applied_seconds
     if not changes:
         return decision, None
     return (
@@ -514,6 +601,7 @@ def _clamp_act_decision(decision: TaskDecision, run: Run,
             update={
                 "max_tool_calls": applied_calls,
                 "max_seconds": applied_seconds,
+                "timebox_seconds": applied_timebox,
             }
         ),
         changes,
@@ -604,8 +692,55 @@ class Runner:
                     item.model_dump(mode="json")
                     for item in self.deps.memory.search(run.goal, limit=5)
                 ]
-                snapshot = board.snapshot(self.run_id, limits, capabilities, memory)
+                snapshot = board.snapshot(
+                    self.run_id,
+                    limits,
+                    capabilities,
+                    memory,
+                    max_family_repeats=int(
+                        getattr(self.deps.config, "max_family_repeats", 0) or 0
+                    ),
+                )
                 decision = self.deps.pm.decide(snapshot, run, capabilities)
+                if decision.kind.value == "act":
+                    direction = (
+                        str(decision.direction or "other").strip().lower() or "other"
+                    )
+                    direction_state = (
+                        (snapshot.working_state or {}).get("direction_state", {}) or {}
+                    )
+                    stalled = int(
+                        (direction_state.get(direction, {}) or {}).get(
+                            "budget_exhausted_streak", 0
+                        )
+                    )
+                    if _direction_is_stalled(
+                        direction_state,
+                        direction,
+                        int(self.deps.config.max_direction_stalled_tasks),
+                    ):
+                        board.append_event(
+                            self.run_id,
+                            "decision_direction_stalled",
+                            {
+                                "direction": direction,
+                                "budget_exhausted_streak": stalled,
+                                "max": int(self.deps.config.max_direction_stalled_tasks),
+                                "hypothesis": (decision.hypothesis or "")[:400],
+                            },
+                        )
+                        stagnation["rejections"] = int(
+                            stagnation.get("rejections", 0)
+                        ) + 1
+                        self._persist_stagnation(stagnation, evidence_signatures)
+                        if int(stagnation["rejections"]) >= int(
+                            self.deps.config.max_consecutive_rejections
+                        ):
+                            board.transition(
+                                self.run_id, RunStatus.STOPPED, "direction_stalled"
+                            )
+                            break
+                        continue
                 if decision.kind.value == "act":
                     # Local read-only tools (current-run artifacts, local
                     # wordlists, deterministic endpoint extraction) are safe
@@ -659,6 +794,34 @@ class Runner:
                         )
                         break
                     continue
+                if decision.kind.value == "act":
+                    intent_error = self._intent_rejection(decision)
+                    if intent_error:
+                        board.append_event(
+                            self.run_id,
+                            "intent_rejected",
+                            {
+                                "reason": intent_error,
+                                "from_fact_ids": list(decision.from_fact_ids),
+                                "expected_fact_kind": (
+                                    decision.expected_fact_kind.value
+                                    if decision.expected_fact_kind
+                                    else None
+                                ),
+                            },
+                        )
+                        stagnation["rejections"] = int(
+                            stagnation.get("rejections", 0)
+                        ) + 1
+                        self._persist_stagnation(stagnation, evidence_signatures)
+                        if int(stagnation["rejections"]) >= int(
+                            self.deps.config.max_consecutive_rejections
+                        ):
+                            board.transition(
+                                self.run_id, RunStatus.STOPPED, "invalid_intent"
+                            )
+                            break
+                        continue
                 stagnation["rejections"] = 0
 
                 if decision.kind.value == "finish":
@@ -694,8 +857,31 @@ class Runner:
                     board.transition(self.run_id, RunStatus.STOPPED, "repeated_hypothesis")
                     break
 
+                intent = IntentRecord(
+                    intent_id=new_id("intent"),
+                    run_id=self.run_id,
+                    from_fact_ids=list(decision.from_fact_ids),
+                    expected_fact_kind=decision.expected_fact_kind,
+                    direction=str(decision.direction or "other"),
+                    objective=str(decision.objective or ""),
+                    hypothesis=decision.hypothesis,
+                    expected_observation=decision.expected_observation,
+                    timebox_seconds=(
+                        int(decision.timebox_seconds)
+                        if decision.timebox_seconds is not None
+                        else int(decision.max_seconds or 0)
+                    ),
+                    status=IntentStatus.OPEN,
+                )
+                board.add_intent(intent)
                 task_id = new_id("task")
                 task = board.create_task(run, decision, task_id)
+                board.update_intent(
+                    intent.intent_id,
+                    status=IntentStatus.RUNNING,
+                    task_id=task_id,
+                    started=True,
+                )
                 sink = ObservationSinkImpl(
                     self.deps,
                     run,
@@ -708,14 +894,17 @@ class Runner:
                     outcome = self.deps.executor.run_task(task, decision, sink, budget)
                 except BudgetExhausted:
                     board.finish_task(task_id, "budget exhausted", "budget_exhausted")
+                    self._fail_intent(intent, "budget_exhausted")
                     board.transition(self.run_id, RunStatus.EXHAUSTED, "budget_exhausted")
                     break
                 except ModelFormatError:
                     board.finish_task(task_id, "model format error", "model_format_error")
+                    self._fail_intent(intent, "model_format_error")
                     board.transition(self.run_id, RunStatus.BLOCKED, "model_format_error")
                     break
                 except ModelIncompatible as exc:
                     board.finish_task(task_id, str(exc), "model_incompatible")
+                    self._fail_intent(intent, str(exc))
                     board.append_event(
                         self.run_id,
                         "model_incompatible",
@@ -725,6 +914,7 @@ class Runner:
                     break
                 except ModelError as exc:
                     board.finish_task(task_id, str(exc), "model_error")
+                    self._fail_intent(intent, str(exc))
                     board.append_event(
                         self.run_id,
                         "model_failure",
@@ -734,15 +924,18 @@ class Runner:
                     break
                 except PlatformError as exc:
                     board.finish_task(task_id, str(exc), "platform_error")
+                    self._fail_intent(intent, str(exc))
                     board.transition(self.run_id, RunStatus.BLOCKED, "platform_error")
                     break
                 board.finish_task(task_id, outcome.summary, outcome.stop_reason)
+                self._finish_intent(intent, task, decision, outcome, sink)
                 self.tool_calls += sink.tool_calls
                 new_evidence = sink.new_evidence + sink.accepted_new_flags
                 if new_evidence > 0:
                     stagnation["no_progress"] = 0
                     stagnation["hypothesis_hash"] = None
                     stagnation["hypothesis_count"] = 0
+                    stagnation["format_errors"] = 0
                 else:
                     stagnation["no_progress"] = int(stagnation.get("no_progress", 0)) + 1
                     if stagnation.get("hypothesis_hash") == hypothesis_hash:
@@ -753,8 +946,28 @@ class Runner:
                         stagnation["hypothesis_hash"] = hypothesis_hash
                         stagnation["hypothesis_count"] = 1
                 if outcome.model_format_error:
-                    board.transition(self.run_id, RunStatus.BLOCKED, "executor_model_format_error")
-                    break
+                    # A malformed model action is a task-level failure, not a
+                    # reason to abort the whole run on the first occurrence.
+                    stagnation["format_errors"] = int(
+                        stagnation.get("format_errors", 0)
+                    ) + 1
+                    board.append_event(
+                        self.run_id,
+                        "executor_model_format_error",
+                        {
+                            "count": stagnation["format_errors"],
+                            "summary": outcome.summary[:1000],
+                        },
+                    )
+                    self._persist_stagnation(stagnation, evidence_signatures)
+                    if int(stagnation["format_errors"]) >= _MAX_RUN_FORMAT_ERRORS:
+                        board.transition(
+                            self.run_id,
+                            RunStatus.BLOCKED,
+                            "executor_model_format_error",
+                        )
+                        break
+                    continue
                 self._persist_stagnation(stagnation, evidence_signatures)
                 if int(stagnation["no_progress"]) >= self.deps.config.max_no_progress_tasks:
                     board.transition(self.run_id, RunStatus.STOPPED, "no_progress")
@@ -987,6 +1200,166 @@ class Runner:
             stagnation["inspect_no_new"] = 0
         else:
             stagnation["inspect_no_new"] = int(stagnation.get("inspect_no_new", 0)) + 1
+
+    def _intent_rejection(self, decision: TaskDecision) -> str | None:
+        """Validate an act's grounding before a task is created."""
+        if bool(getattr(self.deps.config, "require_fact_grounding", False)):
+            existing = self.board.list_facts(
+                self.run_id, statuses=[FactStatus.VERIFIED, FactStatus.UNVERIFIED], limit=1
+            )
+            if existing:
+                if decision.expected_fact_kind is None:
+                    return (
+                        "act must declare expected_fact_kind once facts exist "
+                        "(require_fact_grounding)"
+                    )
+                if not decision.from_fact_ids:
+                    return (
+                        "act must cite from_fact_ids once facts exist "
+                        "(require_fact_grounding)"
+                    )
+        from_facts = list(decision.from_fact_ids or [])
+        missing = []
+        wrong_run = []
+        for fact_id in from_facts:
+            fact = self.board.get_fact(fact_id)
+            if fact is None:
+                missing.append(fact_id)
+            elif fact.run_id != self.run_id:
+                wrong_run.append(fact_id)
+        if missing:
+            return f"unknown fact ids: {missing}"
+        if wrong_run:
+            return f"facts belong to another run: {wrong_run}"
+        if decision.expected_fact_kind is not None:
+            duplicate = self.board.duplicate_intent(
+                self.run_id,
+                from_facts,
+                decision.expected_fact_kind,
+                str(decision.direction or "other"),
+            )
+            if duplicate is not None:
+                return (
+                    f"duplicate intent {duplicate.intent_id} "
+                    f"({duplicate.status.value}); build on its produced fact, "
+                    "change the source facts, or change direction "
+                    "(e.g. direction=verify)"
+                )
+        return None
+
+    def _record_model_facts(
+        self, outcome: TaskOutcome, task: TaskRecord, intent_id: str
+    ) -> list[Fact]:
+        created: list[Fact] = []
+        for draft in outcome.fact_drafts:
+            if not isinstance(draft, dict):
+                continue
+            evidence = []
+            for ref in draft.get("evidence_refs") or []:
+                if not isinstance(ref, str):
+                    continue
+                try:
+                    artifact = self.board.get_artifact_ref(ref)
+                except Exception:
+                    artifact = None
+                if artifact is not None:
+                    if artifact.run_id == self.run_id:
+                        evidence.append(ref)
+                    continue
+                # An action id is also acceptable evidence: resolve it to the
+                # artifacts that action produced.
+                evidence.extend(self.board.artifact_ids_for_action(ref))
+            evidence = list(dict.fromkeys(evidence))
+            if not evidence:
+                # A model summary without a current-run artifact is not a fact.
+                continue
+            fact = fact_ingest.model_fact(
+                self.board.get_run(self.run_id),
+                draft,
+                intent_id=intent_id,
+                action_id=str(draft.get("action_id") or "") or None,
+                evidence_refs=evidence,
+            )
+            if fact is None:
+                continue
+            stored, is_new = self.board.add_fact(fact)
+            if is_new:
+                created.append(stored)
+        return created
+
+    def _finish_intent(
+        self,
+        intent: IntentRecord,
+        task: TaskRecord,
+        decision: TaskDecision,
+        outcome: TaskOutcome,
+        sink: Any,
+    ) -> None:
+        model_facts = self._record_model_facts(outcome, task, intent.intent_id)
+        # Verification must run before we decide whether the intent produced
+        # its expected fact: an unverified contract/session is not a result.
+        fact_verify.verify_pending(self.board, self.run_id)
+        produced: list[Fact] = []
+        for fact in model_facts:
+            refreshed = self.board.get_fact(fact.fact_id)
+            produced.append(refreshed or fact)
+        for fact_id in sink.new_facts:
+            fact = self.board.get_fact(fact_id)
+            if fact is not None:
+                produced.append(fact)
+        expected = intent.expected_fact_kind
+        direct_kinds = {
+            FactKind.ENDPOINT,
+            FactKind.SERVICE,
+            FactKind.LOOT,
+            FactKind.FLAG,
+            FactKind.HOST,
+        }
+        if expected is None:
+            matched = bool(produced)
+        elif expected in direct_kinds:
+            matched = any(fact.kind == expected for fact in produced)
+        else:
+            matched = any(
+                fact.kind == expected and fact.status == FactStatus.VERIFIED
+                for fact in produced
+            )
+        elapsed = max(
+            0.0, (utc_now() - task.created_at).total_seconds()
+        )
+        timebox = int(intent.timebox_seconds or decision.max_seconds or 0)
+        if matched:
+            status = IntentStatus.DONE
+        elif timebox and elapsed > timebox:
+            status = IntentStatus.EXPIRED
+        else:
+            status = IntentStatus.FAILED
+        self.board.update_intent(
+            intent.intent_id,
+            status=status,
+            produced_fact_id=produced[0].fact_id if produced else None,
+            failure_reason=(
+                None
+                if matched
+                else (outcome.summary or outcome.stop_reason)[:1000]
+            ),
+            deviations=outcome.deviations,
+        )
+
+    def _fail_intent(self, intent: IntentRecord, reason: str) -> None:
+        try:
+            current = self.board.get_intent(intent.intent_id)
+            if current is not None and current.status in {
+                IntentStatus.OPEN,
+                IntentStatus.RUNNING,
+            }:
+                self.board.update_intent(
+                    intent.intent_id,
+                    status=IntentStatus.FAILED,
+                    failure_reason=reason,
+                )
+        except Exception:
+            pass
 
     def _persist_stagnation(self, stagnation: dict[str, Any],
                             evidence_signatures: set[str]) -> None:

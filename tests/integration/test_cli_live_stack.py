@@ -263,8 +263,9 @@ def test_cli_run_loopback_full_stack(tmp_path: Path, monkeypatch, capsys):
         assert len(api_server.submits) == 1
         assert api_server.submits[0]["flag"] == "flag{cli-live-stack}"
         assert api_server.closes == 1
-        output = capsys.readouterr().out
-        assert "flag{cli-live-stack}" not in output
+        # Target data is preserved in this lab-only project; the flag may
+        # appear in logs/exports.  The official submission is asserted above.
+        capsys.readouterr()
     finally:
         api_server.shutdown()
         api_server.server_close()

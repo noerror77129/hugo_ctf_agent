@@ -6,8 +6,10 @@ redirect scoping, timeouts, output caps, artifact provenance and idempotency.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.server
+import json
 import socket
 import threading
 import time
@@ -29,6 +31,7 @@ from ctf_agent.core.runner import ScopedArtifactReader
 from ctf_agent.cookies import OriginCookieJar
 from ctf_agent.tools.base import ToolContext
 from ctf_agent.tools.local_command import LocalCommandTool, _RunResult
+from ctf_agent.tools.local_python import LocalPythonTool
 from ctf_agent.policy.scope import ScopeChecker
 
 
@@ -98,6 +101,30 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.startswith("/slow"):
             time.sleep(1.5)
             self._send(200, b"slow")
+        elif self.path.startswith("/download-big"):
+            self._send(200, b"B" * (2 * 1024 * 1024), "application/octet-stream")
+        elif self.path.startswith("/download-text"):
+            self._send(200, b"download flag{contract-download-flag}", "text/plain")
+        elif self.path.startswith("/download-disposition"):
+            body = b"disposition-body"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header(
+                "Content-Disposition", 'attachment; filename="../../evil.zip"'
+            )
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/download-redirect-out"):
+            self.send_response(302)
+            self.send_header("Location", "http://192.0.2.10/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path.startswith("/download-redirect"):
+            self.send_response(302)
+            self.send_header("Location", "/download-text")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif self.path.startswith("/redirect-out"):
             self.send_response(302)
             self.send_header("Location", "http://192.0.2.10/")
@@ -161,6 +188,7 @@ def _context(board: Blackboard, run, *, scope: Scope | None = None,
         "action_id": "act-contract",
         "timeout_seconds": 3,
         "enable_local_command": False,
+        "enable_local_python": False,
         "local_command_allowlist": ["python3"],
         "local_command_timeout_seconds": 5,
         "state_dir": str(board.state_dir),
@@ -186,8 +214,21 @@ def test_catalog_profiles_and_specs():
     production = build_catalog(profile="production")
     assert "fixture.replay" in test_catalog.tool_ids()
     assert "fixture.replay" not in production.tool_ids()
-    for tool_id in ("http.probe_paths", "js.extract_endpoints", "wordlist.read"):
+    for tool_id in (
+        "http.probe_paths",
+        "js.extract_endpoints",
+        "wordlist.read",
+        "http.download",
+        "tcp.exchange",
+        "redis.command",
+    ):
         assert tool_id in production.tool_ids()
+    assert "local.python" not in production.tool_ids()
+    local_python_catalog = build_catalog(profile="production", enable_local_python=True)
+    assert "local.python" in local_python_catalog.tool_ids()
+    local_python_spec = local_python_catalog.get("local.python").spec()
+    assert local_python_spec.requires_authorization
+    assert local_python_spec.evidence_class == ObservationSource.LOCAL_DERIVATION
     specs = {spec.tool_id: spec for spec in test_catalog.specs()}
     for spec in specs.values():
         assert spec.input_schema
@@ -221,7 +262,10 @@ def test_http_request_success_and_artifact_hash(board, run_fixture, http_target)
     raw = board.artifacts.read(ref.artifact_id, run_id=run_fixture.run_id)
     assert hashlib.sha256(raw).hexdigest() == ref.sha256
     assert b"flag{contract-direct-flag}" in raw
-    assert "flag{<redacted>}" in result.preview
+    assert result.metadata["body_sha256"] == hashlib.sha256(
+        b"hello world flag{contract-direct-flag}"
+    ).hexdigest()
+    assert "flag{contract-direct-flag}" in result.preview
 
 
 def test_http_request_redirect_stays_in_scope(board, run_fixture, http_target):
@@ -554,9 +598,15 @@ def test_probe_paths_summary(board, run_fixture, http_target):
         _context(board, run_fixture, scope=scope),
     )
     assert result.status == ToolResultStatus.OK
-    assert result.artifact_refs == []
+    assert len(result.artifact_refs) == 1
+    artifact_payload = json.loads(
+        board.artifacts.read(
+            result.artifact_refs[0].artifact_id, run_id=run_fixture.run_id
+        )
+    )
     results = result.metadata["results"]
     assert [item["status"] for item in results] == [200, 404, 302]
+    assert [item["status"] for item in artifact_payload["results"]] == [200, 404, 302]
     assert results[0]["length"] == 2
     assert results[2]["location"].endswith("/probe-ok")
 
@@ -681,3 +731,647 @@ def test_cookie_jar_login_redirect_does_not_clobber_session():
     )
     assert jar.values("http://127.0.0.1:8080/api")["session"] == "new"
 
+
+def test_cookie_jar_last_known_good_signin_and_max_age():
+    jar = OriginCookieJar()
+    jar.observe(
+        "http://127.0.0.1:8080/dashboard",
+        ["session=good; Path=/"],
+        status_code=200,
+    )
+    assert jar.observe(
+        "http://127.0.0.1:8080/private",
+        ["session=flash; Path=/"],
+        status_code=302,
+        location="/signin",
+    )
+    assert jar.values("http://127.0.0.1:8080/private")["session"] == "good"
+
+    assert jar.observe(
+        "http://127.0.0.1:8080/private",
+        ["session=; Max-Age=0; Path=/"],
+        status_code=302,
+        location="/login",
+    )
+    assert jar.values("http://127.0.0.1:8080/private")["session"] == "good"
+
+    assert jar.observe("http://127.0.0.1:8080/private", [], status_code=401)
+    assert jar.values("http://127.0.0.1:8080/private")["session"] == "good"
+
+
+def test_http_download_archives_and_materializes(board, run_fixture, http_target):
+    url, port = http_target
+    scope = run_fixture.scope.model_copy(update={"allowed_ports": [port]})
+    tool = build_catalog(profile="production").get("http.download")
+    result = tool.execute(
+        {"url": f"{url}/download-big", "materialize": True},
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    assert result.raw_complete is True
+    ref = result.artifact_refs[0]
+    assert ref.size_bytes == 2 * 1024 * 1024
+    raw = board.artifacts.read(
+        ref.artifact_id, run_id=run_fixture.run_id, limit_bytes=ref.size_bytes
+    )
+    assert raw == b"B" * (2 * 1024 * 1024)
+    workspace_path = result.metadata["workspace_path"]
+    assert workspace_path.startswith("downloads/")
+    materialized = (
+        Path(board.state_dir)
+        / "runs"
+        / run_fixture.run_id
+        / "workspace"
+        / workspace_path
+    )
+    assert materialized.read_bytes() == raw
+    assert (materialized.stat().st_mode & 0o777) == 0o600
+    assert result.metadata["sandbox_path"].startswith("/workspace/downloads/")
+
+
+def test_http_download_truncation_marks_raw_incomplete(board, run_fixture, http_target):
+    url, port = http_target
+    scope = run_fixture.scope.model_copy(update={"allowed_ports": [port]})
+    tool = build_catalog(profile="production").get("http.download")
+    result = tool.execute(
+        {"url": f"{url}/big", "max_bytes": 100},
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    assert result.raw_complete is False
+    assert result.metadata["truncated"] is True
+    assert result.artifact_refs[0].size_bytes == 100
+    assert result.artifact_refs[0].raw_complete is False
+
+
+def test_http_download_filename_sanitization(board, run_fixture, http_target):
+    url, port = http_target
+    scope = run_fixture.scope.model_copy(update={"allowed_ports": [port]})
+    tool = build_catalog(profile="production").get("http.download")
+    result = tool.execute(
+        {"url": f"{url}/download-disposition", "materialize": True},
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    assert result.metadata["filename"] == "evil.zip"
+    assert result.metadata["workspace_path"] == "downloads/evil.zip"
+
+
+def test_http_download_rejects_out_of_scope_redirect(board, run_fixture, http_target):
+    url, port = http_target
+    scope = run_fixture.scope.model_copy(update={"allowed_ports": [port]})
+    tool = build_catalog(profile="production").get("http.download")
+    result = tool.execute(
+        {"url": f"{url}/download-redirect-out"},
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.TOOL_ERROR
+    assert result.error_code == "scope_rejected"
+
+
+def test_http_download_follows_same_origin_redirect(board, run_fixture, http_target):
+    url, port = http_target
+    scope = run_fixture.scope.model_copy(update={"allowed_ports": [port]})
+    tool = build_catalog(profile="production").get("http.download")
+    result = tool.execute(
+        {"url": f"{url}/download-redirect"},
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    assert result.metadata["status_code"] == 200
+    assert len(result.metadata["redirects"]) == 1
+    raw = board.artifacts.read(
+        result.artifact_refs[0].artifact_id, run_id=run_fixture.run_id
+    )
+    assert b"contract-download-flag" in raw
+
+
+def test_http_multipart_content_base64(board, run_fixture, http_target):
+    url, port = http_target
+    scope = run_fixture.scope.model_copy(update={"allowed_ports": [port]})
+    payload = b"\x00\x01binary-data"
+    tool = build_catalog(profile="production").get("http.request")
+    result = tool.execute(
+        {
+            "method": "POST",
+            "url": f"{url}/upload",
+            "multipart": {
+                "file": {
+                    "content_base64": base64.b64encode(payload).decode("ascii"),
+                    "filename": "x.bin",
+                    "content_type": "application/octet-stream",
+                }
+            },
+        },
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    raw = board.artifacts.read(
+        result.artifact_refs[0].artifact_id, run_id=run_fixture.run_id
+    )
+    assert payload in raw
+    assert b'filename="x.bin"' in raw
+
+
+def test_http_multipart_rejects_ambiguous_part(board, run_fixture, http_target):
+    url, port = http_target
+    scope = run_fixture.scope.model_copy(update={"allowed_ports": [port]})
+    tool = build_catalog(profile="production").get("http.request")
+    result = tool.execute(
+        {
+            "method": "POST",
+            "url": f"{url}/upload",
+            "multipart": {"file": {"value": "a", "content_base64": "YQ=="}},
+        },
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.TOOL_ERROR
+    assert result.error_code == "invalid_arguments"
+
+
+# ---------------------------------------------------------------------------
+# Raw TCP / Redis
+# ---------------------------------------------------------------------------
+
+
+def _tcp_server(handler):
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    server.settimeout(0.2)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handler, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        stop.set()
+        server.close()
+
+
+def _banner_handler(conn):
+    try:
+        conn.sendall(b"HELLO\r\n")
+        conn.settimeout(1.0)
+        try:
+            data = conn.recv(1024)
+        except socket.timeout:
+            data = b""
+        if data:
+            conn.sendall(b"ECHO:" + data)
+    except OSError:
+        pass
+    finally:
+        conn.close()
+
+
+@pytest.fixture()
+def tcp_banner_target():
+    yield from _tcp_server(_banner_handler)
+
+
+def _tcp_scope(run_fixture, port: int, *, allow: bool = True) -> Scope:
+    return run_fixture.scope.model_copy(
+        update={"allow_raw_tcp": allow, "allowed_ports": [port]}
+    )
+
+
+def test_tcp_exchange_banner_and_send(board, run_fixture, tcp_banner_target):
+    port = tcp_banner_target
+    scope = _tcp_scope(run_fixture, port)
+    tool = build_catalog(profile="production").get("tcp.exchange")
+    result = tool.execute(
+        {"host": "127.0.0.1", "port": port, "read_timeout_seconds": 1},
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    raw = board.artifacts.read(
+        result.artifact_refs[0].artifact_id, run_id=run_fixture.run_id
+    )
+    assert b"HELLO" in raw
+    assert result.metadata["connected_ip"] == "127.0.0.1"
+
+    result = tool.execute(
+        {
+            "host": "127.0.0.1",
+            "port": port,
+            "send": "PING\r\n",
+            "read_until": "ECHO:",
+            "read_timeout_seconds": 1,
+        },
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    assert result.metadata["read_until_matched"] is True
+    raw = board.artifacts.read(
+        result.artifact_refs[0].artifact_id, run_id=run_fixture.run_id
+    )
+    assert b"ECHO:PING" in raw
+    assert result.metadata["sent_bytes"] == 6
+    assert "PING" not in json.dumps(result.metadata)
+
+
+def test_tcp_exchange_requires_raw_tcp_authorization(board, run_fixture, tcp_banner_target):
+    port = tcp_banner_target
+    scope = _tcp_scope(run_fixture, port, allow=False)
+    tool = build_catalog(profile="production").get("tcp.exchange")
+    result = tool.execute(
+        {"host": "127.0.0.1", "port": port},
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.TOOL_ERROR
+    assert result.error_code == "scope_rejected"
+
+
+def test_tcp_exchange_truncates_at_max_bytes(board, run_fixture):
+    def handler(conn):
+        try:
+            conn.sendall(b"C" * 10000)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    for port in _tcp_server(handler):
+        scope = _tcp_scope(run_fixture, port)
+        tool = build_catalog(profile="production").get("tcp.exchange")
+        result = tool.execute(
+            {
+                "host": "127.0.0.1",
+                "port": port,
+                "max_bytes": 100,
+                "read_timeout_seconds": 1,
+            },
+            _context(board, run_fixture, scope=scope),
+        )
+        assert result.status == ToolResultStatus.OK
+        assert result.metadata["truncated"] is True
+        assert result.raw_complete is False
+        assert result.artifact_refs[0].size_bytes == 100
+
+
+def test_tcp_exchange_connection_refused(board, run_fixture):
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    scope = run_fixture.scope.model_copy(
+        update={"allow_raw_tcp": True, "allowed_ports": [port]}
+    )
+    tool = build_catalog(profile="production").get("tcp.exchange")
+    result = tool.execute(
+        {"host": "127.0.0.1", "port": port, "connect_timeout_seconds": 1},
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status in {
+        ToolResultStatus.TOOL_ERROR,
+        ToolResultStatus.TIMEOUT,
+    }
+    assert result.error_code in {"connection_failed", "connect_timeout"}
+    assert result.artifact_refs == []
+
+
+def test_redis_command_zero_byte_timeout(board, run_fixture):
+    def handler(conn):
+        try:
+            time.sleep(3)
+        finally:
+            conn.close()
+
+    for port in _tcp_server(handler):
+        scope = _tcp_scope(run_fixture, port)
+        tool = build_catalog(profile="production").get("redis.command")
+        result = tool.execute(
+            {
+                "host": "127.0.0.1",
+                "port": port,
+                "commands": [["PING"]],
+                "timeout_seconds": 1,
+            },
+            _context(board, run_fixture, scope=scope),
+        )
+        assert result.status == ToolResultStatus.TIMEOUT
+        assert result.metadata["outcome_unknown"] is True
+        assert result.raw_complete is False
+
+
+def test_tcp_exchange_zero_byte_read_timeout(board, run_fixture):
+    def handler(conn):
+        try:
+            time.sleep(3)
+        finally:
+            conn.close()
+
+    for port in _tcp_server(handler):
+        scope = _tcp_scope(run_fixture, port)
+        tool = build_catalog(profile="production").get("tcp.exchange")
+        result = tool.execute(
+            {"host": "127.0.0.1", "port": port, "read_timeout_seconds": 1},
+            _context(board, run_fixture, scope=scope),
+        )
+        assert result.status == ToolResultStatus.TIMEOUT
+        assert result.error_code == "read_timeout"
+
+
+def _parse_resp_commands(buffer: bytes):
+    commands = []
+    pos = 0
+    while pos < len(buffer) and buffer[pos : pos + 1] == b"*":
+        end = buffer.find(b"\r\n", pos)
+        if end < 0:
+            break
+        count = int(buffer[pos + 1 : end])
+        pos = end + 2
+        args = []
+        complete = True
+        for _ in range(count):
+            end = buffer.find(b"\r\n", pos)
+            if end < 0:
+                complete = False
+                break
+            size = int(buffer[pos + 1 : end])
+            pos = end + 2
+            if len(buffer) < pos + size + 2:
+                complete = False
+                break
+            args.append(buffer[pos : pos + size])
+            pos += size + 2
+        if not complete:
+            break
+        commands.append(args)
+    return commands, buffer[pos:]
+
+
+def _redis_handler(conn):
+    buffer = b""
+    try:
+        while True:
+            data = conn.recv(65536)
+            if not data:
+                return
+            buffer += data
+            commands, buffer = _parse_resp_commands(buffer)
+            for args in commands:
+                name = args[0].upper() if args else b""
+                if name == b"PING":
+                    conn.sendall(b"+PONG\r\n")
+                elif name == b"AUTH":
+                    conn.sendall(b"+OK\r\n")
+                elif name == b"SET":
+                    conn.sendall(b"+OK\r\n")
+                elif name == b"GET":
+                    conn.sendall(b"$3\r\nval\r\n")
+                else:
+                    conn.sendall(b"-ERR unknown\r\n")
+    except OSError:
+        pass
+    finally:
+        conn.close()
+
+
+@pytest.fixture()
+def redis_target():
+    yield from _tcp_server(_redis_handler)
+
+
+def test_redis_command_parses_replies(board, run_fixture, redis_target):
+    port = redis_target
+    scope = _tcp_scope(run_fixture, port)
+    tool = build_catalog(profile="production").get("redis.command")
+    result = tool.execute(
+        {
+            "host": "127.0.0.1",
+            "port": port,
+            "commands": [["PING"], ["SET", "k", "v"], ["GET", "k"]],
+        },
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    assert result.raw_complete is True
+    assert result.metadata["replies"] == ["PONG", "OK", "val"]
+    raw = board.artifacts.read(
+        result.artifact_refs[0].artifact_id, run_id=run_fixture.run_id
+    )
+    assert b"PONG" in raw
+
+
+def test_redis_command_does_not_leak_password(board, run_fixture, redis_target):
+    port = redis_target
+    scope = _tcp_scope(run_fixture, port)
+    tool = build_catalog(profile="production").get("redis.command")
+    result = tool.execute(
+        {
+            "host": "127.0.0.1",
+            "port": port,
+            "password": "super-secret-password",
+            "commands": [["PING"]],
+        },
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    assert result.metadata["preflight"] == ["AUTH"]
+    assert "super-secret-password" not in json.dumps(result.metadata)
+
+
+def test_redis_command_parse_error_is_an_observation(board, run_fixture):
+    def handler(conn):
+        try:
+            conn.recv(65536)
+            conn.sendall(b"garbage\r\n")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    for port in _tcp_server(handler):
+        scope = _tcp_scope(run_fixture, port)
+        tool = build_catalog(profile="production").get("redis.command")
+        result = tool.execute(
+            {
+                "host": "127.0.0.1",
+                "port": port,
+                "commands": [["PING"]],
+                "timeout_seconds": 2,
+            },
+            _context(board, run_fixture, scope=scope),
+        )
+        assert result.status == ToolResultStatus.OK
+        assert result.metadata["parse_error"]
+        raw = board.artifacts.read(
+            result.artifact_refs[0].artifact_id, run_id=run_fixture.run_id
+        )
+        assert b"garbage" in raw
+
+
+# ---------------------------------------------------------------------------
+# local.python
+# ---------------------------------------------------------------------------
+
+
+def test_local_python_disabled(board, run_fixture):
+    tool = LocalPythonTool()
+    result = tool.execute(
+        {"code": "print(1)"},
+        _context(board, run_fixture, options={"enable_local_python": False}),
+    )
+    assert result.status == ToolResultStatus.TOOL_ERROR
+    assert result.error_code == "disabled"
+
+
+def test_local_python_fails_closed_without_sandbox(board, run_fixture, monkeypatch):
+    tool = LocalPythonTool()
+
+    def fake_run(self, argv, workspace, sandbox_root, timeout, stdin, ctx):
+        return _RunResult(
+            stdout=b"",
+            stderr=b"",
+            returncode=None,
+            timed_out=False,
+            truncated=False,
+            setup_failed=True,
+            duration_ms=0,
+        )
+
+    monkeypatch.setattr(LocalPythonTool, "_run", fake_run)
+    result = tool.execute(
+        {"code": "print(1)"},
+        _context(board, run_fixture, options={"enable_local_python": True}),
+    )
+    assert result.status == ToolResultStatus.TOOL_ERROR
+    assert result.error_code == "sandbox_unavailable"
+
+
+def test_local_python_script_and_artifacts(board, run_fixture, monkeypatch):
+    tool = LocalPythonTool()
+    seen: dict[str, object] = {}
+
+    def fake_run(self, argv, workspace, sandbox_root, timeout, stdin, ctx):
+        seen["argv"] = argv
+        seen["stdin"] = stdin
+        return _RunResult(
+            stdout=b"decoded-output",
+            stderr=b"a warning",
+            returncode=0,
+            timed_out=False,
+            truncated=False,
+            setup_failed=False,
+            duration_ms=3,
+        )
+
+    monkeypatch.setattr(LocalPythonTool, "_run", fake_run)
+    result = tool.execute(
+        {"code": "print('hi')", "stdin": "input-data"},
+        _context(board, run_fixture, options={"enable_local_python": True}),
+    )
+    assert result.status == ToolResultStatus.OK
+    assert result.raw_complete is True
+    assert seen["stdin"] == b"input-data"
+    assert Path(str(seen["argv"][0])).name.startswith("python3")
+    assert seen["argv"][1:3] == ["-I", "-S"]
+    assert "-B" in seen["argv"]
+    assert result.metadata["stdin_source"] == "text"
+    assert result.metadata["code_sha256"]
+    stdout_ref, stderr_ref = result.artifact_refs
+    assert (
+        board.artifacts.read(stdout_ref.artifact_id, run_id=run_fixture.run_id)
+        == b"decoded-output"
+    )
+    assert (
+        board.artifacts.read(stderr_ref.artifact_id, run_id=run_fixture.run_id)
+        == b"a warning"
+    )
+    script = (
+        Path(board.state_dir)
+        / "runs"
+        / run_fixture.run_id
+        / "workspace"
+        / "_local_python"
+    )
+    scripts = list(script.rglob("script.py"))
+    assert scripts
+    text = scripts[0].read_text(encoding="utf-8")
+    assert "sys.addaudithook" in text
+    assert "print('hi')" in text
+
+
+def test_local_python_stdin_artifact(board, run_fixture, monkeypatch):
+    artifact = board.artifacts.put_bytes(
+        b"artifact-input",
+        run_id=run_fixture.run_id,
+        instance_id=run_fixture.instance_id,
+        media_type="text/plain",
+        source_tool="http.download",
+        source_action_id=None,
+        observation_source=ObservationSource.TARGET_DIRECT,
+        max_bytes=65536,
+    )
+    tool = LocalPythonTool()
+
+    def fake_run(self, argv, workspace, sandbox_root, timeout, stdin, ctx):
+        return _RunResult(
+            stdout=stdin,
+            stderr=b"",
+            returncode=0,
+            timed_out=False,
+            truncated=False,
+            setup_failed=False,
+            duration_ms=1,
+        )
+
+    monkeypatch.setattr(LocalPythonTool, "_run", fake_run)
+    result = tool.execute(
+        {"code": "print(1)", "stdin_artifact_id": artifact.artifact_id},
+        _context(board, run_fixture, options={"enable_local_python": True}),
+    )
+    assert result.status == ToolResultStatus.OK
+    assert result.metadata["stdin_source"] == "artifact"
+    assert result.metadata["stdin_artifact_id"] == artifact.artifact_id
+    assert (
+        board.artifacts.read(
+            result.artifact_refs[0].artifact_id, run_id=run_fixture.run_id
+        )
+        == b"artifact-input"
+    )
+
+
+def test_local_python_real_sandbox_flags_and_audit_hook(board, run_fixture):
+    tool = LocalPythonTool()
+    code = "\n".join(
+        [
+            "import sys",
+            "print(sys.flags.isolated, sys.flags.no_site, sys.dont_write_bytecode)",
+            "import socket",
+            "try:",
+            "    socket.create_connection(('127.0.0.1', 1), timeout=1)",
+            "    print('network-allowed')",
+            "except PermissionError:",
+            "    print('blocked')",
+            "except Exception as exc:",
+            "    print('other', type(exc).__name__)",
+        ]
+    )
+    result = tool.execute(
+        {"code": code, "timeout_seconds": 10},
+        _context(board, run_fixture, options={"enable_local_python": True}),
+    )
+    if result.error_code == "sandbox_unavailable":
+        pytest.skip("unprivileged namespace/chroot unavailable in this environment")
+    assert result.status == ToolResultStatus.OK
+    stdout = board.artifacts.read(
+        result.artifact_refs[0].artifact_id, run_id=run_fixture.run_id
+    )
+    assert b"1 1 True" in stdout
+    assert b"blocked" in stdout

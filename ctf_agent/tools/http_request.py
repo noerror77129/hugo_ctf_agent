@@ -7,6 +7,7 @@ the model only sees a bounded, redacted preview.
 from __future__ import annotations
 
 import base64
+import hashlib
 import secrets
 from http.cookies import SimpleCookie
 from typing import Any
@@ -29,37 +30,13 @@ from ..redaction import redact_url
 from ..timeutil import utc_now
 from .base import BaseTool, ToolContext
 from ..cookies import get_jar
-
-
-_HOP_BY_HOP = {
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "proxy-connection",
-    "upgrade",
-    "keep-alive",
-}
-_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
-
-
-def _checked_headers(raw: dict[str, Any]) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    for key, value in raw.items():
-        name = str(key)
-        text = str(value)
-        if "\r" in name or "\n" in name or "\r" in text or "\n" in text:
-            raise ValueError("header values must not contain CR/LF")
-        if name.strip().lower() in _HOP_BY_HOP:
-            continue
-        headers[name] = text
-    return headers
-
-
-def _origin(url: str) -> tuple[str, str, int | None]:
-    parsed = urlsplit(url)
-    scheme = (parsed.scheme or "").lower()
-    default = {"http": 80, "https": 443}.get(scheme)
-    return scheme, (parsed.hostname or "").lower(), parsed.port or default
+from .http_common import (
+    REDIRECT_STATUSES as _REDIRECT_STATUSES,
+    carry_set_cookie,
+    checked_headers as _checked_headers,
+    origin_of as _origin,
+    strip_credentials,
+)
 
 
 def _raw_response_bytes(response: httpx.Response, body: bytes) -> bytes:
@@ -109,6 +86,10 @@ class HttpRequestTool(BaseTool):
                                         "properties": {
                                             "value": {"type": "string"},
                                             "artifact_id": {"type": "string"},
+                                            "content_base64": {
+                                                "type": "string",
+                                                "maxLength": 11_184_816,
+                                            },
                                             "filename": {"type": "string"},
                                             "content_type": {"type": "string"},
                                         },
@@ -170,9 +151,18 @@ class HttpRequestTool(BaseTool):
             if isinstance(part, str):
                 data = part.encode("utf-8")
             elif isinstance(part, dict):
-                artifact_id = part.get("artifact_id")
-                if artifact_id:
-                    artifact_id = str(artifact_id)
+                sources = [
+                    key
+                    for key in ("value", "artifact_id", "content_base64")
+                    if part.get(key) is not None
+                ]
+                if len(sources) != 1:
+                    raise ValueError(
+                        f"multipart field {name} needs exactly one of "
+                        "value/artifact_id/content_base64"
+                    )
+                if sources[0] == "artifact_id":
+                    artifact_id = str(part["artifact_id"])
                     ref = ctx.artifact_reader.get_ref(artifact_id)
                     data = ctx.artifact_reader.read(artifact_id, 0, 8 * 1024 * 1024)
                     artifact_ids.append(artifact_id)
@@ -182,9 +172,28 @@ class HttpRequestTool(BaseTool):
                     echo_values.extend(
                         match.group(0) for match in DEFAULT_FLAG_PATTERN.finditer(text)
                     )
+                elif sources[0] == "content_base64":
+                    import base64 as _base64
+
+                    try:
+                        data = _base64.b64decode(
+                            str(part["content_base64"]), validate=True
+                        )
+                    except Exception as exc:
+                        raise ValueError(
+                            f"multipart field {name} has invalid content_base64"
+                        ) from exc
+                    if len(data) > 8 * 1024 * 1024:
+                        raise ValueError(
+                            f"multipart field {name} exceeds the 8 MiB part limit"
+                        )
+                    filename = part.get("filename")
+                    content_type = part.get("content_type") or "application/octet-stream"
+                    text = data.decode("latin-1", errors="replace")
+                    echo_values.extend(
+                        match.group(0) for match in DEFAULT_FLAG_PATTERN.finditer(text)
+                    )
                 else:
-                    if part.get("value") is None:
-                        raise ValueError(f"multipart field {name} needs value or artifact_id")
                     data = str(part["value"]).encode("utf-8")
                     filename = part.get("filename")
                     content_type = part.get("content_type")
@@ -293,6 +302,7 @@ class HttpRequestTool(BaseTool):
         final_body = b""
         truncated = False
         redirect_limit_hit = False
+        session_restored = False
         max_redirects = 5
 
         try:
@@ -370,11 +380,14 @@ class HttpRequestTool(BaseTool):
                         final_response = response
                         final_body = bytes(body_buffer)
                     if jar is not None:
-                        jar.update_from_headers(
-                            current_url,
-                            list(final_response.headers.get_list("set-cookie")),
-                            status_code=final_response.status_code,
-                            location=final_response.headers.get("location"),
+                        session_restored = (
+                            jar.observe(
+                                current_url,
+                                list(final_response.headers.get_list("set-cookie")),
+                                status_code=final_response.status_code,
+                                location=final_response.headers.get("location"),
+                            )
+                            or session_restored
                         )
 
                     if (
@@ -398,26 +411,14 @@ class HttpRequestTool(BaseTool):
                         if cross_origin:
                             # Never forward credentials or cookies to a
                             # different origin reached through a redirect.
-                            for name in list(headers):
-                                if name.lower() in {
-                                    "host",
-                                    "authorization",
-                                    "proxy-authorization",
-                                    "cookie",
-                                    "cookie2",
-                                }:
-                                    headers.pop(name, None)
+                            strip_credentials(headers)
                             cookies.clear()
                         else:
                             # Carry Set-Cookie values only within the origin.
-                            try:
-                                jar = SimpleCookie()
-                                for value in final_response.headers.get_list("set-cookie"):
-                                    jar.load(value)
-                                for key, morsel in jar.items():
-                                    cookies[key] = morsel.value
-                            except Exception:
-                                pass
+                            carry_set_cookie(
+                                cookies,
+                                list(final_response.headers.get_list("set-cookie")),
+                            )
                         if final_response.status_code in {301, 302, 303} and current_method not in {"GET", "HEAD"}:
                             current_method = "GET"
                             current_body = None
@@ -498,8 +499,10 @@ class HttpRequestTool(BaseTool):
             "reason": final_response.reason_phrase,
             "content_type": media_type,
             "bytes_read": len(raw),
+            "body_sha256": hashlib.sha256(final_body).hexdigest(),
             "redirects": redirects,
             "cookies": final_cookies,
+            "session_restored": session_restored,
             "request_artifact_ids": request_artifact_ids,
             "request_echo_values": request_echo_values,
             "truncated": truncated,

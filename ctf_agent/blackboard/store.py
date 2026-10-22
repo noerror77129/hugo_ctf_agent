@@ -10,6 +10,9 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
+
+from .. import progress
 
 from ..contracts import (
     ACTION_TRANSITIONS,
@@ -23,8 +26,13 @@ from ..contracts import (
     ClaimStatus,
     ClaimStrength,
     Event,
+    Fact,
+    FactKind,
+    FactStatus,
     FailureClass,
     FlagCandidate,
+    IntentRecord,
+    IntentStatus,
     ObservationSource,
     Run,
     RunStatus,
@@ -68,6 +76,128 @@ def _loads(value: str | None, default: Any) -> Any:
 
 def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+_CREDENTIAL_EXACT = {
+    "user",
+    "username",
+    "userid",
+    "user_id",
+    "login",
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "api_key",
+    "apikey",
+    "api-key",
+    "admin_key",
+    "admin-key",
+    "x-api-key",
+    "x-admin-key",
+    "token",
+    "access_token",
+    "refresh_token",
+    "authorization",
+    "session",
+    "sessionid",
+    "session_id",
+    "cookie",
+}
+_CREDENTIAL_SUFFIXES = (
+    "_password",
+    "_passwd",
+    "_pwd",
+    "_api_key",
+    "_apikey",
+    "_token",
+    "_secret",
+    "_key",
+)
+
+
+def _short_value(value: Any, limit: int = 512) -> str:
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, (dict, list, tuple)):
+        text = _dumps(value)
+    else:
+        text = str(value)
+    if len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _argument_fields(args: dict[str, Any]) -> list[dict[str, str]]:
+    """Flatten request arguments into named fields without body-size blowup."""
+    fields: list[dict[str, str]] = []
+
+    def add(where: str, name: Any, value: Any) -> None:
+        fields.append(
+            {"where": where, "name": str(name), "value": _short_value(value)}
+        )
+
+    json_body = args.get("json")
+    if isinstance(json_body, dict):
+        for name, value in json_body.items():
+            add("body", name, value)
+    data = args.get("data")
+    if isinstance(data, str):
+        stripped = data.lstrip()
+        if "=" in data and not stripped.startswith(("<", "{")):
+            for name, value in parse_qsl(data, keep_blank_values=True):
+                add("body", name, value)
+        elif data:
+            # XML/JSON/raw bodies: keep one bounded field instead of
+            # pretending the body is form-urlencoded.
+            add("body", "data", data)
+    multipart = args.get("multipart")
+    if isinstance(multipart, dict):
+        for name, part in multipart.items():
+            if isinstance(part, dict):
+                if part.get("value") is not None:
+                    add("multipart", name, part["value"])
+                else:
+                    add("multipart", name, "<file>")
+            else:
+                add("multipart", name, part)
+    params = args.get("params")
+    if isinstance(params, dict):
+        for name, value in params.items():
+            add("query", name, value)
+    headers = args.get("headers")
+    if isinstance(headers, dict):
+        for name, value in headers.items():
+            add("header", name, value)
+    return fields
+
+
+def _is_credential_field(name: str) -> bool:
+    lowered = name.strip().lower().replace(" ", "_")
+    if lowered in _CREDENTIAL_EXACT:
+        return True
+    if lowered.startswith("x-") and lowered.endswith("-key"):
+        return True
+    return any(lowered.endswith(suffix) for suffix in _CREDENTIAL_SUFFIXES)
+
+
+def _field_names(fields: list[dict[str, str]]) -> list[str]:
+    return sorted({item["name"] for item in fields})
+
+
+def _normalize_endpoint(value: str) -> str:
+    """Drop default ports so ``host`` and ``host:80`` are one surface entry."""
+    text = str(value or "")
+    parsed = urlsplit(text)
+    if parsed.scheme in {"http", "https"} and parsed.hostname:
+        default_port = 443 if parsed.scheme == "https" else 80
+        netloc = parsed.hostname
+        if parsed.port is not None and parsed.port != default_port:
+            netloc = f"{netloc}:{parsed.port}"
+        return urlunsplit(
+            (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+        )
+    return text
 
 
 class Blackboard:
@@ -796,6 +926,468 @@ class Blackboard:
         stored, _changed = self.add_candidate_with_meta(candidate)
         return stored
 
+    # ------------------------------------------------------------------
+    # typed facts and intents (engagement graph)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _fact_from_row(row: Any) -> Fact:
+        return Fact(
+            fact_id=row["fact_id"],
+            run_id=row["run_id"],
+            kind=FactKind(row["kind"]),
+            title=row["title"],
+            description=row["description"],
+            data=_loads(row["data_json"], {}),
+            status=FactStatus(row["status"]),
+            observation_source=ObservationSource(row["observation_source"]),
+            evidence_refs=_loads(row["evidence_refs_json"], []),
+            source_action_id=row["source_action_id"],
+            source_intent_id=row["source_intent_id"],
+            verified_by=row["verified_by"],
+            verification_basis=row["verification_basis"],
+            fact_hash=row["fact_hash"],
+            created_at=from_iso(row["created_at"]) or utc_now(),
+        )
+
+    @staticmethod
+    def _intent_from_row(row: Any) -> IntentRecord:
+        expected = row["expected_fact_kind"]
+        return IntentRecord(
+            intent_id=row["intent_id"],
+            run_id=row["run_id"],
+            task_id=row["task_id"],
+            from_fact_ids=_loads(row["from_fact_ids_json"], []),
+            expected_fact_kind=FactKind(expected) if expected else None,
+            direction=row["direction"],
+            objective=row["objective"],
+            hypothesis=row["hypothesis"],
+            expected_observation=row["expected_observation"],
+            timebox_seconds=row["timebox_seconds"],
+            status=IntentStatus(row["status"]),
+            produced_fact_id=row["produced_fact_id"],
+            failure_reason=row["failure_reason"],
+            deviations=_loads(row["deviations_json"], []),
+            created_at=from_iso(row["created_at"]) or utc_now(),
+            started_at=from_iso(row["started_at"]),
+            finished_at=from_iso(row["finished_at"]),
+        )
+
+    def add_fact(self, fact: Fact) -> tuple[Fact, bool]:
+        """Insert a fact; identical facts dedupe.  Returns (stored, created)."""
+        now = self.clock.now()
+        with self.db.tx() as conn:
+            self._require_run(conn, fact.run_id)
+            existing = conn.execute(
+                "SELECT * FROM facts WHERE run_id = ? AND fact_hash = ?",
+                (fact.run_id, fact.fact_hash),
+            ).fetchone()
+            if existing is not None:
+                stored = self._fact_from_row(existing)
+                if (
+                    stored.status != FactStatus.VERIFIED
+                    and fact.status == FactStatus.VERIFIED
+                ):
+                    conn.execute(
+                        "UPDATE facts SET status = ?, verified_by = ?, "
+                        "verification_basis = ? WHERE fact_id = ?",
+                        (
+                            FactStatus.VERIFIED.value,
+                            fact.verified_by,
+                            fact.verification_basis,
+                            stored.fact_id,
+                        ),
+                    )
+                    stored = self._fact_from_row(
+                        conn.execute(
+                            "SELECT * FROM facts WHERE fact_id = ?", (stored.fact_id,)
+                        ).fetchone()
+                    )
+                return stored, False
+            conn.execute(
+                """
+                INSERT INTO facts (
+                    fact_id, run_id, kind, title, description, data_json, status,
+                    observation_source, evidence_refs_json, source_action_id,
+                    source_intent_id, verified_by, verification_basis, fact_hash,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fact.fact_id,
+                    fact.run_id,
+                    fact.kind.value,
+                    fact.title,
+                    fact.description,
+                    _dumps(fact.data),
+                    fact.status.value,
+                    fact.observation_source.value,
+                    _dumps(fact.evidence_refs),
+                    fact.source_action_id,
+                    fact.source_intent_id,
+                    fact.verified_by,
+                    fact.verification_basis,
+                    fact.fact_hash,
+                    to_iso(now),
+                ),
+            )
+            self._append_event_conn(
+                conn,
+                fact.run_id,
+                "fact_added",
+                {
+                    "fact_id": fact.fact_id,
+                    "kind": fact.kind.value,
+                    "status": fact.status.value,
+                    "title": fact.title[:120],
+                },
+                now,
+            )
+        return fact, True
+
+    def update_fact_status(
+        self,
+        fact_id: str,
+        status: FactStatus | str,
+        *,
+        verified_by: str | None = None,
+        verification_basis: str | None = None,
+    ) -> Fact | None:
+        target = FactStatus(status) if not isinstance(status, FactStatus) else status
+        now = self.clock.now()
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM facts WHERE fact_id = ?", (fact_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE facts SET status = ?, verified_by = COALESCE(?, verified_by), "
+                "verification_basis = COALESCE(?, verification_basis) "
+                "WHERE fact_id = ?",
+                (
+                    target.value,
+                    verified_by,
+                    verification_basis,
+                    fact_id,
+                ),
+            )
+            self._append_event_conn(
+                conn,
+                row["run_id"],
+                "fact_state",
+                {
+                    "fact_id": fact_id,
+                    "status": target.value,
+                    "verified_by": verified_by,
+                },
+                now,
+            )
+            row = conn.execute(
+                "SELECT * FROM facts WHERE fact_id = ?", (fact_id,)
+            ).fetchone()
+        return self._fact_from_row(row)
+
+    def get_fact(self, fact_id: str) -> Fact | None:
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM facts WHERE fact_id = ?", (fact_id,)
+            ).fetchone()
+        return self._fact_from_row(row) if row else None
+
+    def list_facts(
+        self,
+        run_id: str,
+        *,
+        statuses: list[FactStatus | str] | None = None,
+        kinds: list[FactKind | str] | None = None,
+        limit: int = 200,
+    ) -> list[Fact]:
+        query = "SELECT * FROM facts WHERE run_id = ?"
+        params: list[Any] = [run_id]
+        if statuses:
+            values = [s.value if isinstance(s, FactStatus) else str(s) for s in statuses]
+            query += f" AND status IN ({','.join('?' for _ in values)})"
+            params.extend(values)
+        if kinds:
+            values = [k.value if isinstance(k, FactKind) else str(k) for k in kinds]
+            query += f" AND kind IN ({','.join('?' for _ in values)})"
+            params.extend(values)
+        query += " ORDER BY created_at, fact_id LIMIT ?"
+        params.append(int(limit))
+        with self.db.tx() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._fact_from_row(row) for row in rows]
+
+    def add_intent(self, intent: IntentRecord) -> IntentRecord:
+        now = self.clock.now()
+        with self.db.tx() as conn:
+            self._require_run(conn, intent.run_id)
+            conn.execute(
+                """
+                INSERT INTO intents (
+                    intent_id, run_id, task_id, from_fact_ids_json,
+                    expected_fact_kind, direction, objective, hypothesis,
+                    expected_observation, timebox_seconds, status,
+                    produced_fact_id, failure_reason, deviations_json,
+                    created_at, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    intent.intent_id,
+                    intent.run_id,
+                    intent.task_id,
+                    _dumps(intent.from_fact_ids),
+                    intent.expected_fact_kind.value
+                    if intent.expected_fact_kind
+                    else None,
+                    intent.direction,
+                    intent.objective,
+                    intent.hypothesis,
+                    intent.expected_observation,
+                    intent.timebox_seconds,
+                    intent.status.value,
+                    intent.produced_fact_id,
+                    intent.failure_reason,
+                    _dumps(intent.deviations),
+                    to_iso(intent.created_at or now),
+                    to_iso(intent.started_at) if intent.started_at else None,
+                    to_iso(intent.finished_at) if intent.finished_at else None,
+                ),
+            )
+            self._append_event_conn(
+                conn,
+                intent.run_id,
+                "intent_created",
+                {
+                    "intent_id": intent.intent_id,
+                    "from": intent.from_fact_ids,
+                    "expected": intent.expected_fact_kind.value
+                    if intent.expected_fact_kind
+                    else None,
+                    "direction": intent.direction,
+                },
+                now,
+            )
+        return intent
+
+    def get_intent(self, intent_id: str) -> IntentRecord | None:
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM intents WHERE intent_id = ?", (intent_id,)
+            ).fetchone()
+        return self._intent_from_row(row) if row else None
+
+    def list_intents(
+        self,
+        run_id: str,
+        *,
+        statuses: list[IntentStatus | str] | None = None,
+        limit: int = 100,
+    ) -> list[IntentRecord]:
+        query = "SELECT * FROM intents WHERE run_id = ?"
+        params: list[Any] = [run_id]
+        if statuses:
+            values = [
+                s.value if isinstance(s, IntentStatus) else str(s) for s in statuses
+            ]
+            query += f" AND status IN ({','.join('?' for _ in values)})"
+            params.extend(values)
+        query += " ORDER BY created_at, intent_id LIMIT ?"
+        params.append(int(limit))
+        with self.db.tx() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._intent_from_row(row) for row in rows]
+
+    def update_intent(
+        self,
+        intent_id: str,
+        *,
+        status: IntentStatus | str,
+        task_id: str | None = None,
+        produced_fact_id: str | None = None,
+        failure_reason: str | None = None,
+        deviations: list[dict[str, Any]] | None = None,
+        started: bool = False,
+    ) -> IntentRecord:
+        target = IntentStatus(status) if not isinstance(status, IntentStatus) else status
+        now = self.clock.now()
+        updates: dict[str, Any] = {"status": target.value}
+        if task_id is not None:
+            updates["task_id"] = task_id
+        if produced_fact_id is not None:
+            updates["produced_fact_id"] = produced_fact_id
+        if failure_reason is not None:
+            updates["failure_reason"] = failure_reason[:2000]
+        if deviations is not None:
+            updates["deviations_json"] = _dumps(deviations)
+        if started:
+            updates["started_at"] = to_iso(now)
+        if target in {
+            IntentStatus.DONE,
+            IntentStatus.FAILED,
+            IntentStatus.EXPIRED,
+            IntentStatus.REJECTED,
+        }:
+            updates["finished_at"] = to_iso(now)
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        with self.db.tx() as conn:
+            conn.execute(
+                f"UPDATE intents SET {assignments} WHERE intent_id = ?",
+                (*updates.values(), intent_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM intents WHERE intent_id = ?", (intent_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown intent: {intent_id}")
+            self._append_event_conn(
+                conn,
+                row["run_id"],
+                "intent_state",
+                {
+                    "intent_id": intent_id,
+                    "status": target.value,
+                    "produced_fact_id": produced_fact_id,
+                },
+                now,
+            )
+        return self._intent_from_row(row)
+
+    def intents_from_facts(
+        self, run_id: str, statuses: list[IntentStatus | str] | None = None
+    ) -> list[IntentRecord]:
+        return self.list_intents(run_id, statuses=statuses, limit=500)
+
+    def duplicate_intent(
+        self,
+        run_id: str,
+        from_fact_ids: list[str],
+        expected_fact_kind: FactKind | None,
+        direction: str,
+    ) -> IntentRecord | None:
+        """Return a matching open/running/done intent, if any.
+
+        The comparison is structural: same source facts, same expected fact
+        kind, same direction.  Objective wording is deliberately ignored.
+        """
+        sources = set(from_fact_ids)
+        kinds = expected_fact_kind.value if expected_fact_kind else None
+        for intent in self.list_intents(
+            run_id,
+            statuses=[
+                IntentStatus.OPEN,
+                IntentStatus.RUNNING,
+                IntentStatus.DONE,
+            ],
+            limit=500,
+        ):
+            if (
+                set(intent.from_fact_ids) == sources
+                and (intent.expected_fact_kind.value if intent.expected_fact_kind else None)
+                == kinds
+                and intent.direction == direction
+            ):
+                return intent
+        return None
+
+    def fact_graph(self, run_id: str, *, max_facts: int = 40,
+                   max_frontier: int = 12, max_intents: int = 12) -> dict[str, Any]:
+        facts = self.list_facts(run_id, limit=400)
+        intents = self.list_intents(run_id, limit=200)
+        consumed: set[str] = set()
+        for intent in intents:
+            if intent.status == IntentStatus.DONE:
+                consumed.update(intent.from_fact_ids)
+        frontier: list[dict[str, Any]] = []
+        for fact in facts:
+            if fact.status == FactStatus.REFUTED:
+                continue
+            if fact.kind == FactKind.FLAG and fact.status == FactStatus.VERIFIED:
+                # The goal fact is the terminal node, not a next step.
+                continue
+            item = {
+                "fact_id": fact.fact_id,
+                "kind": fact.kind.value,
+                "title": fact.title,
+                "status": fact.status.value,
+                "suggested_kind": None,
+                "reason": "",
+            }
+            if fact.status == FactStatus.VERIFIED and fact.fact_id in consumed:
+                continue
+            if fact.kind in {
+                FactKind.CREDENTIAL,
+                FactKind.SESSION,
+                FactKind.CONTRACT,
+                FactKind.PRIMITIVE,
+            } and fact.status != FactStatus.VERIFIED:
+                item["suggested_kind"] = fact.kind.value
+                item["reason"] = "verify this unverified fact before relying on it"
+            elif (
+                fact.kind == FactKind.ENDPOINT
+                and str((fact.data or {}).get("status")) in {"401", "403"}
+            ):
+                item["suggested_kind"] = FactKind.CREDENTIAL.value
+                item["reason"] = "endpoint requires authentication"
+            elif fact.status == FactStatus.VERIFIED and fact.fact_id not in consumed:
+                item["suggested_kind"] = {
+                    FactKind.ENDPOINT: FactKind.CONTRACT.value,
+                    FactKind.CONTRACT: FactKind.PRIMITIVE.value,
+                    FactKind.CREDENTIAL: FactKind.ENDPOINT.value,
+                    FactKind.SESSION: FactKind.ENDPOINT.value,
+                    FactKind.SERVICE: FactKind.ENDPOINT.value,
+                    FactKind.PRIMITIVE: FactKind.LOOT.value,
+                    FactKind.LOOT: FactKind.FLAG.value,
+                }.get(fact.kind)
+                item["reason"] = "verified fact has no completed intent yet"
+            else:
+                continue
+            frontier.append(item)
+            if len(frontier) >= max_frontier:
+                break
+        counts = {
+            FactStatus.VERIFIED.value: sum(
+                1 for fact in facts if fact.status == FactStatus.VERIFIED
+            ),
+            FactStatus.UNVERIFIED.value: sum(
+                1 for fact in facts if fact.status == FactStatus.UNVERIFIED
+            ),
+            FactStatus.REFUTED.value: sum(
+                1 for fact in facts if fact.status == FactStatus.REFUTED
+            ),
+        }
+        return {
+            "counts": counts,
+            "facts": [
+                {
+                    "fact_id": fact.fact_id,
+                    "kind": fact.kind.value,
+                    "title": fact.title,
+                    "description": fact.description[:300],
+                    "status": fact.status.value,
+                    "data": fact.data,
+                    "evidence_refs": fact.evidence_refs[-3:],
+                }
+                for fact in facts[-max_facts:]
+            ],
+            "frontier": frontier,
+            "intents": [
+                {
+                    "intent_id": intent.intent_id,
+                    "from": intent.from_fact_ids,
+                    "expected": intent.expected_fact_kind.value
+                    if intent.expected_fact_kind
+                    else None,
+                    "direction": intent.direction,
+                    "status": intent.status.value,
+                    "produced_fact_id": intent.produced_fact_id,
+                    "failure_reason": intent.failure_reason,
+                }
+                for intent in intents[-max_intents:]
+            ],
+        }
+
     def add_candidate_with_meta(
         self, candidate: FlagCandidate
     ) -> tuple[FlagCandidate, bool]:
@@ -1306,9 +1898,483 @@ class Blackboard:
     # ------------------------------------------------------------------
     # snapshot
     # ------------------------------------------------------------------
+    def progress_actions(self, run_id: str) -> list[tuple[str, Any, Any]]:
+        """All actions as ``(tool_id, arguments, result)`` for progress checks."""
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                "SELECT tool_id, arguments_json, result_json FROM actions "
+                "WHERE run_id = ? ORDER BY rowid",
+                (run_id,),
+            ).fetchall()
+        result = []
+        for row in rows:
+            arguments = _loads(row["arguments_json"], {})
+            payload = _loads(row["result_json"], {})
+            result.append(
+                (
+                    str(row["tool_id"]),
+                    arguments if isinstance(arguments, dict) else {},
+                    payload if isinstance(payload, dict) else {},
+                )
+            )
+        return result
+
+    def artifact_ids_for_action(self, action_id: str) -> list[str]:
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT result_json FROM actions WHERE action_id = ?", (action_id,)
+            ).fetchone()
+        if row is None:
+            return []
+        payload = _loads(row["result_json"], {})
+        refs = payload.get("artifact_refs") if isinstance(payload, dict) else None
+        if not isinstance(refs, list):
+            return []
+        return [
+            str(item.get("artifact_id"))
+            for item in refs
+            if isinstance(item, dict) and item.get("artifact_id")
+        ]
+
+    def action_observations(self, run_id: str) -> list[tuple[str, str, Any, Any]]:
+        """Ordered actions as ``(action_id, tool_id, arguments, result)``."""
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                "SELECT action_id, tool_id, arguments_json, result_json "
+                "FROM actions WHERE run_id = ? ORDER BY rowid",
+                (run_id,),
+            ).fetchall()
+        result = []
+        for row in rows:
+            arguments = _loads(row["arguments_json"], {})
+            payload = _loads(row["result_json"], {})
+            result.append(
+                (
+                    str(row["action_id"]),
+                    str(row["tool_id"]),
+                    arguments if isinstance(arguments, dict) else {},
+                    payload if isinstance(payload, dict) else {},
+                )
+            )
+        return result
+
+    def family_locked(
+        self, run_id: str, tool_id: str, arguments: Any, threshold: int
+    ) -> dict[str, Any] | None:
+        """Return lock info when a proposed call repeats an exhausted family."""
+        if threshold <= 0:
+            return None
+        return progress.family_locked(
+            self.progress_actions(run_id), tool_id, arguments, threshold
+        )
+
+    def working_state(
+        self,
+        run_id: str,
+        *,
+        max_actions: int = 200,
+        max_surface: int = 30,
+        max_tried: int = 16,
+        max_credentials: int = 2,
+        max_family_repeats: int = 0,
+    ) -> dict[str, Any]:
+        """Compact, derived view of what the run has learned and tried.
+
+        This is intentionally not authoritative: it is rebuilt from actions,
+        tasks and result metadata on every call.  It gives the PM and executor
+        a small handoff that survives history/snapshot truncation.
+        """
+        run = self.get_run(run_id)
+        with self.db.tx() as conn:
+            total_actions = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM actions WHERE run_id = ?", (run_id,)
+                ).fetchone()[0]
+            )
+            rows = conn.execute(
+                "SELECT * FROM actions WHERE run_id = ? ORDER BY rowid DESC LIMIT ?",
+                (run_id, max_actions),
+            ).fetchall()
+            task_rows = conn.execute(
+                "SELECT decision_json, summary, stop_reason FROM tasks "
+                "WHERE run_id = ? ORDER BY rowid DESC LIMIT 50",
+                (run_id,),
+            ).fetchall()
+            task_row = task_rows[0] if task_rows else None
+
+        actions: list[tuple[Any, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+        for row in reversed(rows):
+            args = _loads(row["arguments_json"], {})
+            result = _loads(row["result_json"], {})
+            if not isinstance(args, dict):
+                args = {}
+            if not isinstance(result, dict):
+                result = {}
+            metadata = result.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = {}
+            actions.append((row, args, result, metadata))
+
+        progress_actions = [
+            (row["tool_id"], args, result) for row, args, result, _metadata in actions
+        ]
+
+        surface: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+        def add_surface(entry: dict[str, Any]) -> None:
+            entry = dict(entry)
+            entry["endpoint"] = _normalize_endpoint(str(entry.get("endpoint") or ""))
+            key = (
+                str(entry.get("source") or ""),
+                str(entry.get("method") or ""),
+                str(entry.get("endpoint") or ""),
+            )
+            surface.pop(key, None)
+            surface[key] = entry
+
+        for row, args, _result, metadata in actions:
+            tool_id = row["tool_id"]
+            if tool_id == "http.probe_paths":
+                for item in metadata.get("results") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    endpoint = item.get("url") or item.get("path")
+                    if not endpoint:
+                        continue
+                    add_surface(
+                        {
+                            "source": "probe",
+                            "method": str(args.get("method") or "GET"),
+                            "endpoint": str(endpoint),
+                            "status": item.get("status"),
+                            "length": item.get("length"),
+                            "content_type": item.get("content_type"),
+                            "location": item.get("location"),
+                            "error": item.get("error"),
+                        }
+                    )
+            elif tool_id == "js.extract_endpoints":
+                for endpoint in metadata.get("endpoints") or []:
+                    add_surface(
+                        {
+                            "source": "js",
+                            "method": "GET",
+                            "endpoint": str(endpoint),
+                        }
+                    )
+            elif tool_id == "http.request":
+                add_surface(
+                    {
+                        "source": "request",
+                        "method": str(metadata.get("method") or args.get("method") or ""),
+                        "endpoint": str(
+                            metadata.get("final_url") or args.get("url") or ""
+                        ),
+                        "status": metadata.get("status_code"),
+                        "content_type": metadata.get("content_type"),
+                        "redirects": len(metadata.get("redirects") or []),
+                    }
+                )
+            elif tool_id in {"tcp.exchange", "redis.command"}:
+                host = metadata.get("host") or args.get("host")
+                port = metadata.get("port") or args.get("port")
+                if host and port:
+                    add_surface(
+                        {
+                            "source": "tcp",
+                            "method": "TCP",
+                            "endpoint": f"{host}:{port}",
+                            "status": None,
+                        }
+                    )
+
+        all_surface = list(surface.values())
+
+        def status_of(item: dict[str, Any]) -> int | None:
+            value = item.get("status")
+            return value if isinstance(value, int) else None
+
+        auth_surface = [
+            item for item in all_surface if status_of(item) in {401, 403}
+        ]
+        redirect_surface = [
+            item
+            for item in all_surface
+            if status_of(item) is not None and 300 <= status_of(item) < 400
+        ]
+        ok_surface = [
+            item
+            for item in all_surface
+            if status_of(item) is not None and 200 <= status_of(item) < 300
+        ]
+        other_surface = [
+            item
+            for item in all_surface
+            if item not in auth_surface
+            and item not in redirect_surface
+            and item not in ok_surface
+        ]
+        selected_surface: list[dict[str, Any]] = []
+        # Keep auth-required surfaces first: they are the strongest lead and
+        # must not be evicted by later 200/404 noise.
+        for group in (auth_surface, redirect_surface, ok_surface, other_surface):
+            for item in reversed(group):
+                if len(selected_surface) >= max_surface:
+                    break
+                selected_surface.append(item)
+
+        tried_unique: dict[
+            tuple[str, str, str, tuple[str, ...], str], dict[str, Any]
+        ] = {}
+        for row, args, result, metadata in actions:
+            tool_id = row["tool_id"]
+            method = str(args.get("method") or "")
+            url = str(
+                args.get("url")
+                or args.get("base_url")
+                or args.get("artifact_id")
+                or ""
+            )
+            fields = _argument_fields(args)
+            names = tuple(_field_names(fields))
+            # Distinguish parameter *values*, not just names: ten variants of
+            # ?action=... must not collapse into one "tried" entry.
+            shape = sha256_hex(
+                canonical_json(
+                    {
+                        "params": args.get("params"),
+                        "data": args.get("data"),
+                        "json": args.get("json"),
+                        "multipart": args.get("multipart"),
+                    }
+                )
+            )[:12]
+            key = (tool_id, method, url, names, shape)
+            entry = {
+                "tool_id": tool_id,
+                "method": method or None,
+                "url": url or None,
+                "status": metadata.get("status_code"),
+                "final_url": metadata.get("final_url"),
+                "fields": list(names),
+                "body_sha256": (
+                    str(metadata.get("body_sha256") or "")[:12] or None
+                ),
+                "error_code": result.get("error_code"),
+            }
+            tried_unique.pop(key, None)
+            tried_unique[key] = entry
+        all_tried = list(tried_unique.values())
+        tried = all_tried[-max_tried:]
+
+        # Same method + endpoint + status + body hash, for two or more distinct
+        # request shapes, is one static fallback/login page.  This includes
+        # ?action=a / ?action=b variants on the *same* URL, which are the most
+        # common form of this trap.
+        static_fallbacks = progress.static_fallback_groups(progress_actions)
+        static_urls = {
+            _normalize_endpoint(str(item))
+            for group in static_fallbacks
+            for item in list(group.get("urls") or []) + [group.get("endpoint")]
+            if item
+        }
+        locked_families = progress.locked_families(
+            progress_actions, int(max_family_repeats or 0)
+        )
+
+        credential_map: dict[tuple, dict[str, Any]] = {}
+        for row, args, _result, metadata in actions:
+            if row["tool_id"] != "http.request":
+                continue
+            status = metadata.get("status_code")
+            if not isinstance(status, int) or not (200 <= status < 400):
+                continue
+            fields = _argument_fields(args)
+            credentials = [item for item in fields if _is_credential_field(item["name"])]
+            if not credentials:
+                continue
+            headers = args.get("headers")
+            content_type = None
+            if isinstance(headers, dict):
+                content_type = next(
+                    (
+                        str(value)
+                        for name, value in headers.items()
+                        if str(name).lower() == "content-type"
+                    ),
+                    None,
+                )
+            contract = {
+                "method": str(args.get("method") or ""),
+                "requested_url": str(args.get("url") or ""),
+                "url": str(metadata.get("final_url") or args.get("url") or ""),
+                "content_type": content_type,
+                "field_names": _field_names(fields),
+                "verify": (
+                    "2xx/3xx response; the body may still be a login/home page, "
+                    "verify with a protected page before reuse"
+                ),
+            }
+            if (
+                _normalize_endpoint(contract["url"]) in static_urls
+                or progress.request_endpoint(contract["url"]) in static_urls
+            ):
+                # A static fallback/login page is not a confirmed credential
+                # contract, even if the HTTP status is 200.
+                continue
+            entry = {
+                "method": contract["method"],
+                "url": contract["url"],
+                "status": status,
+                "credentials": credentials,
+                "contract": contract,
+            }
+            key = (
+                contract["method"],
+                contract["url"],
+                content_type,
+                tuple((item["name"], item["value"]) for item in credentials),
+            )
+            credential_map.pop(key, None)
+            credential_map[key] = entry
+        all_credentials = list(credential_map.values())
+        working_credentials = all_credentials[-max_credentials:]
+
+        session: dict[str, Any] = {
+            "cookies": {},
+            "last_status": None,
+            "last_url": None,
+            "last_success": None,
+            "session_restored": False,
+        }
+        for _row, args, _result, metadata in reversed(actions):
+            if "cookies" in metadata:
+                session = {
+                    "cookies": metadata.get("cookies") or {},
+                    "last_status": metadata.get("status_code"),
+                    "last_url": metadata.get("final_url") or args.get("url"),
+                    "last_success": None,
+                    "session_restored": bool(metadata.get("session_restored")),
+                }
+                break
+        for _row, args, _result, metadata in reversed(actions):
+            status = metadata.get("status_code")
+            if not isinstance(status, int) or not (200 <= status < 400):
+                continue
+            success_url = metadata.get("final_url") or args.get("url")
+            if (
+                _normalize_endpoint(str(success_url or "")) in static_urls
+                or progress.request_endpoint(str(success_url or "")) in static_urls
+            ):
+                continue
+            session["last_success"] = {
+                "status": status,
+                "url": success_url,
+            }
+            break
+
+        direction_state: dict[str, dict[str, Any]] = {}
+        for row in reversed(task_rows):
+            decision = _loads(row["decision_json"], {})
+            if not isinstance(decision, dict) or decision.get("kind") != "act":
+                continue
+            direction = str(decision.get("direction") or "other").strip().lower()[:64] or "other"
+            state = direction_state.setdefault(
+                direction,
+                {
+                    "tasks": 0,
+                    "budget_exhausted_streak": 0,
+                    "last_stop_reason": None,
+                    "last_hypothesis": "",
+                },
+            )
+            state["tasks"] += 1
+            state["last_stop_reason"] = row["stop_reason"]
+            state["last_hypothesis"] = str(decision.get("hypothesis") or "")[:200]
+            if row["stop_reason"] in {"budget_exhausted", "model_format_error"}:
+                state["budget_exhausted_streak"] += 1
+            else:
+                state["budget_exhausted_streak"] = 0
+
+        last_task: dict[str, Any] = {}
+        if task_row is not None:
+            decision = _loads(task_row["decision_json"], {})
+            if isinstance(decision, dict):
+                last_task = {
+                    "direction": str(decision.get("direction") or "other"),
+                    "hypothesis": str(decision.get("hypothesis") or "")[:300],
+                    "objective": str(decision.get("objective") or "")[:300],
+                    "stop_reason": task_row["stop_reason"],
+                    "summary": str(task_row["summary"] or "")[:300],
+                }
+
+        hints: list[str] = []
+        for item in selected_surface:
+            if item.get("status") in (401, 403):
+                hints.append(
+                    f"authenticate or enumerate the key for {item.get('endpoint')}"
+                )
+            if len(hints) >= 2:
+                break
+        if locked_families:
+            top = locked_families[0]
+            hints.append(
+                f"request family is exhausted ({top['family']} returned the same "
+                "result repeatedly); change endpoint, method or direction instead "
+                "of another parameter variant"
+            )
+        if static_fallbacks:
+            hints.append(
+                "multiple request shapes share one response body; treat them as a "
+                "static fallback and switch to a 401/403 or independent endpoint"
+            )
+        if session.get("cookies"):
+            hints.append("verify a protected page with the current session")
+        if working_credentials:
+            hints.append("reuse the last_success_contract with the working credentials")
+        if not selected_surface:
+            hints.append("read full artifacts or try source/backup discovery")
+        hints = list(dict.fromkeys(hints))[:3]
+
+        return {
+            "challenge_id": run.challenge_id,
+            "goal": run.goal,
+            "target": run.target,
+            "last_task": last_task,
+            "direction_state": direction_state,
+            "known_surface": selected_surface,
+            "working_credentials": working_credentials,
+            "last_success_contract": (
+                working_credentials[-1]["contract"] if working_credentials else None
+            ),
+            "session": session,
+            "tried": tried,
+            "static_fallbacks": static_fallbacks,
+            "locked_families": locked_families,
+            "fact_graph": self.fact_graph(
+                run_id, max_facts=0, max_frontier=6, max_intents=4
+            ),
+            "next_candidates": hints,
+            "dropped": {
+                "actions_total": total_actions,
+                "actions_in_view": len(actions),
+                "actions_omitted": max(0, total_actions - len(actions)),
+                "surface_omitted": max(0, len(all_surface) - len(selected_surface)),
+                "tried_omitted": max(0, len(all_tried) - len(tried)),
+                "credentials_omitted": max(
+                    0, len(all_credentials) - len(working_credentials)
+                ),
+                "read_more": (
+                    "full actions/claims/artifacts remain in the blackboard; "
+                    "use artifact refs and inspect"
+                ),
+            },
+        }
+
     def snapshot(self, run_id: str, limits: SnapshotLimits | None = None,
                  capabilities: list[dict[str, Any]] | None = None,
-                 memory: list[dict[str, Any]] | None = None) -> Snapshot:
+                 memory: list[dict[str, Any]] | None = None,
+                 max_family_repeats: int = 0) -> Snapshot:
         limits = limits or SnapshotLimits()
         run = self.get_run(run_id)
         budget = self.budget_state(run_id)
@@ -1417,6 +2483,12 @@ class Blackboard:
             warnings.append(
                 f"consecutive decision rejections: {stagnation.get('rejections')}"
             )
+        working_state = self.working_state(
+            run_id, max_family_repeats=max_family_repeats
+        )
+        # The planner gets the full graph in ``fact_graph``; keep only one copy
+        # of it in the prompt.
+        working_state.pop("fact_graph", None)
         snapshot = Snapshot(
             run={
                 "run_id": run.run_id,
@@ -1444,6 +2516,10 @@ class Blackboard:
                 "hypotheses": groups["hypotheses"],
                 "refuted": groups["refuted"],
             },
+            fact_graph=self.fact_graph(
+                run_id, max_facts=25, max_frontier=10, max_intents=8
+            ),
+            working_state=working_state,
             artifacts=artifacts,
             recent_events=recent_events,
             capabilities=capabilities or [],
@@ -1458,19 +2534,53 @@ class Blackboard:
         def size(value: Snapshot) -> int:
             return len(value.model_dump_json())
 
+        dropped = {
+            "recent_events": 0,
+            "observed_weak": 0,
+            "artifacts": 0,
+            "candidates": 0,
+            "inspection_results": 0,
+            "fact_graph_facts": 0,
+            "fact_graph_frontier": 0,
+        }
         while size(snapshot) > max_chars:
             if snapshot.recent_events:
                 snapshot.recent_events.pop(0)
+                dropped["recent_events"] += 1
             elif snapshot.facts["observed_weak"]:
                 snapshot.facts["observed_weak"].pop(0)
+                dropped["observed_weak"] += 1
             elif snapshot.artifacts:
                 snapshot.artifacts.pop(0)
+                dropped["artifacts"] += 1
             elif snapshot.candidates:
                 snapshot.candidates.pop(0)
+                dropped["candidates"] += 1
             elif snapshot.inspection_results:
                 snapshot.inspection_results.pop(0)
+                dropped["inspection_results"] += 1
+            elif snapshot.fact_graph.get("facts"):
+                snapshot.fact_graph["facts"].pop(0)
+                dropped["fact_graph_facts"] += 1
+            elif snapshot.fact_graph.get("frontier"):
+                snapshot.fact_graph["frontier"].pop()
+                dropped["fact_graph_frontier"] += 1
             else:
                 break
+        if any(dropped.values()):
+            summary = ", ".join(
+                f"{name}={count}" for name, count in dropped.items() if count
+            )
+            snapshot.warnings.append(
+                "snapshot trimmed to fit max_chars: "
+                f"{summary}; full facts/events/artifacts remain in the blackboard "
+                "and can be read by reference"
+            )
+        if size(snapshot) > max_chars:
+            snapshot.warnings.append(
+                "snapshot still exceeds max_chars after trimming; "
+                "increase snapshot limits or reduce the working state"
+            )
         return snapshot
 
     def _carryover_access(self, run: Run) -> set[str]:

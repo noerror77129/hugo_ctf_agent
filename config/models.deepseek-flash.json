@@ -40,6 +40,10 @@
     "executor": {
       "required_capabilities": ["structured_output"],
       "chain": ["deepseek-flash", "deepseek-chat-backup"]
+    },
+    "auditor": {
+      "required_capabilities": ["structured_output"],
+      "chain": ["deepseek-flash", "deepseek-chat-backup"]
     }
   }
 }
