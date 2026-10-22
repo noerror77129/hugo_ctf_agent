@@ -463,3 +463,42 @@ def test_executor_fails_after_two_repairs(board):
     outcome = LlmExecutor(script, catalog).run_task(task, task.decision, _Sink(), _Sink().budget_state())
     assert outcome.model_format_error is True
     assert outcome.stop_reason == "model_format_error"
+
+
+def test_inspect_new_byte_ranges_count_as_new_information(board):
+    from ctf_agent.contracts import ObservationSource
+    from ctf_agent.core.runner import Runner
+
+    run = make_run(board)
+    ref = board.artifacts.put_chunks(
+        [b"0123456789" * 100],
+        run_id=run.run_id,
+        instance_id=run.instance_id,
+        media_type="text/plain",
+        source_tool="http.request",
+        source_action_id=None,
+        observation_source=ObservationSource.TARGET_DIRECT,
+        max_bytes=4096,
+    )
+    runner = Runner.__new__(Runner)
+    runner.board = board
+    runner.run_id = run.run_id
+    stagnation: dict = {}
+
+    first = TaskDecision(
+        kind="inspect",
+        artifact_refs=[ref.artifact_id],
+        offset_bytes=0,
+        limit_bytes=10,
+    )
+    second = TaskDecision(
+        kind="inspect",
+        artifact_refs=[ref.artifact_id],
+        offset_bytes=10,
+        limit_bytes=10,
+    )
+    runner._handle_inspect(first, stagnation)
+    runner._handle_inspect(second, stagnation)
+    assert stagnation["inspect_no_new"] == 0
+    runner._handle_inspect(second, stagnation)
+    assert stagnation["inspect_no_new"] == 1

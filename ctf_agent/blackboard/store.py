@@ -1331,6 +1331,11 @@ class Blackboard:
                 item["suggested_kind"] = FactKind.CREDENTIAL.value
                 item["reason"] = "endpoint requires authentication"
             elif fact.status == FactStatus.VERIFIED and fact.fact_id not in consumed:
+                status = (fact.data or {}).get("status")
+                if fact.kind == FactKind.ENDPOINT and status in {404, 405, 410}:
+                    # A confirmed 404 is useful negative knowledge, but it is
+                    # not a next step; keep it out of the frontier.
+                    continue
                 item["suggested_kind"] = {
                     FactKind.ENDPOINT: FactKind.CONTRACT.value,
                     FactKind.CONTRACT: FactKind.PRIMITIVE.value,

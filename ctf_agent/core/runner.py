@@ -1171,9 +1171,14 @@ class Runner:
         seen = set(stagnation.get("inspect_seen", []))
         new_ref = False
         for artifact_id in decision.artifact_refs:
-            if artifact_id not in seen:
+            # A new byte range of the same artifact is new information; only
+            # re-reading the exact same range counts as an idle inspection.
+            range_key = (
+                f"{artifact_id}@{decision.offset_bytes}:{decision.limit_bytes}"
+            )
+            if range_key not in seen:
                 new_ref = True
-                seen.add(artifact_id)
+                seen.add(range_key)
             try:
                 ref = self.board.get_artifact_ref(artifact_id)
                 raw = self.board.read_artifact(
