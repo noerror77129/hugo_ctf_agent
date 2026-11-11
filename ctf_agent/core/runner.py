@@ -168,6 +168,9 @@ class ObservationSinkImpl:
             include_evidence_review=bool(
                 getattr(self.deps.config, "evidence_review_enabled", False)
             ),
+            include_artifact_handoff=bool(
+                getattr(self.deps.config, "enable_artifact_handoff", False)
+            ),
             max_family_repeats=int(
                 getattr(self.deps.config, "max_family_repeats", 0) or 0
             ),
@@ -739,6 +742,9 @@ class Runner:
                     ),
                     include_evidence_review=bool(
                         getattr(self.deps.config, "evidence_review_enabled", False)
+                    ),
+                    include_artifact_handoff=bool(
+                        getattr(self.deps.config, "enable_artifact_handoff", False)
                     ),
                 )
                 decision = self.deps.pm.decide(snapshot, run, capabilities)

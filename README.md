@@ -131,11 +131,12 @@ pytest -q -m integration
 
 在 agent 配置中设置 `"evidence_review_enabled": true` 可启用任务证据审查与只读资产视图。任务审查记录工具状态、来源、产物完整性、引用与未决结论；模型提供的分支说明仅是待验证提议。资产关联不表示网络可达或授权，现有策略检查仍然生效。该功能默认关闭：当前只有固定脚本合成回放，尚未证明对真实模型的解题收益。对照方法及限制见 `docs/decisions.md` 第 29 项。
 
-## 实验性本地分析与响应比较
+## 实验性本地分析与产物交接
 
-在 agent 配置中设置 `"enable_local_analysis": true` 可启用实验功能，默认关闭。Flask 默认 session 的操作需要安装可选依赖：`pip install -e '.[analysis]'`；JWT、HMAC 和 base64url 使用标准库。
+在 agent 配置中分别设置 `"enable_local_analysis": true` 和 `"enable_artifact_handoff": true` 可启用对应实验功能，两项默认关闭。Flask 默认 session 的操作需要安装可选依赖：`pip install -e '.[analysis]'`；JWT、HMAC 和 base64url 使用标准库。
 
 `local.analysis` 提供 `base64url.encode/decode`、`hmac.compute`、`jwt.parse/verify/sign/find_key` 和 `flask.verify/sign/find_key`。JWT 只支持显式指定的 HS256/HS384/HS512；Flask 只支持默认 session serializer。输入可用 `data`、`token` 或当前 run 中完整的 `artifact_id`，密钥候选通过完整 `key_artifact_id` 或项目已有 `wordlist` 指定；候选按行读取，去除首尾空白并跳过空行及注释，不支持空密钥或带首尾空白的密钥。`find_key` 用 `offset`、`limit` 分页，每次最多检查 1000 项，未完成检查不表示密钥不存在；返回匹配行索引，供 `key_index` 引用，不返回密钥内容。操作参数和结果会作为运行记录保存，不应在参数中输入操作方机密。
 
 本地签名匹配不代表 claims 有效、session 未过期或目标会接受；本地生成及其后续读取始终属于本地推导，不作为目标直接观察。`artifact.compare` 对 2–4 个现有产物比较字节长度和哈希；不发送请求，不比较未保存在产物里的响应头、状态或请求条件。截断产物无法判断完整正文相等，也不能由相等结果直接推断认证门控顺序。必要时可根据已授权范围设计无凭据、原始凭据等对照并分别采集；不会自动发起对照请求。
 
+产物交接在工作状态中记录最近读取的范围，并在同一执行器历史中压缩完全相同读取的旧预览，保留最新预览及引用；不同范围保持独立，仍可重读。它不会缓存或减少工具调用，也不会自动提高每任务调用预算。以上机制尚未完成独立真实模型和题集对照，不应据此推断解题率提升。

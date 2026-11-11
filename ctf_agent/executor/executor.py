@@ -123,6 +123,9 @@ class LlmExecutor:
                         target=getattr(sink, "target", None),
                         working_state=working_state,
                         budget=budget_now,
+                        deduplicate_artifact_reads=bool(
+                            getattr(self.config, "enable_artifact_handoff", False)
+                        ),
                     ),
                 },
             ]

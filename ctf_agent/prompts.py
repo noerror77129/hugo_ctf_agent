@@ -174,7 +174,8 @@ def _compact_history_entry(item: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
-def _bounded_history(history: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+def _bounded_history(history: list[dict[str, Any]], max_chars: int, *,
+                     deduplicate_artifact_reads: bool = False) -> list[dict[str, Any]]:
     """Keep a valid JSON list under the cap instead of cutting serialized JSON.
 
     Tool results are pruned head/tail first.  If the list is still too large,
@@ -183,6 +184,21 @@ def _bounded_history(history: list[dict[str, Any]], max_chars: int) -> list[dict
     responses remain available through artifact.read.
     """
     compacted = [_compact_history_entry(item) for item in history]
+    if deduplicate_artifact_reads:
+        seen_reads: set[str] = set()
+        for item, original in zip(reversed(compacted), reversed(history)):
+            if item.get("tool_id") != "artifact.read" or item.get("status") != "ok":
+                continue
+            arguments = original.get("arguments")
+            if not isinstance(arguments, str) or not arguments:
+                continue
+            if arguments in seen_reads:
+                item["preview"] = (
+                    "[same artifact.read arguments as a newer successful read; "
+                    "original artifact and action refs remain available]"
+                )
+            else:
+                seen_reads.add(arguments)
     result: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
     for item in reversed(compacted):
@@ -268,7 +284,8 @@ def executor_user_prompt(task: TaskRecord, decision: TaskDecision, history: list
                          allowed_specs: list[ToolSpec],
                          target: str | None = None,
                          working_state: dict[str, Any] | None = None,
-                         budget: Any | None = None) -> str:
+                         budget: Any | None = None,
+                         deduplicate_artifact_reads: bool = False) -> str:
     tools = [
         {
             "tool_id": spec.tool_id,
@@ -279,7 +296,9 @@ def executor_user_prompt(task: TaskRecord, decision: TaskDecision, history: list
         }
         for spec in allowed_specs
     ]
-    history_text = _json(_bounded_history(history, 14000))
+    history_text = _json(_bounded_history(
+        history, 14000, deduplicate_artifact_reads=deduplicate_artifact_reads
+    ))
     working_text = _json(working_state or {})
     target_line = (
         f"目标入口（必须复用这个已验证的绝对 URL；禁止使用 target/example 等占位主机名）：{target}\n"

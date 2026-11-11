@@ -2044,6 +2044,7 @@ class Blackboard:
         max_credentials: int = 2,
         max_family_repeats: int = 0,
         include_evidence_review: bool = False,
+        include_artifact_handoff: bool = False,
     ) -> dict[str, Any]:
         """Compact, derived view of what the run has learned and tried.
 
@@ -2449,13 +2450,44 @@ class Blackboard:
             ]
             view["evidence_reviews"] = [compact_review(review) for review in reviews[-3:]]
             view["asset_view"] = asset_view(self, run_id, limit=15)
+        if include_artifact_handoff:
+            with self.db.tx() as conn:
+                read_rows = conn.execute(
+                    "SELECT arguments_json, result_json FROM actions "
+                    "WHERE run_id = ? AND tool_id = ? ORDER BY rowid DESC LIMIT 201",
+                    (run_id, "artifact.read"),
+                ).fetchall()
+            reads = []
+            seen = set()
+            for row in read_rows[:200]:
+                args = _loads(row["arguments_json"], {})
+                result = _loads(row["result_json"], {})
+                if not isinstance(args, dict) or not isinstance(result, dict) or result.get("status") != "ok":
+                    continue
+                parent = str(args.get("artifact_id") or "")
+                offset, limit = int(args.get("offset_bytes", 0)), int(args.get("limit_bytes", 65536))
+                key = (parent, offset, limit)
+                if key in seen:
+                    continue
+                seen.add(key)
+                meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
+                reads.append({"artifact_id": parent, "offset_bytes": offset, "limit_bytes": limit,
+                              "bytes_read": meta.get("bytes_read"), "raw_complete": result.get("raw_complete")})
+                if len(reads) >= 12:
+                    break
+            view["artifact_read_handoff"] = {
+                "recent_ranges": reads,
+                "truncated": len(read_rows) > 200 or len(reads) >= 12,
+                "note": "Ranges were read in this run; read again if original content is needed. Different ranges are not interchangeable.",
+            }
         return view
 
     def snapshot(self, run_id: str, limits: SnapshotLimits | None = None,
                  capabilities: list[dict[str, Any]] | None = None,
                  memory: list[dict[str, Any]] | None = None,
                  max_family_repeats: int = 0,
-                 include_evidence_review: bool = False) -> Snapshot:
+                 include_evidence_review: bool = False,
+                 include_artifact_handoff: bool = False) -> Snapshot:
         limits = limits or SnapshotLimits()
         run = self.get_run(run_id)
         budget = self.budget_state(run_id)
@@ -2567,6 +2599,7 @@ class Blackboard:
         working_state = self.working_state(
             run_id, max_family_repeats=max_family_repeats,
             include_evidence_review=include_evidence_review,
+            include_artifact_handoff=include_artifact_handoff,
         )
         # The planner gets the full graph in ``fact_graph``; keep only one copy
         # of it in the prompt.

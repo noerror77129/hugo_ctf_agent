@@ -200,6 +200,7 @@ class AgentConfig(_ConfigBase):
     # independently evaluated under a fixed model and budget.
     evidence_review_enabled: bool = False
     enable_local_analysis: bool = False
+    enable_artifact_handoff: bool = False
     # When true, an act must cite existing facts and declare the expected
     # fact kind once the run has any facts.  Benchmark configs enable it.
     require_fact_grounding: bool = False
