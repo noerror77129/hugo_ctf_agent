@@ -752,6 +752,7 @@ class Runner:
                             "artifact.read",
                             "js.extract_endpoints",
                             "surface.extract",
+                            "todo.write",
                             "wordlist.read",
                         )
                         if self.deps.catalog.has(tool_id)

@@ -124,3 +124,8 @@
 
 - 原因：a-14/a-03 这类题已经枚举出服务清单/内部 host，但信息留在正文里，frontier 无法跨类型推进。
 - 实现：从 HTML/JS/JSON artifact 确定性提取 URL、host、host:port；ingest 生成 endpoint/host/service 事实；frontier 增加 host→service、service→endpoint 的跨类型建议。404/405/410 endpoint 只作为负向事实，不进入 frontier。
+
+26. **todo 是建议状态，不是完成依据**
+
+- 实现：`todo.write` 整表替换最多 20 项，写入 artifact；working_state 读取最新清单。它不约束循环、不参与完成判定。
+- 原因：长任务需要可见的步骤状态，但不能让模型用自填清单替代事实或平台回执。

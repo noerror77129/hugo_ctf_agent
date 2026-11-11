@@ -9,6 +9,7 @@ from .local_command import LocalCommandTool
 from .redis_command import RedisCommandTool
 from .surface_extract import SurfaceExtractTool
 from .tcp_exchange import TcpExchangeTool
+from .todo_write import TodoWriteTool
 from .wordlists import WordlistTool
 from .registry import ToolRegistry
 
@@ -24,6 +25,7 @@ __all__ = [
     "RedisCommandTool",
     "SurfaceExtractTool",
     "TcpExchangeTool",
+    "TodoWriteTool",
     "WordlistTool",
     "ToolContext",
     "ToolRegistry",

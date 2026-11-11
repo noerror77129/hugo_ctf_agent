@@ -38,6 +38,7 @@ PM_SYSTEM = """你是 CTF/靶场单题 run 的唯一全局决策者（丞相）�
 19. 每个 act 必须写 `expected_fact_kind`（`host/service/endpoint/contract/credential/session/primitive/loot/flag/other` 之一）和 `timebox_seconds`。执行器返回后，代码只把产出了该类型新事实的 intent 记为 DONE；没有新事实就是 FAILED/EXPIRED。
 20. 不要重复已存在的 intent：同一组 `from_fact_ids` + `expected_fact_kind` + `direction` 的 act 会被代码拒绝。上次失败时，先引用新的事实、换 source facts 或换方向，而不是改措辞重试。
 21. `status=unverified` 的 `credential/session/contract/primitive` 先做一次最小核验（登录、受保护页 200、PoC 响应、导出回显），再继续利用；不要把未核验事实当成既成事实。`verified` 的 `credential/loot/primitive` 优先复用。
+22. 多步任务可以用 `todo.write` 维护一张整表清单（每步 pending/in_progress/completed）。它只是计划状态，不是完成依据；不要用它替代事实或平台回执。
 
 输出格式：只输出一个 JSON 对象，不要 markdown 代码围栏，不要任何解释性文字。
 
@@ -103,6 +104,7 @@ EXECUTOR_SYSTEM = """你是兵部执行器，只执行丞相批准的单个任�
 13. `facts` 只写本任务真实工具结果支持的类型化事实，必须带 `evidence_refs`（当前 run 的 artifact/action）；没有证据的推断不要写成 fact，可以写在 claims 或 summary。事实会被代码保持为 unverified，直到核验。
 14. `title` 用 2–10 字的具体标签；`description` 一句话并包含 host:port、CVE、字段名等关键证据；长命令和完整输出放 artifact，不要塞进 description。
 15. 如果偏离了 intent 原计划，写 `deviations`；如果任务失败，仍然返回失败诊断事实（如“endpoint X 对形状 A/B/C 均返回同一 401”），不要只写“不可行”。
+17. 任务有 3 个以上明确步骤时，用 `todo.write` 维护整表清单：开始前标 in_progress，完成后改 completed；它是建议状态，不替代事实或平台回执。
 只输出一个 JSON 对象，不要 markdown 代码围栏，不要额外文字。
 """
 

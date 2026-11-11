@@ -1942,6 +1942,25 @@ class Blackboard:
             if isinstance(item, dict) and item.get("artifact_id")
         ]
 
+    def latest_tool_payload(
+        self, run_id: str, tool_id: str
+    ) -> dict[str, Any] | None:
+        """Read the newest JSON payload produced by a local state tool."""
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT relative_path FROM artifacts WHERE run_id = ? AND source_tool = ? "
+                "ORDER BY collected_at DESC, artifact_id DESC LIMIT 1",
+                (run_id, tool_id),
+            ).fetchone()
+        if row is None:
+            return None
+        path = self.state_dir / str(row["relative_path"])
+        try:
+            payload = _loads(path.read_text(encoding="utf-8"), None)
+        except OSError:
+            return None
+        return payload if isinstance(payload, dict) else None
+
     def action_observations(self, run_id: str) -> list[tuple[str, str, Any, Any]]:
         """Ordered actions as ``(action_id, tool_id, arguments, result)``."""
         with self.db.tx() as conn:
@@ -2357,6 +2376,9 @@ class Blackboard:
             "tried": tried,
             "static_fallbacks": static_fallbacks,
             "locked_families": locked_families,
+            "todos": (
+                self.latest_tool_payload(run_id, "todo.write") or {}
+            ).get("todos", []),
             "fact_graph": self.fact_graph(
                 run_id, max_facts=0, max_frontier=6, max_intents=4
             ),

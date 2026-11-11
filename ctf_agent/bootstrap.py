@@ -46,6 +46,7 @@ from .tools.redis_command import RedisCommandTool
 from .tools.registry import ToolRegistry
 from .tools.surface_extract import SurfaceExtractTool
 from .tools.tcp_exchange import TcpExchangeTool
+from .tools.todo_write import TodoWriteTool
 from .tools.wordlists import WordlistTool
 
 
@@ -67,6 +68,7 @@ def build_catalog(
         HttpProbeTool(),
         JsEndpointTool(),
         SurfaceExtractTool(),
+        TodoWriteTool(),
         WordlistTool(),
         TcpExchangeTool(),
         RedisCommandTool(),
