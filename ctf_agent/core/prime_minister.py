@@ -1,6 +1,7 @@
 """Prime-minister decision call, JSON parsing and one repair attempt."""
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from pydantic import ValidationError
@@ -24,6 +25,8 @@ class PrimeMinister:
         ]
         cost_budget_active = run.budget.max_model_cost is not None
         timeout_seconds = snapshot.budget.get("wall_seconds_remaining")
+        deadline = (time.monotonic() + float(timeout_seconds)
+                    if timeout_seconds is not None else None)
         response = self.models.complete(
             role="prime_minister",
             messages=messages,
@@ -54,7 +57,9 @@ class PrimeMinister:
                 run_id=run.run_id,
                 json_mode=True,
                 cost_budget_active=cost_budget_active,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=(
+                    max(0.0, deadline - time.monotonic()) if deadline is not None else None
+                ),
             )
             try:
                 return self._validate(repaired.text, run)

@@ -15,7 +15,7 @@ import httpx
 
 from ..config import ModelSpecConfig, ModelsConfig
 from ..contracts import ModelResponse, UsageReservation
-from ..errors import ModelError, ModelIncompatible
+from ..errors import ModelDeadlineExhausted, ModelError, ModelIncompatible
 from ..ids import new_id
 from ..jsonutil import sha256_hex
 from ..redaction import estimate_tokens, register_operator_secret
@@ -71,6 +71,8 @@ class ModelRouter:
         attempts: list[dict[str, Any]] = []
         first_attempted: str | None = None
         compatible_seen = False
+        deadline = (time.monotonic() + max(0.0, timeout_seconds)
+                    if timeout_seconds is not None else None)
 
         for alias in role_config.chain:
             spec = self.models.models[alias]
@@ -115,7 +117,7 @@ class ModelRouter:
                     output_cap=output_cap,
                     prompt_estimate=prompt_estimate,
                     attempts=attempts,
-                    timeout_seconds=timeout_seconds,
+                    deadline=deadline,
                     run_id=run_id,
                     task_id=task_id,
                     role=role,
@@ -141,6 +143,19 @@ class ModelRouter:
             raise ModelIncompatible(
                 f"no compatible model in role chain {role_config.chain}: "
                 f"{[attempt.get('reason') for attempt in attempts]}",
+                details={"attempts": attempts},
+            )
+        budget_skipped = any(a.get("status") == "deadline_exhausted" for a in attempts)
+        real_failures = [
+            a for a in attempts
+            if a.get("status") not in {"incompatible", "deadline_exhausted"}
+        ]
+        if budget_skipped and all(
+            a.get("error") == "timeout" and a.get("deadline_limited")
+            for a in real_failures
+        ):
+            raise ModelDeadlineExhausted(
+                "model chain cannot continue within the remaining time",
                 details={"attempts": attempts},
             )
         raise ModelError(
@@ -187,13 +202,28 @@ class ModelRouter:
         output_cap: int,
         prompt_estimate: int,
         attempts: list[dict[str, Any]],
-        timeout_seconds: float | None = None,
+        deadline: float | None = None,
         run_id: str = "",
         task_id: str | None = None,
         role: str = "",
     ) -> ModelResponse | None:
         client = self._client(alias)
         for attempt in range(spec.max_retries + 1):
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            minimum = min(float(spec.min_call_seconds), float(spec.timeout_seconds))
+            if remaining is not None and remaining < minimum:
+                item = {"alias": alias, "attempt": attempt + 1,
+                        "status": "deadline_exhausted", "remaining_seconds": remaining,
+                        "min_call_seconds": minimum}
+                attempts.append(item)
+                if self.event_sink:
+                    self.event_sink(run_id, "model_call_deadline", {
+                        "role": role, "task_id": task_id, **item,
+                    })
+                return None
+            attempt_timeout = (float(spec.timeout_seconds) if remaining is None
+                               else min(float(spec.timeout_seconds), remaining))
+            deadline_limited = remaining is not None and remaining < float(spec.timeout_seconds)
             reservation = UsageReservation(
                 usage_id=new_id("usage"),
                 run_id=run_id,
@@ -205,12 +235,18 @@ class ModelRouter:
                 estimated_prompt_tokens=prompt_estimate,
             )
             self.usage_store.reserve_usage(reservation)
+            if self.event_sink and deadline is not None:
+                self.event_sink(run_id, "model_call_started", {
+                    "role": role, "task_id": task_id, "alias": alias,
+                    "attempt": attempt + 1, "timeout_seconds": attempt_timeout,
+                    "remaining_seconds": remaining, "min_call_seconds": minimum,
+                })
             response = client.complete(
                 api_key=key,
                 messages=messages,
                 json_mode=json_mode,
                 max_output_tokens=output_cap,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=attempt_timeout,
             )
             attempts.append(
                 {
@@ -220,8 +256,18 @@ class ModelRouter:
                     "status": "ok" if response.ok else "error",
                     "error": response.error_code,
                     "http_status": response.status_code,
+                    "timeout_seconds": attempt_timeout,
+                    "remaining_seconds": remaining,
+                    "deadline_limited": deadline_limited,
                 }
             )
+            if self.event_sink and deadline is not None:
+                self.event_sink(run_id, "model_call_attempt", {
+                    "role": role, "task_id": task_id, "alias": alias,
+                    "attempt": attempt + 1, "timeout_seconds": attempt_timeout,
+                    "remaining_seconds": remaining, "latency_ms": response.latency_ms,
+                    "error": response.error_code,
+                })
             if response.ok:
                 usage_complete = (
                     response.prompt_tokens is not None
@@ -283,8 +329,17 @@ class ModelRouter:
                 return None
             self._finish_failure(reservation.usage_id, prompt_estimate, response)
             if response.retryable and attempt < spec.max_retries:
-                self.sleeper(min(2 ** attempt, 8.0))
+                delay = min(2 ** attempt, 8.0)
+                if deadline is not None and time.monotonic() + delay >= deadline:
+                    continue
+                self.sleeper(delay)
                 continue
+            if (response.error_code == "timeout" and deadline_limited
+                    and deadline is not None
+                    and deadline - time.monotonic() < minimum):
+                attempts.append({"alias": alias, "status": "deadline_exhausted",
+                                 "remaining_seconds": max(0.0, deadline - time.monotonic()),
+                                 "min_call_seconds": minimum})
             return None
         return None
 

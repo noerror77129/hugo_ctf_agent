@@ -34,6 +34,7 @@ class ModelSpecConfig(_ConfigBase):
     input_cost_per_1m: float | None = None
     output_cost_per_1m: float | None = None
     timeout_seconds: int = 120
+    min_call_seconds: float = Field(default=3.0, gt=0, allow_inf_nan=False)
     max_retries: int = 2
     temperature: float = 0.2
     data_policy: str = "standard"

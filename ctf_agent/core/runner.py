@@ -51,6 +51,7 @@ from ..errors import (
     ArtifactAccessError,
     BudgetExhausted,
     ConfigError,
+    ModelDeadlineExhausted,
     ModelError,
     ModelFormatError,
     ModelIncompatible,
@@ -1053,6 +1054,12 @@ class Runner:
                     break
 
         except BudgetExhausted:
+            board.transition(self.run_id, RunStatus.EXHAUSTED, "budget_exhausted")
+        except ModelDeadlineExhausted as exc:
+            board.append_event(
+                self.run_id, "model_time_budget_exhausted",
+                {"error": redact_text(str(exc)), "details": exc.details},
+            )
             board.transition(self.run_id, RunStatus.EXHAUSTED, "budget_exhausted")
         except ModelFormatError:
             board.transition(self.run_id, RunStatus.BLOCKED, "model_format_error")

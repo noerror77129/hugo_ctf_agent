@@ -50,6 +50,12 @@ class ModelError(CtfAgentError):
     exit_code = 4
 
 
+class ModelDeadlineExhausted(ModelError):
+    """A model chain cannot continue within the caller's time budget."""
+
+    code = "model_deadline_exhausted"
+
+
 class ModelFormatError(ModelError):
     code = "model_format_error"
     exit_code = 2

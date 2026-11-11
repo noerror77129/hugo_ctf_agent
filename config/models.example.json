@@ -12,6 +12,7 @@
       "input_cost_per_1m": null,
       "output_cost_per_1m": null,
       "timeout_seconds": 180,
+      "min_call_seconds": 10,
       "max_retries": 2,
       "temperature": 0.2,
       "data_policy": "standard"
@@ -27,6 +28,7 @@
       "input_cost_per_1m": null,
       "output_cost_per_1m": null,
       "timeout_seconds": 180,
+      "min_call_seconds": 10,
       "max_retries": 2,
       "temperature": 0.2,
       "data_policy": "standard"

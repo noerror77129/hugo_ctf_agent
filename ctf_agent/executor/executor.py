@@ -19,7 +19,7 @@ from ..contracts import (
     ToolCall,
     ToolSpec,
 )
-from ..errors import BudgetExhausted
+from ..errors import BudgetExhausted, ModelDeadlineExhausted
 from ..ids import new_id
 from ..jsonutil import canonical_json, parse_json_object, sha256_hex
 from ..redaction import redact_text, truncate_for_prompt
@@ -133,6 +133,7 @@ class LlmExecutor:
             action: dict[str, Any] | None = None
             response = None
             for repair_index in range(_MAX_FORMAT_REPAIRS + 1):
+                remaining_seconds = float(decision.max_seconds or 0) - (time.monotonic() - started)
                 live_wall = sink.budget_state().wall_seconds_remaining
                 timeout_seconds = max(
                     0.1, min(remaining_seconds, live_wall)
@@ -144,20 +145,28 @@ class LlmExecutor:
                         stop_reason="budget_exhausted",
                         tool_calls=calls,
                     )
-                response = self.models.complete(
-                    role="executor",
-                    messages=conversation,
-                    purpose=(
-                        "tool_selection"
-                        if repair_index == 0
-                        else "tool_selection_repair"
-                    ),
-                    run_id=task.run_id,
-                    task_id=task.task_id,
-                    json_mode=True,
-                    cost_budget_active=budget.model_cost_budget_active,
-                    timeout_seconds=timeout_seconds,
-                )
+                try:
+                    response = self.models.complete(
+                        role="executor",
+                        messages=conversation,
+                        purpose=(
+                            "tool_selection"
+                            if repair_index == 0
+                            else "tool_selection_repair"
+                        ),
+                        run_id=task.run_id,
+                        task_id=task.task_id,
+                        json_mode=True,
+                        cost_budget_active=budget.model_cost_budget_active,
+                        timeout_seconds=timeout_seconds,
+                    )
+                except ModelDeadlineExhausted:
+                    return TaskOutcome(
+                        task_id=task.task_id,
+                        summary="insufficient time for another model attempt",
+                        stop_reason="budget_exhausted",
+                        tool_calls=calls,
+                    )
                 try:
                     action = self._parse_action(response.text)
                     break
@@ -281,6 +290,17 @@ class LlmExecutor:
                 tool = self.catalog.get(tool_id)
                 assert tool is not None
                 spec = tool.spec()
+                remaining_seconds = min(
+                    float(decision.max_seconds or 0) - (time.monotonic() - started),
+                    float(sink.budget_state().wall_seconds_remaining),
+                )
+                if remaining_seconds < 1:
+                    return TaskOutcome(
+                        task_id=task.task_id,
+                        summary="task budget exhausted before tool call",
+                        stop_reason="budget_exhausted",
+                        tool_calls=calls,
+                    )
                 call = ToolCall(
                     action_id=new_id("action"),
                     run_id=task.run_id,
@@ -330,7 +350,8 @@ class LlmExecutor:
                         tool_calls=calls,
                     )
                 audit = self._audit_progress(
-                    task, decision, history, sink, budget_now, remaining_seconds, calls
+                    task, decision, history, sink, budget_now,
+                    float(decision.max_seconds or 0) - (time.monotonic() - started), calls
                 )
                 if audit is not None:
                     verdict, reason = audit
