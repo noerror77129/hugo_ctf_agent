@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from ..contracts import (
     BudgetState,
+    BranchNote,
     TaskDecision,
     TaskOutcome,
     TaskRecord,
@@ -104,7 +105,12 @@ class LlmExecutor:
             except Exception:
                 pass
             messages = [
-                {"role": "system", "content": EXECUTOR_SYSTEM},
+                {"role": "system", "content": EXECUTOR_SYSTEM + (
+                    "\n结束时可增加 branch_notes 数组，每项包含 hypothesis、observation、"
+                    "conclusion、uncertainty 和 evidence_refs。只引用本任务的动作或产物；"
+                    "超时、缺少证据或工具错误不能推断假设已被否定。"
+                    if getattr(self.config, "evidence_review_enabled", False) else ""
+                )},
                 {
                     "role": "user",
                     "content": executor_user_prompt(
@@ -196,6 +202,19 @@ class LlmExecutor:
                 deviations = action.get("deviations") or []
                 if not isinstance(deviations, list):
                     deviations = []
+                branch_notes = []
+                invalid_branch_notes = 0
+                if getattr(self.config, "evidence_review_enabled", False):
+                    proposed_notes = action.get("branch_notes")
+                    if not isinstance(proposed_notes, list):
+                        invalid_branch_notes = int(proposed_notes is not None)
+                        proposed_notes = []
+                    for item in proposed_notes[:10]:
+                        try:
+                            branch_notes.append(BranchNote.model_validate(item))
+                        except (ValidationError, TypeError):
+                            invalid_branch_notes += 1
+                    invalid_branch_notes += max(0, len(proposed_notes) - 10)
                 return TaskOutcome(
                     task_id=task.task_id,
                     summary=(summary or "executor finished the task")[:4000],
@@ -207,6 +226,8 @@ class LlmExecutor:
                     deviations=[
                         item for item in deviations if isinstance(item, dict)
                     ][:10],
+                    branch_notes=branch_notes,
+                    invalid_branch_notes=invalid_branch_notes,
                 )
 
             if kind == "tool_calls":

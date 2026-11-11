@@ -489,6 +489,16 @@ class TaskRecord(_Base):
     finished_at: datetime | None = None
 
 
+class BranchNote(_Base):
+    """Executor's untrusted interpretation of a bounded attempt."""
+
+    hypothesis: str = Field(min_length=1, max_length=1000)
+    observation: str = Field(min_length=1, max_length=1000)
+    conclusion: str = Field(min_length=1, max_length=1000)
+    uncertainty: str = Field(min_length=1, max_length=1000)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=10)
+
+
 class TaskOutcome(_Base):
     schema_version: Literal[1] = SCHEMA_VERSION
     task_id: str
@@ -501,6 +511,8 @@ class TaskOutcome(_Base):
     # accepts their evidence; deterministic tool ingestion does not use this.
     fact_drafts: list[dict[str, Any]] = Field(default_factory=list)
     deviations: list[dict[str, Any]] = Field(default_factory=list)
+    branch_notes: list[BranchNote] = Field(default_factory=list, max_length=10)
+    invalid_branch_notes: int = Field(default=0, ge=0)
 
 
 # ---------------------------------------------------------------------------

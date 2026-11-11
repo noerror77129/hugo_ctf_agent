@@ -196,6 +196,9 @@ class AgentConfig(_ConfigBase):
     max_family_repeats: int = 10
     # Independent progress audit cadence in executed tool calls (0 disables).
     progress_audit_every_steps: int = 10
+    # Experimental derived evidence and asset views. Kept opt-in until
+    # independently evaluated under a fixed model and budget.
+    evidence_review_enabled: bool = False
     # When true, an act must cite existing facts and declare the expected
     # fact kind once the run has any facts.  Benchmark configs enable it.
     require_fact_grounding: bool = False

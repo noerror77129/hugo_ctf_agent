@@ -165,6 +165,9 @@ class ObservationSinkImpl:
     def working_state(self) -> dict[str, Any]:
         return self.board.working_state(
             self.run.run_id,
+            include_evidence_review=bool(
+                getattr(self.deps.config, "evidence_review_enabled", False)
+            ),
             max_family_repeats=int(
                 getattr(self.deps.config, "max_family_repeats", 0) or 0
             ),
@@ -734,8 +737,19 @@ class Runner:
                     max_family_repeats=int(
                         getattr(self.deps.config, "max_family_repeats", 0) or 0
                     ),
+                    include_evidence_review=bool(
+                        getattr(self.deps.config, "evidence_review_enabled", False)
+                    ),
                 )
                 decision = self.deps.pm.decide(snapshot, run, capabilities)
+                if (getattr(self.deps.config, "evidence_review_enabled", False)
+                        and decision.kind.value == "act"):
+                    from ..evidence_review import review_plan
+
+                    board.append_event(
+                        self.run_id, "decision_evidence_review",
+                        review_plan(board, self.run_id, decision, snapshot),
+                    )
                 if decision.kind.value == "act":
                     direction = (
                         str(decision.direction or "other").strip().lower() or "other"
@@ -967,6 +981,23 @@ class Runner:
                     break
                 board.finish_task(task_id, outcome.summary, outcome.stop_reason)
                 self._finish_intent(intent, task, decision, outcome, sink)
+                if getattr(self.deps.config, "evidence_review_enabled", False):
+                    from ..evidence_review import review_task
+
+                    try:
+                        updated_intent = board.get_intent(intent.intent_id)
+                        if updated_intent is None:
+                            raise ValueError("intent missing after task completion")
+                        review = review_task(board, task, outcome, updated_intent)
+                        board.append_event(
+                            self.run_id, "task_evidence_review",
+                            review.model_dump(mode="json"),
+                        )
+                    except Exception as exc:
+                        board.append_event(
+                            self.run_id, "task_evidence_review_error",
+                            {"task_id": task.task_id, "error_type": type(exc).__name__},
+                        )
                 self.tool_calls += sink.tool_calls
                 new_evidence = sink.new_evidence + sink.accepted_new_flags
                 if new_evidence > 0:
@@ -1311,7 +1342,13 @@ class Runner:
                     continue
                 # An action id is also acceptable evidence: resolve it to the
                 # artifacts that action produced.
-                evidence.extend(self.board.artifact_ids_for_action(ref))
+                for artifact_id in self.board.artifact_ids_for_action(ref):
+                    try:
+                        linked = self.board.get_artifact_ref(artifact_id)
+                    except Exception:
+                        continue
+                    if linked.run_id == self.run_id:
+                        evidence.append(artifact_id)
             evidence = list(dict.fromkeys(evidence))
             if not evidence:
                 # A model summary without a current-run artifact is not a fact.
@@ -1359,14 +1396,15 @@ class Runner:
             FactKind.HOST,
         }
         if expected is None:
-            matched = bool(produced)
+            matching_facts = produced
         elif expected in direct_kinds:
-            matched = any(fact.kind == expected for fact in produced)
+            matching_facts = [fact for fact in produced if fact.kind == expected]
         else:
-            matched = any(
-                fact.kind == expected and fact.status == FactStatus.VERIFIED
-                for fact in produced
-            )
+            matching_facts = [
+                fact for fact in produced
+                if fact.kind == expected and fact.status == FactStatus.VERIFIED
+            ]
+        matched = bool(matching_facts)
         elapsed = max(
             0.0, (utc_now() - task.created_at).total_seconds()
         )
@@ -1380,7 +1418,7 @@ class Runner:
         self.board.update_intent(
             intent.intent_id,
             status=status,
-            produced_fact_id=produced[0].fact_id if produced else None,
+            produced_fact_id=matching_facts[0].fact_id if matching_facts else None,
             failure_reason=(
                 None
                 if matched

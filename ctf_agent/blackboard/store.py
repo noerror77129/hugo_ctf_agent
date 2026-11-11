@@ -1102,6 +1102,7 @@ class Blackboard:
         statuses: list[FactStatus | str] | None = None,
         kinds: list[FactKind | str] | None = None,
         limit: int = 200,
+        newest: bool = False,
     ) -> list[Fact]:
         query = "SELECT * FROM facts WHERE run_id = ?"
         params: list[Any] = [run_id]
@@ -1113,10 +1114,26 @@ class Blackboard:
             values = [k.value if isinstance(k, FactKind) else str(k) for k in kinds]
             query += f" AND kind IN ({','.join('?' for _ in values)})"
             params.extend(values)
-        query += " ORDER BY created_at, fact_id LIMIT ?"
+        query += (
+            " ORDER BY created_at DESC, fact_id DESC LIMIT ?"
+            if newest else " ORDER BY created_at, fact_id LIMIT ?"
+        )
         params.append(int(limit))
         with self.db.tx() as conn:
             rows = conn.execute(query, params).fetchall()
+        facts = [self._fact_from_row(row) for row in rows]
+        return list(reversed(facts)) if newest else facts
+
+    def facts_for_task(self, run_id: str, task_id: str, intent_id: str) -> list[Fact]:
+        """Facts linked to this task's own actions or intent, without a global cap."""
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM facts WHERE run_id = ? AND "
+                "(source_intent_id = ? OR source_action_id IN "
+                "(SELECT action_id FROM actions WHERE run_id = ? AND task_id = ?)) "
+                "ORDER BY created_at, fact_id",
+                (run_id, intent_id, run_id, task_id),
+            ).fetchall()
         return [self._fact_from_row(row) for row in rows]
 
     def add_intent(self, intent: IntentRecord) -> IntentRecord:
@@ -2026,6 +2043,7 @@ class Blackboard:
         max_tried: int = 16,
         max_credentials: int = 2,
         max_family_repeats: int = 0,
+        include_evidence_review: bool = False,
     ) -> dict[str, Any]:
         """Compact, derived view of what the run has learned and tried.
 
@@ -2385,7 +2403,7 @@ class Blackboard:
             hints.append("read full artifacts or try source/backup discovery")
         hints = list(dict.fromkeys(hints))[:3]
 
-        return {
+        view = {
             "challenge_id": run.challenge_id,
             "goal": run.goal,
             "target": run.target,
@@ -2422,11 +2440,22 @@ class Blackboard:
                 ),
             },
         }
+        if include_evidence_review:
+            from ..evidence_review import asset_view, compact_review
+
+            reviews = [
+                event.payload for event in self.list_events(run_id, limit=200)
+                if event.type == "task_evidence_review"
+            ]
+            view["evidence_reviews"] = [compact_review(review) for review in reviews[-3:]]
+            view["asset_view"] = asset_view(self, run_id, limit=15)
+        return view
 
     def snapshot(self, run_id: str, limits: SnapshotLimits | None = None,
                  capabilities: list[dict[str, Any]] | None = None,
                  memory: list[dict[str, Any]] | None = None,
-                 max_family_repeats: int = 0) -> Snapshot:
+                 max_family_repeats: int = 0,
+                 include_evidence_review: bool = False) -> Snapshot:
         limits = limits or SnapshotLimits()
         run = self.get_run(run_id)
         budget = self.budget_state(run_id)
@@ -2536,7 +2565,8 @@ class Blackboard:
                 f"consecutive decision rejections: {stagnation.get('rejections')}"
             )
         working_state = self.working_state(
-            run_id, max_family_repeats=max_family_repeats
+            run_id, max_family_repeats=max_family_repeats,
+            include_evidence_review=include_evidence_review,
         )
         # The planner gets the full graph in ``fact_graph``; keep only one copy
         # of it in the prompt.
