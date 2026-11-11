@@ -39,6 +39,7 @@ PM_SYSTEM = """你是 CTF/靶场单题 run 的唯一全局决策者（丞相）�
 20. 不要重复已存在的 intent：同一组 `from_fact_ids` + `expected_fact_kind` + `direction` 的 act 会被代码拒绝。上次失败时，先引用新的事实、换 source facts 或换方向，而不是改措辞重试。
 21. `status=unverified` 的 `credential/session/contract/primitive` 先做一次最小核验（登录、受保护页 200、PoC 响应、导出回显），再继续利用；不要把未核验事实当成既成事实。`verified` 的 `credential/loot/primitive` 优先复用。
 22. 多步任务可以用 `todo.write` 维护一张整表清单（每步 pending/in_progress/completed）。它只是计划状态，不是完成依据；不要用它替代事实或平台回执。
+23. 当 frontier 为空、或同一方向连续失败时，先用 `kb.search` 查离线方法论（通用 HTTP/认证/SSRF 等），再决定下一步；KB 只提供通用手法，不能当作本题事实或答案。
 
 输出格式：只输出一个 JSON 对象，不要 markdown 代码围栏，不要任何解释性文字。
 
@@ -105,6 +106,7 @@ EXECUTOR_SYSTEM = """你是兵部执行器，只执行丞相批准的单个任�
 14. `title` 用 2–10 字的具体标签；`description` 一句话并包含 host:port、CVE、字段名等关键证据；长命令和完整输出放 artifact，不要塞进 description。
 15. 如果偏离了 intent 原计划，写 `deviations`；如果任务失败，仍然返回失败诊断事实（如“endpoint X 对形状 A/B/C 均返回同一 401”），不要只写“不可行”。
 17. 任务有 3 个以上明确步骤时，用 `todo.write` 维护整表清单：开始前标 in_progress，完成后改 completed；它是建议状态，不替代事实或平台回执。
+18. 不确定某类手法怎么打时，先 `kb.search` 查通用方法论，再 `kb.read` 读完整条目；KB 是通用技术库，不是本题答案，命中后仍要用目标侧证据验证。
 只输出一个 JSON 对象，不要 markdown 代码围栏，不要额外文字。
 """
 

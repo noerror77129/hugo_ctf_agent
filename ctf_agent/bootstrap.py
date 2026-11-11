@@ -40,6 +40,7 @@ from .tools.http_download import HttpDownloadTool
 from .tools.http_probe import HttpProbeTool
 from .tools.http_request import HttpRequestTool
 from .tools.js_endpoints import JsEndpointTool
+from .tools.kb import KbReadTool, KbSearchTool
 from .tools.local_command import LocalCommandTool
 from .tools.local_python import LocalPythonTool
 from .tools.redis_command import RedisCommandTool
@@ -67,6 +68,8 @@ def build_catalog(
         ArtifactReadTool(),
         HttpProbeTool(),
         JsEndpointTool(),
+        KbSearchTool(),
+        KbReadTool(),
         SurfaceExtractTool(),
         TodoWriteTool(),
         WordlistTool(),

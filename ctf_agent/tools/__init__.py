@@ -5,6 +5,7 @@ from .http_download import HttpDownloadTool
 from .http_probe import HttpProbeTool
 from .http_request import HttpRequestTool
 from .js_endpoints import JsEndpointTool
+from .kb import KbReadTool, KbSearchTool
 from .local_command import LocalCommandTool
 from .redis_command import RedisCommandTool
 from .surface_extract import SurfaceExtractTool
@@ -21,6 +22,8 @@ __all__ = [
     "HttpProbeTool",
     "HttpRequestTool",
     "JsEndpointTool",
+    "KbReadTool",
+    "KbSearchTool",
     "LocalCommandTool",
     "RedisCommandTool",
     "SurfaceExtractTool",
