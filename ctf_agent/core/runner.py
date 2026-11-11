@@ -219,15 +219,31 @@ class ObservationSinkImpl:
                 self.run.run_id, call.tool_id, call.arguments, family_threshold
             )
             if locked:
-                return self._rejected(
-                    call,
-                    "family_locked",
-                    (
-                        f"request family {locked['family']} already returned the "
-                        f"same result {locked['repeats']} times; change endpoint, "
-                        "method or direction instead of another parameter variant"
-                    ),
+                family = str(locked["family"])
+                unlocks = self.board.family_unlock_count(
+                    self.run.run_id, family
                 )
+                if call.justification and unlocks < 2:
+                    self.board.append_event(
+                        self.run.run_id,
+                        "family_unlock",
+                        {
+                            "family": family,
+                            "unlock": unlocks + 1,
+                            "justification": call.justification[:500],
+                        },
+                    )
+                else:
+                    return self._rejected(
+                        call,
+                        "family_locked",
+                        (
+                            f"request family {family} already returned the "
+                            f"same result {locked['repeats']} times; change "
+                            "endpoint, method or direction instead of another "
+                            "parameter variant"
+                        ),
+                    )
 
         precheck = self.deps.prechecker.precheck_call(call, spec, task, self.run, budget)
         if not precheck.allowed:
@@ -440,6 +456,23 @@ class ObservationSinkImpl:
         if previous is not None and previous[1] == self.new_evidence:
             count = previous[0] + 1
         self.recent_signatures[call.idempotency_key] = (count, self.new_evidence)
+        notes: list[str] = []
+        try:
+            fingerprint = progress_signals.result_fingerprint(
+                call.tool_id, result.model_dump(mode="json")
+            )
+            repeats = self.board.family_repeat_count(
+                self.run.run_id, call.tool_id, call.arguments, fingerprint
+            )
+            if repeats in {3, 5, 8}:
+                notes.append(
+                    f"repeat advisory: this tool/method/endpoint family has "
+                    f"returned the same result {repeats} times. Change endpoint, "
+                    "method, authentication, input channel or encoding instead "
+                    "of another parameter value."
+                )
+        except Exception:
+            pass
         return ObservationOutcome(
             action_id=call.action_id,
             result=result,
@@ -450,6 +483,7 @@ class ObservationSinkImpl:
             accepted_new_flags=max(0, self.accepted_new_flags),
             stop_task=self.stop,
             rejected_reason=None,
+            notes=notes,
         )
 
     def record_claims(self, task: TaskRecord, drafts: list[dict[str, Any]]) -> list[Claim]:

@@ -40,6 +40,7 @@
 - **执行器吞吐**：executor 可以在一个回合里输出 1–4 个相互独立的 `tool_calls`，按顺序执行并逐条过策略；依赖前一个结果的调用必须拆到下一回合。
 - **结构化 surface**：`surface.extract` 从 HTML/JS/JSON artifact 中提取 URL、host、host:port，并生成对应事实；这是跨服务/SSRF 链路的数据入口。
 - **计划与知识**：`todo.write` 维护整表检查清单（只作建议）；`kb.search`/`kb.read` 读取 `kb/` 下的通用方法论。KB 与翰林院（run 经验检索）不同：KB 是预先审阅的通用技术库，不写入模型输出。
+- **重复提醒**：同一动作族在 3/5/8 次相同结果时注入可见提醒；锁定后可用 `justification` 做最多 2 次有界解锁。
 
 ## 安装
 

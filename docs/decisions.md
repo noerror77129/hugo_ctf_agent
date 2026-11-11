@@ -134,3 +134,8 @@
 
 - 原因：Sapper 的 KB 是可写的跨任务方法论库；翰林院是当前 run 的只读经验检索，二者信任级别不同。
 - 实现：`kb.search`/`kb.read` 只读项目内 `kb/` 下预先审阅的通用条目；不在运行时把模型输出写回 KB，避免污染证据链。KB 内容禁止具体端点、key、flag 或题目答案。
+
+28. **有界解锁和重复提醒**
+
+- 实现：同族 3/5/8 次相同结果时在 executor history 注入提醒；达到 `max_family_repeats` 后硬拒绝，但 tool_call 可带 `justification`，同族最多 2 次解锁并写 `family_unlock` 事件。
+- 原因：硬拒绝能止损，但正常爆破/盲测也需要一条有审计的例外通道。

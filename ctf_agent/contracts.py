@@ -575,6 +575,8 @@ class ToolCall(_Base):
     arguments: dict[str, Any] = Field(default_factory=dict)
     idempotency_key: str
     timeout_seconds: int | None = None
+    # Optional, bounded justification for re-entering a locked action family.
+    justification: str | None = Field(default=None, max_length=500)
     created_at: datetime = Field(default_factory=utc_now)
 
 
@@ -838,6 +840,9 @@ class ObservationOutcome(_Base):
     accepted_new_flags: int = 0
     stop_task: bool = False
     rejected_reason: str | None = None
+    # Advisory notes (repeat reminders, static-fallback warnings) surfaced to
+    # the executor in the next history entry.
+    notes: list[str] = Field(default_factory=list)
 
 
 class SnapshotLimits(_Base):

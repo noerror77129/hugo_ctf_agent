@@ -1338,11 +1338,11 @@ class Blackboard:
                     continue
                 item["suggested_kind"] = {
                     FactKind.HOST: FactKind.SERVICE.value,
+                    FactKind.SERVICE: FactKind.ENDPOINT.value,
                     FactKind.ENDPOINT: FactKind.CONTRACT.value,
                     FactKind.CONTRACT: FactKind.PRIMITIVE.value,
                     FactKind.CREDENTIAL: FactKind.ENDPOINT.value,
                     FactKind.SESSION: FactKind.ENDPOINT.value,
-                    FactKind.SERVICE: FactKind.ENDPOINT.value,
                     FactKind.PRIMITIVE: FactKind.LOOT.value,
                     FactKind.LOOT: FactKind.FLAG.value,
                 }.get(fact.kind)
@@ -1982,6 +1982,30 @@ class Blackboard:
                 )
             )
         return result
+
+    def family_repeat_count(
+        self,
+        run_id: str,
+        tool_id: str,
+        arguments: Any,
+        fingerprint: str,
+    ) -> int:
+        return progress.family_repeat_count(
+            self.progress_actions(run_id), tool_id, arguments, fingerprint
+        )
+
+    def family_unlock_count(self, run_id: str, family: str) -> int:
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM events WHERE run_id = ? AND type = ?",
+                (run_id, "family_unlock"),
+            ).fetchall()
+        count = 0
+        for row in rows:
+            payload = _loads(row["payload_json"], {})
+            if isinstance(payload, dict) and payload.get("family") == family:
+                count += 1
+        return count
 
     def family_locked(
         self, run_id: str, tool_id: str, arguments: Any, threshold: int

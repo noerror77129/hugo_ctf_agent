@@ -292,6 +292,22 @@ def locked_families(
     return locked[:5]
 
 
+def family_repeat_count(
+    actions: Iterable[tuple[str, Any, Any]],
+    tool_id: str,
+    arguments: Any,
+    fingerprint: str,
+) -> int:
+    family = request_family(tool_id, arguments)
+    count = 0
+    for prior_tool, prior_arguments, result in actions:
+        if request_family(prior_tool, prior_arguments) != family:
+            continue
+        if result_fingerprint(prior_tool, result) == fingerprint:
+            count += 1
+    return count
+
+
 def family_locked(
     actions: Iterable[tuple[str, Any, Any]],
     tool_id: str,

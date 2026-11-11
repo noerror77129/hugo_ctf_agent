@@ -271,6 +271,11 @@ class LlmExecutor:
                         1,
                         min(spec.default_timeout_seconds, int(remaining_seconds)),
                     ),
+                    justification=(
+                        str(item.get("justification"))[:500]
+                        if item.get("justification")
+                        else None
+                    ),
                 )
                 try:
                     outcome = sink.execute(task, call, spec)
@@ -418,6 +423,7 @@ class LlmExecutor:
             },
             "cookies": result.metadata.get("cookies"),
             "preview": truncate_for_prompt(redact_text(result.preview), 2500),
+            "notes": list(getattr(outcome, "notes", []) or []),
             "candidates": [
                 {
                     "candidate_id": item.candidate_id,
@@ -447,6 +453,10 @@ class LlmExecutor:
                 raise ValueError("tool_call requires tool_id")
             if not isinstance(value.get("arguments"), dict):
                 raise ValueError("tool_call requires an arguments object")
+            if value.get("justification") is not None and not isinstance(
+                value.get("justification"), str
+            ):
+                raise ValueError("justification must be a string")
         elif kind == "tool_calls":
             calls = value.get("calls")
             if not isinstance(calls, list) or not 1 <= len(calls) <= 4:
@@ -458,6 +468,10 @@ class LlmExecutor:
                     raise ValueError("each call requires tool_id")
                 if not isinstance(item.get("arguments"), dict):
                     raise ValueError("each call requires an arguments object")
+                if item.get("justification") is not None and not isinstance(
+                    item.get("justification"), str
+                ):
+                    raise ValueError("justification must be a string")
         else:
             claims = value.get("claims", [])
             if claims is not None and not isinstance(claims, list):
