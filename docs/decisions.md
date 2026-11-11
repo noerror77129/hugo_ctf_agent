@@ -113,3 +113,9 @@
 
 - 实现：`ctf_agent/verify.py` 对 session/credential/contract 做确定性升级：session 需要后续带同一 cookie、不同路径、200 且非静态 body 的请求；credential 需要同 origin 的已验证 session；contract 需要非静态 2xx。intent 超过 `timebox_seconds` 且未产出期望类型事实时标记 `expired`。
 - 边界：primitive 无法确定性核验，保持 `unverified` 并留在 frontier；flag 仍只由平台回执升级为 verified。模型声明的事实必须有当前 run 的 artifact/action 证据，否则丢弃。
+
+24. **一轮多动作（batch tool calls）**
+
+- 原因：25 分钟墙钟里模型延迟占绝大部分，一次模型调用只做一个动作限制了单位时间的有效探测数。
+- 实现：executor 接受 `{"kind":"tool_calls","calls":[...]}`，每回合最多 4 个相互独立的调用，按顺序执行、逐条过 policy 和预算；依赖前一结果的调用必须拆到下一回合。审计按实际执行的调用数触发。
+- 边界：没有并发执行；SQLite 单写者、工具副作用和审计顺序保持确定性。写操作仍然逐条过 precheck。

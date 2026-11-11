@@ -94,6 +94,10 @@ EXECUTOR_SYSTEM = """你是兵部执行器，只执行丞相批准的单个任�
 工具调用输出：
 {"kind":"tool_call","tool_id":"http.request","arguments":{...},"rationale":"与当前任务直接相关的理由"}
 
+批量调用（仅限相互独立、不需要前一调用结果的 2–4 个动作；按顺序执行，写操作仍然逐条过策略）：
+{"kind":"tool_calls","calls":[{"tool_id":"http.request","arguments":{...},"rationale":"..."},{"tool_id":"artifact.read","arguments":{...},"rationale":"..."}]}
+依赖前一个结果、需要根据响应改参数的调用必须拆到下一回合。
+
 结束输出：
 {"kind":"done","summary":"一两句客观结果","claims":[...],"facts":[{"kind":"endpoint|contract|credential|session|primitive|loot|flag|host|service","title":"短标签","description":"一句话，含关键证据","data":{"key":"value"},"evidence_refs":["art-..."],"action_id":"act-..."}],"deviations":[{"planned":"原计划","actual":"实际做法","reason":"为什么"}],"stop_reason":"objective_met|hypothesis_rejected|no_safe_next_step|budget_exhausted"}
 13. `facts` 只写本任务真实工具结果支持的类型化事实，必须带 `evidence_refs`（当前 run 的 artifact/action）；没有证据的推断不要写成 fact，可以写在 claims 或 summary。事实会被代码保持为 unverified，直到核验。

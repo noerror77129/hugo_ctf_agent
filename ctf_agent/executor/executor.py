@@ -208,6 +208,27 @@ class LlmExecutor:
                     ][:10],
                 )
 
+            if kind == "tool_calls":
+                proposed = action.get("calls")
+                if not isinstance(proposed, list) or not proposed:
+                    history.append(
+                        {
+                            "kind": "rejected",
+                            "reason": "tool_calls requires a non-empty calls list",
+                        }
+                    )
+                    continue
+                if len(proposed) > 4:
+                    history.append(
+                        {
+                            "kind": "rejected",
+                            "reason": "at most 4 tool calls per turn; split the batch",
+                        }
+                    )
+                    continue
+            else:
+                proposed = [action]
+
             proposals += 1
             if proposals > max_proposals:
                 return TaskOutcome(
@@ -216,75 +237,87 @@ class LlmExecutor:
                     stop_reason="too_many_proposals",
                     tool_calls=calls,
                 )
-            tool_id = str(action.get("tool_id", ""))
-            arguments = action.get("arguments")
-            if tool_id not in allowed_ids:
-                history.append(
-                    {
-                        "kind": "rejected",
-                        "reason": f"tool is not allowed for this task: {tool_id}",
-                    }
-                )
-                continue
-            if not isinstance(arguments, dict):
-                history.append({"kind": "rejected", "reason": "arguments must be an object"})
-                continue
-            tool = self.catalog.get(tool_id)
-            assert tool is not None
-            spec = tool.spec()
-            call = ToolCall(
-                action_id=new_id("action"),
-                run_id=task.run_id,
-                task_id=task.task_id,
-                tool_id=tool_id,
-                tool_version=spec.version,
-                arguments=arguments,
-                idempotency_key=sha256_hex(canonical_json({"tool_id": tool_id, "arguments": arguments})),
-                timeout_seconds=max(1, min(spec.default_timeout_seconds, int(remaining_seconds))),
-            )
-            try:
-                outcome = sink.execute(task, call, spec)
-            except BudgetExhausted:
-                return TaskOutcome(
+            for item in proposed:
+                tool_id = str(item.get("tool_id", ""))
+                arguments = item.get("arguments")
+                if tool_id not in allowed_ids:
+                    history.append(
+                        {
+                            "kind": "rejected",
+                            "reason": f"tool is not allowed for this task: {tool_id}",
+                        }
+                    )
+                    continue
+                if not isinstance(arguments, dict):
+                    history.append(
+                        {"kind": "rejected", "reason": "arguments must be an object"}
+                    )
+                    continue
+                tool = self.catalog.get(tool_id)
+                assert tool is not None
+                spec = tool.spec()
+                call = ToolCall(
+                    action_id=new_id("action"),
+                    run_id=task.run_id,
                     task_id=task.task_id,
-                    summary="budget exhausted during tool execution",
-                    stop_reason="budget_exhausted",
-                    tool_calls=calls,
+                    tool_id=tool_id,
+                    tool_version=spec.version,
+                    arguments=arguments,
+                    idempotency_key=sha256_hex(
+                        canonical_json({"tool_id": tool_id, "arguments": arguments})
+                    ),
+                    timeout_seconds=max(
+                        1,
+                        min(spec.default_timeout_seconds, int(remaining_seconds)),
+                    ),
                 )
-            if outcome.rejected_reason:
-                history.append(
-                    {
-                        "kind": "rejected",
-                        "tool_id": tool_id,
-                        "reason": outcome.rejected_reason,
-                    }
-                )
-                continue
-            calls += 1
-            history.append(self._history_entry(outcome, call))
-            if outcome.stop_task or outcome.accepted_new_flags > 0:
-                return TaskOutcome(
-                    task_id=task.task_id,
-                    summary="accepted a new flag; returning to the planner",
-                    stop_reason="flag_accepted",
-                    accepted_new_flags=outcome.accepted_new_flags,
-                    tool_calls=calls,
-                )
-            audit = self._audit_progress(
-                task, decision, history, sink, budget_now, remaining_seconds, calls
-            )
-            if audit is not None:
-                verdict, reason = audit
-                if verdict in {"refocus", "blocked", "completed"}:
+                try:
+                    outcome = sink.execute(task, call, spec)
+                except BudgetExhausted:
                     return TaskOutcome(
                         task_id=task.task_id,
-                        summary=f"progress audit {verdict}: {reason}"[:4000],
-                        stop_reason=f"progress_audit_{verdict}",
+                        summary="budget exhausted during tool execution",
+                        stop_reason="budget_exhausted",
                         tool_calls=calls,
                     )
-                history.append(
-                    {"kind": "progress_audit", "decision": verdict, "reason": reason}
+                if outcome.rejected_reason:
+                    history.append(
+                        {
+                            "kind": "rejected",
+                            "tool_id": tool_id,
+                            "reason": outcome.rejected_reason,
+                        }
+                    )
+                    continue
+                calls += 1
+                history.append(self._history_entry(outcome, call))
+                if outcome.stop_task or outcome.accepted_new_flags > 0:
+                    return TaskOutcome(
+                        task_id=task.task_id,
+                        summary="accepted a new flag; returning to the planner",
+                        stop_reason="flag_accepted",
+                        accepted_new_flags=outcome.accepted_new_flags,
+                        tool_calls=calls,
+                    )
+                audit = self._audit_progress(
+                    task, decision, history, sink, budget_now, remaining_seconds, calls
                 )
+                if audit is not None:
+                    verdict, reason = audit
+                    if verdict in {"refocus", "blocked", "completed"}:
+                        return TaskOutcome(
+                            task_id=task.task_id,
+                            summary=f"progress audit {verdict}: {reason}"[:4000],
+                            stop_reason=f"progress_audit_{verdict}",
+                            tool_calls=calls,
+                        )
+                    history.append(
+                        {
+                            "kind": "progress_audit",
+                            "decision": verdict,
+                            "reason": reason,
+                        }
+                    )
 
     def _role_configured(self, role: str) -> bool:
         models_config = getattr(self.models, "models", None)
@@ -405,13 +438,24 @@ class LlmExecutor:
     def _parse_action(self, text: str) -> dict[str, Any]:
         value = parse_json_object(text)
         kind = value.get("kind")
-        if kind not in {"tool_call", "done"}:
-            raise ValueError("kind must be 'tool_call' or 'done'")
+        if kind not in {"tool_call", "tool_calls", "done"}:
+            raise ValueError("kind must be 'tool_call', 'tool_calls' or 'done'")
         if kind == "tool_call":
             if not isinstance(value.get("tool_id"), str) or not value["tool_id"].strip():
                 raise ValueError("tool_call requires tool_id")
             if not isinstance(value.get("arguments"), dict):
                 raise ValueError("tool_call requires an arguments object")
+        elif kind == "tool_calls":
+            calls = value.get("calls")
+            if not isinstance(calls, list) or not 1 <= len(calls) <= 4:
+                raise ValueError("tool_calls requires 1-4 calls")
+            for item in calls:
+                if not isinstance(item, dict):
+                    raise ValueError("each call must be an object")
+                if not isinstance(item.get("tool_id"), str) or not item["tool_id"].strip():
+                    raise ValueError("each call requires tool_id")
+                if not isinstance(item.get("arguments"), dict):
+                    raise ValueError("each call requires an arguments object")
         else:
             claims = value.get("claims", [])
             if claims is not None and not isinstance(claims, list):
