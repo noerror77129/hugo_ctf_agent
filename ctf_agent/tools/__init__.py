@@ -7,6 +7,7 @@ from .http_request import HttpRequestTool
 from .js_endpoints import JsEndpointTool
 from .local_command import LocalCommandTool
 from .redis_command import RedisCommandTool
+from .surface_extract import SurfaceExtractTool
 from .tcp_exchange import TcpExchangeTool
 from .wordlists import WordlistTool
 from .registry import ToolRegistry
@@ -21,6 +22,7 @@ __all__ = [
     "JsEndpointTool",
     "LocalCommandTool",
     "RedisCommandTool",
+    "SurfaceExtractTool",
     "TcpExchangeTool",
     "WordlistTool",
     "ToolContext",

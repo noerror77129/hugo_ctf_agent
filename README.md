@@ -38,6 +38,7 @@
 - **意图约束**：PM 的 `act` 必须引用已有事实（首次侦察除外）、声明 `expected_fact_kind` 与 `timebox_seconds`；同一 `from_fact_ids + expected_fact_kind + direction` 的重复 intent 会被代码拒绝。
 - **事实核验**：endpoint/service/loot 由原始目标观察直接 `verified`；session/credential/contract 在出现后续受保护请求 200 且非静态响应时由确定性核验器升级；primitive 与 flag 仍以目标侧证据/平台回执为准。snapshot/working_state 暴露 `fact_graph.frontier`。
 - **执行器吞吐**：executor 可以在一个回合里输出 1–4 个相互独立的 `tool_calls`，按顺序执行并逐条过策略；依赖前一个结果的调用必须拆到下一回合。
+- **结构化 surface**：`surface.extract` 从 HTML/JS/JSON artifact 中提取 URL、host、host:port，并生成对应事实；这是跨服务/SSRF 链路的数据入口。
 
 ## 安装
 

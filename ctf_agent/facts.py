@@ -310,6 +310,70 @@ def ingest_observation(
             )
         return facts
 
+    if call.tool_id == "surface.extract":
+        facts = []
+        for endpoint in metadata.get("endpoints") or []:
+            url = str(endpoint or "")
+            if not url:
+                continue
+            data = {
+                "method": "GET",
+                "url": url,
+                "path": _path(url),
+                "origin": _origin(url),
+                "source": "surface",
+            }
+            facts.append(
+                _fact(
+                    run,
+                    kind=FactKind.ENDPOINT,
+                    title=f"endpoint {_path(url)}",
+                    description=f"endpoint extracted from a structured surface: {url}",
+                    data=data,
+                    source=source,
+                    evidence_refs=evidence,
+                    action_id=action_id,
+                )
+            )
+        for host in metadata.get("hosts") or []:
+            value = str(host or "").strip().lower()
+            if not value:
+                continue
+            data = {"host": value, "source": "surface"}
+            facts.append(
+                _fact(
+                    run,
+                    kind=FactKind.HOST,
+                    title=f"host {value}",
+                    description=f"hostname extracted from a structured surface: {value}",
+                    data=data,
+                    source=source,
+                    evidence_refs=evidence,
+                    action_id=action_id,
+                )
+            )
+        for service in metadata.get("services") or []:
+            if not isinstance(service, dict):
+                continue
+            host = str(service.get("host") or "").strip().lower()
+            port = service.get("port")
+            if not host or port is None:
+                continue
+            data = {"host": host, "port": port, "source": "surface"}
+            facts.append(
+                _fact(
+                    run,
+                    kind=FactKind.SERVICE,
+                    title=f"service {host}:{port}",
+                    description=f"service endpoint extracted from a structured surface: {host}:{port}",
+                    data=data,
+                    source=source,
+                    evidence_refs=evidence,
+                    action_id=action_id,
+                )
+            )
+        return facts
+
     if call.tool_id == "js.extract_endpoints":
         facts = []
         for endpoint in metadata.get("endpoints") or []:

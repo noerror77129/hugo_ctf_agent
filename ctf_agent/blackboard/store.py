@@ -1337,6 +1337,7 @@ class Blackboard:
                     # not a next step; keep it out of the frontier.
                     continue
                 item["suggested_kind"] = {
+                    FactKind.HOST: FactKind.SERVICE.value,
                     FactKind.ENDPOINT: FactKind.CONTRACT.value,
                     FactKind.CONTRACT: FactKind.PRIMITIVE.value,
                     FactKind.CREDENTIAL: FactKind.ENDPOINT.value,

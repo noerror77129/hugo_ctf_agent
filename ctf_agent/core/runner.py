@@ -751,6 +751,7 @@ class Runner:
                         for tool_id in (
                             "artifact.read",
                             "js.extract_endpoints",
+                            "surface.extract",
                             "wordlist.read",
                         )
                         if self.deps.catalog.has(tool_id)

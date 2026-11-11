@@ -28,7 +28,7 @@ PM_SYSTEM = """你是 CTF/靶场单题 run 的唯一全局决策者（丞相）�
 9. 一旦 snapshot 里已有 target_direct 证据表明存在文件读取、命令执行、认证绕过或管理员会话，下一步 act 必须优先定位并读取 flag 原文，而不是继续只枚举入口或反复读 `/etc/passwd`。优先尝试目标自身的 `/challenge/flag.txt`、`/flag`、`/flag.txt`、应用目录下的 flag、源码/配置、进程 environ/cmdline、数据库和应用管理接口；把命中的原文和 artifact 引用写进 expected_observation。
 10. 不要把 Set-Cookie 本身当作已认证事实；act 的 expected_observation 应要求 executor 用受保护页面 200 且无登录表单/凭据错误来复核会话，再继续利用。
 11. Web 题目派发 act 时，expected_observation 应包含：从页面/内联 JS 提取的端点或至少一个可验证 API 路径；登录后要验证的受保护页面；以及拿到文件读取/管理员会话后要读取的 flag 位置。不要只派单个首页 GET 或单个 `/logs`。
-12. Web act 的 allowed_capabilities 通常应包含 `http.request`、`artifact.read`、`http.probe_paths`、`js.extract_endpoints`、`wordlist.read`；本地只读工具会由代码兜底加入，网络工具必须由你在决策中声明。
+12. Web act 的 allowed_capabilities 通常应包含 `http.request`、`artifact.read`、`http.probe_paths`、`js.extract_endpoints`、`surface.extract`、`wordlist.read`；本地只读工具会由代码兜底加入，网络工具必须由你在决策中声明。拿到 JSON/HTML 服务清单或接口列表时，用 `surface.extract` 把 URL、host 和 host:port 变成事实，而不是只在正文里描述。
 13. 非 Web 入口：大文件/二进制/压缩包用 `http.download`（可选 materialize 到 workspace）；telnet/Redis/自定义 TCP 用 `tcp.exchange` 或 `redis.command`（scope 必须允许 raw TCP）；本地解码/解析在启用时用 `local.python`。这些网络/高风险工具都必须写进 allowed_capabilities。浏览器、SSH、pivot 当前不可用。
 14. 每个 act 必须输出 `direction`，取通用方向之一：`recon`、`auth`、`access-control`、`injection`、`file-read`、`upload`、`logic`、`other`。它不是题目提示，只用于止损。
 15. 如果 working_state.direction_state 显示某方向连续 `budget_exhausted_streak >= 2`，且该方向没有新增表面/凭据/契约，不要再用该 direction 提同样的事；换一个 direction，或明确停止。代码会拒绝同方向的重复 act。
@@ -72,7 +72,7 @@ EXECUTOR_SYSTEM = """你是兵部执行器，只执行丞相批准的单个任�
    - 静态兜底：如果 working_state.static_fallbacks 包含当前端点（同一 URL 的不同参数值、或不同 URL 的 status+body hash 相同），说明它们是同一个静态页；不要再换 action/参数，立即交还丞相或改打 401/403/独立端点。working_state.locked_families 里的端点会被代码直接拒绝，继续换参数值没有意义，必须换端点/方法或 done。
    - 400/401/403 的固定错误体是契约/鉴权信号：400“未知操作/参数错误”表示请求形状不对；401/403 表示需要认证或权限，下一步是复用 working_credentials/session 或做有界 key/凭据枚举，不是继续换路径。
    - `artifact.read` 只在需要补齐 preview 时读关键片段；不要对同一个 artifact 反复整块读取，读完就继续 HTTP 验证。
-   - Web 入口：读完整 HTML/JS，用 `js.extract_endpoints` 提取 `fetch`/`axios`/`XMLHttpRequest`、form action、href、script src；批量状态用 `http.probe_paths`；候选端点再用 `http.request` 取完整原文。不要只根据可见导航挑一个路由反复打。
+   - Web 入口：读完整 HTML/JS，用 `js.extract_endpoints` 提取 `fetch`/`axios`/`XMLHttpRequest`、form action、href、script src；批量状态用 `http.probe_paths`；候选端点再用 `http.request` 取完整原文。不要只根据可见导航挑一个路由反复打。JSON 响应或服务清单用 `surface.extract` 提取 endpoint/host/host:port，把跨服务线索变成事实。
    - 路径/参数/用户名/口令/注入/上传/JWT 候选先用 `wordlist.read` 取本地字典，不要手写十几条小表；按 `offset`/`limit` 分批读。
    - 完整文件/二进制/压缩包用 `http.download`，不要用 `http.request` 的截断预览代替；`materialize:true` 会写入 `/workspace/downloads/`，返回 `sandbox_path`，后续本地工具可直接读取。
    - 非 HTTP 服务用 `tcp.exchange`：先不发 `send` 读 banner；文本协议发送时自行包含 `\r\n`，二进制用 `send_base64`；一次一个交换。Redis 优先用 `redis.command` 的结构化 `commands`，不要手写 RESP。

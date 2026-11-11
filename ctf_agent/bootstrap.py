@@ -44,6 +44,7 @@ from .tools.local_command import LocalCommandTool
 from .tools.local_python import LocalPythonTool
 from .tools.redis_command import RedisCommandTool
 from .tools.registry import ToolRegistry
+from .tools.surface_extract import SurfaceExtractTool
 from .tools.tcp_exchange import TcpExchangeTool
 from .tools.wordlists import WordlistTool
 
@@ -65,6 +66,7 @@ def build_catalog(
         ArtifactReadTool(),
         HttpProbeTool(),
         JsEndpointTool(),
+        SurfaceExtractTool(),
         WordlistTool(),
         TcpExchangeTool(),
         RedisCommandTool(),

@@ -119,3 +119,8 @@
 - 原因：25 分钟墙钟里模型延迟占绝大部分，一次模型调用只做一个动作限制了单位时间的有效探测数。
 - 实现：executor 接受 `{"kind":"tool_calls","calls":[...]}`，每回合最多 4 个相互独立的调用，按顺序执行、逐条过 policy 和预算；依赖前一结果的调用必须拆到下一回合。审计按实际执行的调用数触发。
 - 边界：没有并发执行；SQLite 单写者、工具副作用和审计顺序保持确定性。写操作仍然逐条过 precheck。
+
+25. **`surface.extract` 与 service/host 事实**
+
+- 原因：a-14/a-03 这类题已经枚举出服务清单/内部 host，但信息留在正文里，frontier 无法跨类型推进。
+- 实现：从 HTML/JS/JSON artifact 确定性提取 URL、host、host:port；ingest 生成 endpoint/host/service 事实；frontier 增加 host→service、service→endpoint 的跨类型建议。404/405/410 endpoint 只作为负向事实，不进入 frontier。
