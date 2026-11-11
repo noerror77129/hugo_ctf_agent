@@ -199,6 +199,7 @@ class AgentConfig(_ConfigBase):
     # Experimental derived evidence and asset views. Kept opt-in until
     # independently evaluated under a fixed model and budget.
     evidence_review_enabled: bool = False
+    enable_local_analysis: bool = False
     # When true, an act must cite existing facts and declare the expected
     # fact kind once the run has any facts.  Benchmark configs enable it.
     require_fact_grounding: bool = False

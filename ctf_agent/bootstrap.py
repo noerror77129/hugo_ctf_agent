@@ -43,6 +43,8 @@ from .tools.js_endpoints import JsEndpointTool
 from .tools.kb import KbReadTool, KbSearchTool
 from .tools.local_command import LocalCommandTool
 from .tools.local_python import LocalPythonTool
+from .tools.local_analysis import LocalAnalysisTool
+from .tools.response_compare import ResponseCompareTool
 from .tools.redis_command import RedisCommandTool
 from .tools.registry import ToolRegistry
 from .tools.surface_extract import SurfaceExtractTool
@@ -59,6 +61,7 @@ def build_catalog(
     profile: str = "production",
     enable_local_command: bool = False,
     enable_local_python: bool = False,
+    enable_local_analysis: bool = False,
     fixture_responses: dict[str, dict[str, Any]] | None = None,
     strict_contracts: bool = True,
 ) -> ToolRegistry:
@@ -80,6 +83,8 @@ def build_catalog(
         tools.append(LocalCommandTool())
     if enable_local_python:
         tools.append(LocalPythonTool())
+    if enable_local_analysis:
+        tools.extend([LocalAnalysisTool(), ResponseCompareTool()])
     if profile == "test":
         tools.append(FixtureReplayTool(fixture_responses or {}))
     return ToolRegistry(
@@ -276,6 +281,7 @@ def build_live_runner(
         profile=loaded.agent.tool_profile,
         enable_local_command=loaded.agent.enable_local_command,
         enable_local_python=loaded.agent.enable_local_python,
+        enable_local_analysis=loaded.agent.enable_local_analysis,
         strict_contracts=loaded.agent.strict_contracts,
     )
     models = build_models_from_config(
@@ -338,6 +344,7 @@ def build_offline_runner(
         profile="test",
         enable_local_command=enable_local_command,
         enable_local_python=enable_local_python,
+        enable_local_analysis=bool(getattr(config, "enable_local_analysis", False)),
         fixture_responses=fixture_responses,
     )
     # Keep the catalog and prechecker opt-ins identical for this offline

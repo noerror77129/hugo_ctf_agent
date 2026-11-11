@@ -84,7 +84,11 @@ class ArtifactReadTool(BaseTool):
             ctx,
             data,
             media_type=parent.media_type,
-            observation_source=ObservationSource.ARTIFACT,
+            observation_source=(
+                ObservationSource.LOCAL_DERIVATION
+                if parent.observation_source == ObservationSource.LOCAL_DERIVATION
+                else ObservationSource.ARTIFACT
+            ),
             source_action_id=action_id or None,
             max_output_bytes=max(len(data), 1),
             parent_artifact_id=artifact_id,

@@ -103,6 +103,7 @@ class Prechecker:
             return _deny("scope", "network tools must declare the authorized_target scope tag")
         if spec.scope_check in {
             ScopeCheck.ARTIFACT_REF,
+            ScopeCheck.ANALYSIS_ARTIFACTS,
             ScopeCheck.COMMAND_ARGV,
             ScopeCheck.LOCAL_PYTHON,
         } and "local_workspace" not in spec.scope_tags:
@@ -155,6 +156,14 @@ class Prechecker:
             artifact_id = str(call.arguments.get("artifact_id", ""))
             if not self.known_artifact(artifact_id):
                 return _deny("artifact", f"unknown or inaccessible artifact: {artifact_id}")
+        elif spec.scope_check == ScopeCheck.ANALYSIS_ARTIFACTS:
+            refs = []
+            for name in ("artifact_id", "key_artifact_id"):
+                if call.arguments.get(name) is not None:
+                    refs.append(call.arguments[name])
+            refs.extend(call.arguments.get("artifact_ids") or [])
+            if any(not isinstance(ref, str) or not self.known_artifact(ref) for ref in refs):
+                return _deny("artifact", "unknown or inaccessible analysis artifact")
         elif spec.scope_check == ScopeCheck.COMMAND_ARGV:
             argv = call.arguments.get("argv") or []
             if not isinstance(argv, list) or not argv:

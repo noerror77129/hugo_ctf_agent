@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+analysis = ["Flask>=3.0,<4"]
 
 [project.scripts]
 ctf-agent = "ctf_agent.cli:main"

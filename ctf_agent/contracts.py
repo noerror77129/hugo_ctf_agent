@@ -171,6 +171,7 @@ class ScopeCheck(str, Enum):
     HTTP_URL = "http_url"
     TCP = "tcp"
     ARTIFACT_REF = "artifact_ref"
+    ANALYSIS_ARTIFACTS = "analysis_artifacts"
     COMMAND_ARGV = "command_argv"
     LOCAL_PYTHON = "local_python"
     NONE = "none"
