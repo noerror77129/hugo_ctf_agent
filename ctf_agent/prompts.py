@@ -162,40 +162,91 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
+def _compact_history_entry(item: dict[str, Any]) -> dict[str, Any]:
+    compact = dict(item)
+    if isinstance(compact.get("preview"), str):
+        # Keep both ends: the first lines usually carry the status/shape and
+        # the tail often carries the error/flag/echo line.
+        compact["preview"] = truncate_for_prompt(compact["preview"], 1600)
+    if isinstance(compact.get("arguments"), str):
+        compact["arguments"] = truncate_for_prompt(compact["arguments"], 1200)
+    return compact
+
+
 def _bounded_history(history: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
     """Keep a valid JSON list under the cap instead of cutting serialized JSON.
 
-    Older entries are replaced by an explicit summary entry (not dropped
-    silently) so the model knows it forgot something and where the durable
-    data lives.
+    Tool results are pruned head/tail first.  If the list is still too large,
+    the oldest entries are replaced by one structured summary (tools tried,
+    failures, artifact refs) rather than silently disappearing; the full
+    responses remain available through artifact.read.
     """
+    compacted = [_compact_history_entry(item) for item in history]
     result: list[dict[str, Any]] = []
-    for item in reversed(history):
-        compact = dict(item)
-        if isinstance(compact.get("preview"), str):
-            compact["preview"] = truncate_for_prompt(compact["preview"], 2500)
-        candidate = [compact] + result
+    dropped: list[dict[str, Any]] = []
+    for item in reversed(compacted):
+        candidate = [item] + result
         if result and len(_json(candidate)) > max_chars:
-            break
+            dropped.append(item)
+            continue
         result = candidate
+    dropped.reverse()
 
-    dropped = len(history) - len(result)
     if dropped:
-        summary = {
+        summary: dict[str, Any] = {
             "kind": "history_summary",
-            "dropped_tool_calls": dropped,
+            "dropped_tool_calls": len(dropped),
+            "tools": list(
+                dict.fromkeys(
+                    str(item.get("tool_id"))
+                    for item in dropped
+                    if item.get("tool_id")
+                )
+            )[-10:],
+            "failures": [
+                {
+                    "tool_id": item.get("tool_id"),
+                    "status": item.get("status"),
+                    "failure_class": item.get("failure_class"),
+                    "error_code": item.get("error_code"),
+                    "target_status": item.get("target_status"),
+                }
+                for item in dropped
+                if item.get("error_code")
+                or item.get("failure_class") not in {None, "none"}
+            ][-8:],
+            "artifact_refs": [
+                ref
+                for item in dropped
+                for ref in (item.get("artifact_refs") or [])
+            ][-12:],
             "note": (
-                "older tool calls were omitted to fit the context; "
+                "older tool results were pruned to fit the context; "
                 "durable facts are in working_state, and full responses remain "
                 "available via artifact_refs/artifact.read"
             ),
         }
         candidate = [summary] + result
-        while result and len(_json(candidate)) > max_chars:
-            result.pop(0)
+        while len(_json(candidate)) > max_chars:
+            trimmed = False
+            for key in ("artifact_refs", "failures", "tools"):
+                if summary[key]:
+                    summary[key].pop(0)
+                    trimmed = True
+                    break
+            if not trimmed:
+                break
             candidate = [summary] + result
         if len(_json(candidate)) <= max_chars:
             result = candidate
+        else:
+            result = [
+                {
+                    "kind": "history_summary",
+                    "dropped_tool_calls": len(dropped),
+                    "note": summary["note"],
+                }
+            ] + result
     return result
 
 
@@ -215,7 +266,8 @@ def executor_user_prompt(task: TaskRecord, decision: TaskDecision, history: list
                          remaining_calls: int, remaining_seconds: float,
                          allowed_specs: list[ToolSpec],
                          target: str | None = None,
-                         working_state: dict[str, Any] | None = None) -> str:
+                         working_state: dict[str, Any] | None = None,
+                         budget: Any | None = None) -> str:
     tools = [
         {
             "tool_id": spec.tool_id,
@@ -241,7 +293,14 @@ def executor_user_prompt(task: TaskRecord, decision: TaskDecision, history: list
         f"支撑事实：{', '.join(decision.from_fact_ids) or '（无，首次侦察）'}\n"
         f"期望产出事实类型：{decision.expected_fact_kind.value if decision.expected_fact_kind else '（未指定）'}\n"
         f"时间盒：{int(decision.timebox_seconds or decision.max_seconds or 0)} 秒\n"
-        f"任务文档：{truncate_for_prompt(decision.doc or '（无）', 2000)}\n"
+        + (
+            f"剩余模型预算：{budget.model_tokens_remaining} tokens / "
+            f"{budget.model_calls_remaining} 次调用；上下文约 "
+            f"{len(_json(history))} 字符\n"
+            if budget is not None
+            else ""
+        )
+        + f"任务文档：{truncate_for_prompt(decision.doc or '（无）', 2000)}\n"
         f"允许工具：{', '.join(decision.allowed_capabilities)}\n"
         f"剩余工具调用：{remaining_calls}；剩余时间：{int(remaining_seconds)} 秒\n"
         f"停止条件：{', '.join(decision.stop_on) or 'objective_met'}\n\n"

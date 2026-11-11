@@ -116,6 +116,7 @@ class LlmExecutor:
                         allowed_specs,
                         target=getattr(sink, "target", None),
                         working_state=working_state,
+                        budget=budget_now,
                     ),
                 },
             ]
@@ -351,6 +352,7 @@ class LlmExecutor:
             return None
         if not self._role_configured("auditor"):
             return None
+        budget_now = sink.budget_state()
         available = min(
             float(remaining_seconds), float(budget_now.wall_seconds_remaining)
         )
