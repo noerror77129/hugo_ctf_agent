@@ -484,3 +484,30 @@ def test_usage_and_budget_accounting(board: Blackboard):
     assert totals.total_tokens == 60
     budget = board.budget_state(run.run_id)
     assert budget.model_tokens_remaining == 40
+
+
+def test_reset_progress_drops_previous_task_completion(board: Blackboard):
+    from ctf_agent.contracts import ChallengeProgress
+
+    previous = make_run(board)
+    board.update_progress(
+        previous.run_id,
+        ChallengeProgress(
+            platform="mock", challenge_id=previous.challenge_id, flag_count=1,
+            correct_flag_count=1, is_completed=True,
+        ),
+    )
+    current = make_run(board)
+    board.reset_progress("mock", current.challenge_id)
+    stored = board.update_progress(
+        current.run_id,
+        ChallengeProgress(
+            platform="mock", challenge_id=current.challenge_id, flag_count=1,
+            correct_flag_count=0, is_completed=False,
+        ),
+    )
+    assert stored.correct_flag_count == 0
+    assert stored.is_completed is False
+    run = board.get_run(current.run_id)
+    assert run.official_correct_flag_count == 0
+    assert run.official_is_completed is False

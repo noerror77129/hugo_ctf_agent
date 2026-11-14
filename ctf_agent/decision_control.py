@@ -27,6 +27,31 @@ def execution_status(stop_reason: str, action_statuses: list[str]) -> str:
     return "completed"
 
 
+def reset_stale_task_progress(
+    *,
+    baseline_correct_flag_count: int,
+    has_submissions: bool,
+    stored_correct: int | None,
+    platform_correct: int,
+) -> bool:
+    """Whether a stored challenge progress row belongs to a previous task.
+
+    The blackboard keys platform progress by ``(platform, challenge_id)``.
+    Benchmark platforms reuse challenge codes across independent tasks, and a
+    new task starts that code at zero.  Max-merging the new sample with an old
+    task's completed row makes a fresh run look completed at start (zero
+    actions, no submission).  Only a fresh run -- no submissions and a zero
+    baseline -- may discard the stored row, and only when the platform's
+    current count is strictly lower than the stored one.
+    """
+    return (
+        not has_submissions
+        and baseline_correct_flag_count == 0
+        and stored_correct is not None
+        and platform_correct < stored_correct
+    )
+
+
 def continuation_limits(
     checkpoint: ExperimentCheckpoint, config: Any, budget: BudgetState,
     *, original_wall_seconds: int, original_tool_calls: int,

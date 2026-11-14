@@ -1262,6 +1262,27 @@ class Runner:
                 f"challenge not found on platform: {run.challenge_id}",
                 code="challenge_not_found",
             )
+        # Progress is stored by challenge code, but benchmark codes are reused
+        # across independent tasks.  A fresh run (zero baseline, no
+        # submissions) must not inherit a previous task's completed row and
+        # stop with zero actions; the platform's current sample wins.
+        stored = self.board.get_progress(run.platform, run.challenge_id)
+        if decision_control.reset_stale_task_progress(
+            baseline_correct_flag_count=int(run.baseline_correct_flag_count),
+            has_submissions=bool(self.board.list_submissions(run.run_id)),
+            stored_correct=stored.correct_flag_count if stored else None,
+            platform_correct=int(found.correct_flag_count),
+        ):
+            self.board.append_event(
+                self.run_id,
+                "stale_progress_reset",
+                {
+                    "challenge_id": run.challenge_id,
+                    "stored_correct": stored.correct_flag_count if stored else None,
+                    "platform_correct": found.correct_flag_count,
+                },
+            )
+            self.board.reset_progress(run.platform, run.challenge_id)
         self.board.update_progress(
             self.run_id,
             ChallengeProgress(

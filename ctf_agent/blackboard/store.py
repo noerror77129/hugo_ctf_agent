@@ -463,6 +463,19 @@ class Blackboard:
             raw=_loads(row["raw_json"], {}),
         )
 
+    def reset_progress(self, platform: str, challenge_id: str) -> None:
+        """Drop a stale progress row that belongs to another platform task.
+
+        Callers must establish that the current run is fresh and that the
+        platform's current sample is authoritative; this is not a general
+        "lower the counter" operation (within-run progress stays monotonic).
+        """
+        with self.db.tx() as conn:
+            conn.execute(
+                "DELETE FROM platform_progress WHERE platform = ? AND challenge_id = ?",
+                (platform, challenge_id),
+            )
+
     def update_progress(self, run_id: str, progress: ChallengeProgress) -> ChallengeProgress:
         now = self.clock.now()
         with self.db.tx() as conn:

@@ -279,3 +279,26 @@ def test_fact_can_remain_in_experimental_frontier_after_completed_intent(board):
     ))
     graph = board.fact_graph(run.run_id, retain_source_facts=True)
     assert fact.fact_id in {item["fact_id"] for item in graph["frontier"]}
+
+
+def test_reset_stale_task_progress_only_for_fresh_run():
+    from ctf_agent.decision_control import reset_stale_task_progress
+
+    def should(**updates):
+        values = dict(
+            baseline_correct_flag_count=0,
+            has_submissions=False,
+            stored_correct=1,
+            platform_correct=0,
+        )
+        values.update(updates)
+        return reset_stale_task_progress(**values)
+
+    assert should() is True
+    # A run that has already submitted must keep monotonic within-run progress.
+    assert should(has_submissions=True) is False
+    # A run created with a non-zero baseline is resuming a known state.
+    assert should(baseline_correct_flag_count=1) is False
+    # Equal or higher platform counts are the normal monotonic path.
+    assert should(platform_correct=1) is False
+    assert should(stored_correct=None) is False
