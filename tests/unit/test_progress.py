@@ -598,14 +598,27 @@ def test_input_surface_controls_ignores_different_responses():
     assert controls == []
 
 
-def test_input_surface_controls_ignores_two_classes():
+def test_input_surface_controls_ignores_repeated_single_class():
+    # The same input class retried is repetition, not a control group.
     controls = progress.input_surface_controls(
         [
             _same_error("username=admin"),
-            _same_error("username=admin%27"),
+            _same_error("username=admin"),
         ]
     )
     assert controls == []
+
+
+def test_input_surface_controls_detects_get_post_control_group():
+    controls = progress.input_surface_controls(
+        [
+            ("http.request", {"method": "GET", "url": "http://target.test/login"},
+             {"status": "ok", "metadata": {"status_code": 500, "body_sha256": "err"}}),
+            _same_error("username=admin&password=x"),
+        ]
+    )
+    assert controls
+    assert controls[0]["classes"] == 2
 
 
 def test_input_surface_controls_ignores_success_responses():

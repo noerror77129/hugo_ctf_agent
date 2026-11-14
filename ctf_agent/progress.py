@@ -698,7 +698,7 @@ def input_surface_controls(
     actions: Iterable[tuple[str, Any, Any]],
     *,
     max_actions: int = 60,
-    min_classes: int = 3,
+    min_classes: int = 2,
     max_groups: int = 3,
 ) -> list[dict[str, Any]]:
     """Endpoints where several *different* input classes share one response.
@@ -729,18 +729,19 @@ def input_surface_controls(
             continue
         method = str(args.get("method") or "GET").upper()
         endpoint = request_endpoint(url)
-        key = (tool, method, endpoint)
+        key = (tool, endpoint)
         group = groups.setdefault(
             key,
-            {"tool_id": tool, "method": method, "endpoint": endpoint,
-             "by_fingerprint": {}},
+            {"tool_id": tool, "endpoint": endpoint, "by_fingerprint": {}},
         )
-        input_class = f"{payload_tier_name(args)}|{_body_kind(args)}"
+        input_class = f"{payload_tier_name(args)}|{_body_kind(args)}|{method}"
         fingerprint = result_fingerprint(tool, payload)
         bucket = group["by_fingerprint"].setdefault(
-            fingerprint, {"classes": set(), "statuses": set(), "errors": set()}
+            fingerprint, {"classes": set(), "statuses": set(), "errors": set(),
+                          "methods": set()}
         )
         bucket["classes"].add(input_class)
+        bucket["methods"].add(method)
         status = metadata.get("status_code")
         if isinstance(status, int):
             bucket["statuses"].add(status)
@@ -762,7 +763,7 @@ def input_surface_controls(
             controls.append(
                 {
                     "tool_id": group["tool_id"],
-                    "method": group["method"],
+                    "methods": sorted(bucket["methods"]),
                     "endpoint": group["endpoint"],
                     "classes": classes,
                     "input_classes": sorted(bucket["classes"])[:8],

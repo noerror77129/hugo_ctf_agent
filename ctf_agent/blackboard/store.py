@@ -2656,8 +2656,8 @@ class Blackboard:
         if input_controls:
             top = input_controls[0]
             hints.append(
-                f"{top['classes']} input classes on {top['method']} "
-                f"{top['endpoint']} returned the same "
+                f"{top['classes']} input classes on {top['endpoint']} "
+                f"returned the same "
                 f"{top['statuses'] or top['errors']} response; that is a control "
                 "group, not direction evidence. Before refocusing, run a batch "
                 "(workbench.run) that changes response shape or result-set "
