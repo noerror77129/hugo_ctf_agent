@@ -282,6 +282,15 @@ def test_progress_audit_continue_lets_task_finish(board):
     outcome = executor.run_task(task, decision, sink, sink.budget_state())
     assert outcome.stop_reason == "objective_met"
     assert sink.calls == 1
+    executor_prompts = [
+        item for item in script.prompts if item["purpose"] == "tool_selection"
+    ]
+    last_prompt = "\n".join(
+        str(message.get("content", ""))
+        for message in executor_prompts[-1]["messages"]
+    )
+    # The auditor's remaining_work must reach the executor, not be discarded.
+    assert "change endpoint" in last_prompt
 
 
 def test_executor_done_returns_fact_drafts_and_deviations(board):

@@ -543,7 +543,7 @@ class LlmExecutor:
                     calls,
                 )
                 if audit is not None:
-                    verdict, reason = audit
+                    verdict, reason, remaining_work = audit
                     if verdict in {"refocus", "blocked", "completed"}:
                         return TaskOutcome(
                             task_id=task.task_id,
@@ -558,12 +558,19 @@ class LlmExecutor:
                             "reason": reason,
                         }
                     )
+                    remaining = (
+                        "；剩余工作：" + "；".join(remaining_work)
+                        if remaining_work
+                        else ""
+                    )
                     messages.append(
                         {
                             "role": "user",
                             "content": (
                                 "进度审计（独立上下文判定 continue）："
-                                f"{reason}。继续当前实验。"
+                                f"{reason}{remaining}。继续当前实验；"
+                                "优先执行剩余工作中的区分性输入类，"
+                                "不要把相同响应当成方向已关闭。"
                             ),
                         }
                     )
@@ -674,7 +681,13 @@ class LlmExecutor:
         if verdict not in {"continue", "refocus", "completed", "blocked"}:
             return None
         reason = str(payload.get("reason") or "").strip()[:600]
-        return verdict, reason
+        raw_remaining = payload.get("remaining_work")
+        remaining_work = (
+            [str(item).strip()[:200] for item in raw_remaining if str(item).strip()][:6]
+            if isinstance(raw_remaining, list)
+            else []
+        )
+        return verdict, reason, remaining_work
 
     def _history_entry(self, outcome: Any, call: ToolCall) -> dict[str, Any]:
         result = outcome.result
