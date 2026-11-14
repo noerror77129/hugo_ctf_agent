@@ -344,7 +344,7 @@ def test_progress_audit_refocus_overridden_by_input_controls(board):
         ][-1]["messages"]
     )
     assert "control group" in last_prompt
-    assert "result-set cardinality" in last_prompt
+    assert "convergence clause" in last_prompt
 
 
 def test_executor_done_returns_fact_drafts_and_deviations(board):
