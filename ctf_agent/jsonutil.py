@@ -66,6 +66,20 @@ _SHAPE_FIXES = [
 ]
 
 
+def parse_json_value(text: str) -> Any:
+    """Parse a bare JSON value (object or array) after fence stripping.
+
+    Returns ``None`` when the text is not a single valid JSON value.  Callers
+    that accept provider-specific shapes (for example a bare array of tool
+    calls) use this before falling back to :func:`parse_json_object`.
+    """
+    candidate = _strip_fence(text)
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+
+
 def parse_json_object(text: str) -> dict[str, Any]:
     """Parse a JSON object from model output, tolerating code fences/prose.
 

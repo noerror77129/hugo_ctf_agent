@@ -22,7 +22,8 @@ from ..contracts import (
 )
 from ..errors import BudgetExhausted, ModelDeadlineExhausted
 from ..ids import new_id
-from ..jsonutil import canonical_json, parse_json_object, sha256_hex
+from ..jsonutil import canonical_json, parse_json_object, parse_json_value, sha256_hex
+from ..progress import payload_tier_name
 from ..redaction import redact_text, truncate_for_prompt
 import json
 
@@ -685,6 +686,11 @@ class LlmExecutor:
                 redact_text(canonical_json(call.arguments), redact_cookies=False), 2000
             ),
             "tool_id": result.tool_id,
+            "input_class": (
+                payload_tier_name(call.arguments)
+                if result.tool_id in {"http.request", "http.download", "http.probe_paths"}
+                else None
+            ),
             "status": result.status.value,
             "error_code": result.error_code,
             "target_status": assessment.target_status,
@@ -724,7 +730,38 @@ class LlmExecutor:
         }
 
     def _parse_action(self, text: str) -> dict[str, Any]:
-        value = parse_json_object(text)
+        raw = parse_json_value(text)
+        if isinstance(raw, list):
+            # Providers sometimes emit a bare array of calls instead of the
+            # documented {"kind":"tool_calls","calls":[...]} envelope.  Accept
+            # it only when every element is a well-formed call object; never
+            # reinterpret arbitrary arrays.
+            calls = [
+                item for item in raw
+                if isinstance(item, dict)
+                and isinstance(item.get("tool_id"), str)
+                and isinstance(item.get("arguments"), dict)
+            ]
+            if not calls or len(calls) != len(raw) or not 1 <= len(calls) <= 4:
+                raise ValueError(
+                    "bare JSON array must contain 1-4 tool call objects"
+                )
+            value = {"kind": "tool_calls", "calls": calls}
+        else:
+            value = parse_json_object(text)
+            if (
+                "kind" not in value
+                and isinstance(value.get("tool_id"), str)
+                and isinstance(value.get("arguments"), dict)
+            ):
+                # A bare call object is the same repair as the bare array,
+                # with one call.
+                value = {
+                    "kind": "tool_call",
+                    "tool_id": value["tool_id"],
+                    "arguments": value["arguments"],
+                    "justification": value.get("justification"),
+                }
         kind = value.get("kind")
         if kind not in {"tool_call", "tool_calls", "done"}:
             raise ValueError("kind must be 'tool_call', 'tool_calls' or 'done'")

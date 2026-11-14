@@ -634,3 +634,33 @@ def test_executor_conversation_is_append_only_with_stable_prefix(board):
     # Each tool result is one compact incremental user message.
     assert second[-1]["role"] == "user"
     assert '"kind":"tool_result"' in second[-1]["content"]
+
+
+def test_executor_accepts_bare_tool_call_array():
+    from ctf_agent.executor.executor import LlmExecutor
+
+    value = LlmExecutor(None, None)._parse_action(
+        '[{"tool_id":"http.request","arguments":{"method":"GET","url":"http://target.test/"}},'
+        '{"tool_id":"http.request","arguments":{"method":"GET","url":"http://target.test/login"}}]'
+    )
+    assert value["kind"] == "tool_calls"
+    assert [item["tool_id"] for item in value["calls"]] == [
+        "http.request", "http.request",
+    ]
+
+
+def test_executor_accepts_bare_single_call_object():
+    from ctf_agent.executor.executor import LlmExecutor
+
+    value = LlmExecutor(None, None)._parse_action(
+        '{"tool_id":"http.request","arguments":{"method":"GET","url":"http://target.test/"}}'
+    )
+    assert value["kind"] == "tool_call"
+    assert value["arguments"]["url"] == "http://target.test/"
+
+
+def test_audit_prompt_distinguishes_input_classes():
+    from ctf_agent.prompts import PROGRESS_AUDIT_SYSTEM
+
+    assert "输入类" in PROGRESS_AUDIT_SYSTEM
+    assert "result-set" in PROGRESS_AUDIT_SYSTEM or "结果集" in PROGRESS_AUDIT_SYSTEM

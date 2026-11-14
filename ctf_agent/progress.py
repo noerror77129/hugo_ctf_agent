@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Iterable
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from .jsonutil import canonical_json, sha256_hex
 
@@ -72,6 +72,12 @@ def _value_tier(value: str) -> int:
 def _walk_values(node: Any, out: list[str]) -> None:
     if isinstance(node, str):
         out.append(node)
+        # Form/query bodies are frequently percent-encoded, which hides the
+        # payload grammar from a literal quote/comment check.  Include the
+        # decoded form as well; it never removes the original value.
+        decoded = unquote_plus(node)
+        if decoded != node:
+            out.append(decoded)
     elif isinstance(node, (int, float)) and not isinstance(node, bool):
         out.append(str(node))
     elif isinstance(node, dict):
@@ -95,6 +101,9 @@ def payload_tier(arguments: Any) -> int:
     data = args.get("data")
     if isinstance(data, str):
         values.append(data)
+        decoded = unquote_plus(data)
+        if decoded != data:
+            values.append(decoded)
     else:
         _walk_values(data, values)
     url = str(args.get("url") or args.get("base_url") or "")
@@ -669,3 +678,98 @@ def unresponsive_hosts(
             and (len(families) >= 2 or count >= min_targets + 1),
         }
     return result
+
+
+def _body_kind(arguments: Any) -> str:
+    args = arguments if isinstance(arguments, dict) else {}
+    if args.get("json") is not None:
+        return "json"
+    data = args.get("data")
+    if data is not None:
+        return "form" if isinstance(data, str) and "=" in data else "raw"
+    if args.get("multipart") is not None:
+        return "multipart"
+    if args.get("params"):
+        return "query"
+    return "none"
+
+
+def input_surface_controls(
+    actions: Iterable[tuple[str, Any, Any]],
+    *,
+    max_actions: int = 60,
+    min_classes: int = 3,
+    max_groups: int = 3,
+) -> list[dict[str, Any]]:
+    """Endpoints where several *different* input classes share one response.
+
+    A group of equal error responses is a control experiment: it rules out the
+    input classes that were tried, but says nothing about the next class.  This
+    is precisely the situation where a direction looks "exhausted" while a
+    result-set convergence or response-shape change remains untested.  Input
+    classes combine the payload-grammar tier with the body kind, so a benign
+    GET, a quote payload and a convergence payload are three classes even when
+    all return the same 500 body.
+    """
+    recent = list(actions)[-max_actions:] if max_actions > 0 else list(actions)
+    groups: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for tool_id, arguments, result in recent:
+        tool = str(tool_id or "")
+        if tool not in {"http.request", "http.download"}:
+            continue
+        args = arguments if isinstance(arguments, dict) else {}
+        payload = result if isinstance(result, dict) else {}
+        metadata = payload.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+        url = str(
+            args.get("url") or args.get("base_url") or metadata.get("final_url") or ""
+        )
+        if not url:
+            continue
+        method = str(args.get("method") or "GET").upper()
+        endpoint = request_endpoint(url)
+        key = (tool, method, endpoint)
+        group = groups.setdefault(
+            key,
+            {"tool_id": tool, "method": method, "endpoint": endpoint,
+             "by_fingerprint": {}},
+        )
+        input_class = f"{payload_tier_name(args)}|{_body_kind(args)}"
+        fingerprint = result_fingerprint(tool, payload)
+        bucket = group["by_fingerprint"].setdefault(
+            fingerprint, {"classes": set(), "statuses": set(), "errors": set()}
+        )
+        bucket["classes"].add(input_class)
+        status = metadata.get("status_code")
+        if isinstance(status, int):
+            bucket["statuses"].add(status)
+        if payload.get("error_code"):
+            bucket["errors"].add(str(payload["error_code"]))
+
+    controls: list[dict[str, Any]] = []
+    for group in groups.values():
+        for fingerprint, bucket in group["by_fingerprint"].items():
+            classes = len(bucket["classes"])
+            if classes < min_classes:
+                continue
+            statuses = sorted(bucket["statuses"])
+            if not (
+                any(status >= 400 for status in statuses)
+                or bucket["errors"]
+            ):
+                continue
+            controls.append(
+                {
+                    "tool_id": group["tool_id"],
+                    "method": group["method"],
+                    "endpoint": group["endpoint"],
+                    "classes": classes,
+                    "input_classes": sorted(bucket["classes"])[:8],
+                    "statuses": statuses,
+                    "errors": sorted(bucket["errors"])[:4],
+                    "fingerprint": fingerprint,
+                }
+            )
+    controls.sort(key=lambda item: (-int(item["classes"]), str(item["endpoint"])))
+    return controls[:max_groups]

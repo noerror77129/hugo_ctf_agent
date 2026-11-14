@@ -557,3 +557,120 @@ def test_working_state_flags_degraded_instance_before_direction(board: Blackboar
     hints = state.get("next_candidates") or []
     assert any("recycle the platform instance" in hint for hint in hints), hints
     assert any("inconclusive" in hint for hint in hints), hints
+
+
+def _same_error(data, *, method="POST", url="http://target.test/login",
+                status=500, body="err"):
+    return (
+        "http.request",
+        {"method": method, "url": url, "data": data,
+         "headers": {"Content-Type": "application/x-www-form-urlencoded"}},
+        {"status": "ok", "metadata": {"status_code": status,
+                                      "body_sha256": body}},
+    )
+
+
+def test_input_surface_controls_detects_equal_error_across_classes():
+    controls = progress.input_surface_controls(
+        [
+            ("http.request", {"method": "GET", "url": "http://target.test/login"},
+             {"status": "ok", "metadata": {"status_code": 500, "body_sha256": "err"}}),
+            _same_error("username=admin&password=x"),
+            _same_error("username=admin%27&password=x"),
+            _same_error("username=%27+OR+1%3D1--&password=x"),
+            _same_error("username=%27+OR+1%3D1+LIMIT+1--&password=x"),
+        ]
+    )
+    assert controls
+    assert controls[0]["endpoint"] == "http://target.test/login"
+    assert controls[0]["classes"] >= 4
+    assert controls[0]["statuses"] == [500]
+
+
+def test_input_surface_controls_ignores_different_responses():
+    controls = progress.input_surface_controls(
+        [
+            _same_error("username=admin", body="one"),
+            _same_error("username=admin%27", body="two"),
+            _same_error("username=%27+OR+1%3D1--", body="three"),
+        ]
+    )
+    assert controls == []
+
+
+def test_input_surface_controls_ignores_two_classes():
+    controls = progress.input_surface_controls(
+        [
+            _same_error("username=admin"),
+            _same_error("username=admin%27"),
+        ]
+    )
+    assert controls == []
+
+
+def test_input_surface_controls_ignores_success_responses():
+    controls = progress.input_surface_controls(
+        [
+            _same_error("username=admin", status=200),
+            _same_error("username=admin%27", status=200),
+            _same_error("username=%27+OR+1%3D1--", status=200),
+        ]
+    )
+    assert controls == []
+
+
+def test_working_state_surfaces_input_surface_controls(board: Blackboard):
+    run = make_run(
+        board,
+        target="http://target.test/",
+        budget=make_budget(max_tool_calls_per_task=20, max_tool_calls=40),
+    )
+    decision = TaskDecision(
+        kind="act",
+        direction="auth",
+        hypothesis="login input may be exploitable",
+        objective="differentiate login input classes",
+        expected_observation="a response that differs from the error baseline",
+        allowed_capabilities=["http.request"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=20,
+        max_seconds=60,
+    )
+    task = board.create_task(run, decision, "task-input-controls")
+    budget = board.budget_state(run.run_id)
+
+    def record(action_id, method, data=None):
+        arguments = {"method": method, "url": "http://target.test/login",
+                     "follow_redirects": False}
+        if data is not None:
+            arguments["data"] = data
+            arguments["headers"] = {
+                "Content-Type": "application/x-www-form-urlencoded"
+            }
+        call = ToolCall(
+            action_id=action_id, run_id=run.run_id, task_id=task.task_id,
+            tool_id="http.request", tool_version="1", arguments=arguments,
+            idempotency_key=f"idem-{action_id}",
+        )
+        board.reserve_action(task, call, budget)
+        board.start_action(action_id)
+        board.finish_action(
+            action_id,
+            ToolResult(
+                action_id=action_id, tool_id="http.request", tool_version="1",
+                status=ToolResultStatus.OK, preview="error",
+                metadata={"status_code": 500, "body_sha256": "err"},
+                raw_complete=True,
+            ),
+            ActionStatus.OBSERVED, "none",
+        )
+
+    record("act-input-1", "GET")
+    record("act-input-2", "POST", "username=admin&password=x")
+    record("act-input-3", "POST", "username=admin%27&password=x")
+    record("act-input-4", "POST", "username=%27+OR+1%3D1--&password=x")
+    record("act-input-5", "POST", "username=%27+OR+1%3D1+LIMIT+1--&password=x")
+
+    state = board.working_state(run.run_id)
+    assert state["input_surface_controls"]
+    assert any("control group" in hint for hint in state["next_candidates"])

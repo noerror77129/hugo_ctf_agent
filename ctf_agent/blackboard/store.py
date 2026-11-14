@@ -2646,6 +2646,24 @@ class Blackboard:
                 "recycle the platform instance (close and reopen the challenge) "
                 "and re-test one baseline endpoint."
             )
+        # Equal error responses from *different* input classes are a control
+        # group, not evidence that the surface is exhausted (decisions.md #42).
+        # Surface the untested response-shape/result-cardinality dimension
+        # before the audit or the planner closes the direction.
+        input_controls = progress.input_surface_controls(
+            progress_actions, max_actions=60
+        )
+        if input_controls:
+            top = input_controls[0]
+            hints.append(
+                f"{top['classes']} input classes on {top['method']} "
+                f"{top['endpoint']} returned the same "
+                f"{top['statuses'] or top['errors']} response; that is a control "
+                "group, not direction evidence. Before refocusing, run a batch "
+                "(workbench.run) that changes response shape or result-set "
+                "cardinality (convergence clauses, body type, parameter "
+                "location) and compare full responses."
+            )
         for item in selected_surface:
             if item.get("status") in (401, 403):
                 hints.append(
@@ -2721,6 +2739,7 @@ class Blackboard:
             "tried": tried,
             "static_fallbacks": static_fallbacks,
             "locked_families": locked_families,
+            "input_surface_controls": input_controls,
             "host_port_coverage": host_port_coverage,
             "todos": (
                 self.latest_tool_payload(run_id, "todo.write") or {}

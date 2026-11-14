@@ -233,3 +233,12 @@
 - 呈现：`working_state.next_candidates` 置顶提示“回收实例（close + reopen）并用基线端点复测；这些观察记为 inconclusive”。PM 规则 24 与执行器规则同步要求：实例健康未确认前不得据此关闭方向或耗尽预算。
 - 通用性：信号只依赖工具结果形态（timeout/0 字节/目标集合），与题目、端口、路径无关；不引入任何题目特征。属于 AI/harness 约束维度：让“先查实例再下结论”由代码提示，而不是依赖模型记性。
 - 验证：`tests/unit/test_progress.py` 覆盖跨协议触发、单端点重试不触发、四目标同族触发、后续成功清除目标，以及 working_state 置顶提示；全套测试通过。
+
+42. **输入面对照组不当作无信息；执行器接受裸调用数组**
+
+- 背景（A03 三次失败对照）：参考解用 `username=' OR 1=1 LIMIT 1-- -` 从稳定 500/265B 中拿到 302 + admin session；我们的三次 run 实际发出的收敛载荷为 0，计划里也只写了普通布尔/注释载荷。旧 run 的 SQLi 任务还被执行器裸 JSON 数组导致的 `model_format_error` 打断；审计又因多次相同 500 触发 refocus，在区分性输入类完成前结束实验。
+- 输入面控制组：`progress.input_surface_controls` 按 method+endpoint 聚合，输入类 = 载荷语法层 + body 类型；同一错误响应出现 ≥3 个不同输入类时，在 `working_state.next_candidates` 置顶提示“这是对照组，不是方向否定”，并把结构化明细放进 `input_surface_controls`。载荷语法层会解码 percent-encoded 表单值，避免编码掩盖 tier。
+- 审计与规划：审计提示明确“同响应但输入类不同 = 对照实验，未测输入类存在时必须 continue 并列 remaining_work”；PM 规则 25 与执行器规则要求补结果集基数/响应形状对照，优先 `workbench.run` 批量执行。审计历史新增 `input_class` 字段。
+- 格式容错：执行器接受裸 JSON 调用数组（1–4 个合法调用对象）和裸单个调用对象，等价于 `tool_calls`/`tool_call` 信封，减少真实的格式中断。
+- 通用性：只依赖工具结果形态、载荷语法层与请求形状，不含题目端点、载荷或答案。属于 AI/harness 约束 + 项目架构维度。
+- 验证：新增 10 个单测；全套 281 项通过。行为验证在独立靶场任务的新 A03 实例上重跑，结果另行记录。
