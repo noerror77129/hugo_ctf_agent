@@ -158,7 +158,402 @@ def test_working_state_exposes_locked_families(board: Blackboard):
 
     state = board.working_state(run.run_id, max_family_repeats=10)
     assert state["locked_families"]
-    assert "http.request|GET|http://target.test/index.php" == state["locked_families"][0]["family"]
+    assert (
+        "http.request|GET|http://target.test/index.php|baseline"
+        == state["locked_families"][0]["family"]
+    )
     assert state["static_fallbacks"]
     assert state["static_fallbacks"][0]["variants"] == 10
     assert any("exhausted" in hint for hint in state["next_candidates"])
+
+
+def test_repeat_count_and_unlock_budget(board: Blackboard):
+    run = make_run(board)
+    actions = [
+        _action("http://target.test/api.php", "same", params={"id": str(i)})
+        for i in range(3)
+    ]
+    fingerprint = progress.result_fingerprint("http.request", actions[0][2])
+    assert (
+        progress.family_repeat_count(
+            actions,
+            "http.request",
+            actions[0][1],
+            fingerprint,
+        )
+        == 3
+    )
+    for index in range(2):
+        board.append_event(
+            run.run_id,
+            "family_unlock",
+            {"family": "http.request|GET|http://target.test/api.php|baseline", "unlock": index + 1},
+        )
+    assert (
+        board.family_unlock_count(
+            run.run_id, "http.request|GET|http://target.test/api.php|baseline"
+        )
+        == 2
+    )
+
+
+def test_payload_tier_ladder_classification():
+    def tier(data: str) -> int:
+        return progress.payload_tier(
+            {"method": "POST", "url": "http://target.test/login", "data": data}
+        )
+
+    assert tier("username=admin&password=admin") == 0
+    assert tier("username=admin'&password=x") == 1
+    assert tier("username=admin' OR '1'='1&password=x") >= 2
+    assert tier("username=admin' OR 1=1 --&password=x") >= 3
+    # Row convergence outranks quote/tautology/comment: this is the tier that
+    # distinguishes "multi-row crash" from "single-row success" when both
+    # share one error page.
+    assert tier("username=' OR 1=1 LIMIT 1-- -&password=x") == 4
+    assert tier("q=1' UNION SELECT NULL--") == 5
+    assert tier("tpl={{7*7}}") == 6
+    assert tier("cmd=$(id)") == 7
+    assert tier("file=../../etc/passwd") == 8
+
+
+def test_family_key_separates_payload_tiers():
+    endpoint = "http://target.test/login"
+    families = {
+        progress.request_family(
+            "http.request", {"method": "POST", "url": endpoint, "data": data}
+        )
+        for data in (
+            "username=admin&password=admin",
+            "username=admin'&password=x",
+            "username=admin' OR '1'='1&password=x",
+            "username=admin' OR 1=1 --&password=x",
+            "username=' OR 1=1 LIMIT 1-- -&password=x",
+        )
+    }
+    # Five distinct grammar tiers on one endpoint are five families, not one
+    # locked family with five "repeats".
+    assert len(families) == 5
+    for family in families:
+        assert family.startswith("http.request|POST|http://target.test/login|")
+
+
+def test_family_lock_does_not_count_tier_escalation():
+    def act(data: str, body: str):
+        return (
+            "http.request",
+            {"method": "POST", "url": "http://target.test/login", "data": data},
+            {
+                "status": "ok",
+                "metadata": {
+                    "method": "POST",
+                    "url": "http://target.test/login",
+                    "status_code": 500,
+                    "body_sha256": body,
+                },
+            },
+        )
+
+    # Same collapsed error page for every payload class -- the a-03 shape.
+    actions = [
+        act("username=admin&password=admin", "err500"),
+        act("username=admin'&password=x", "err500"),
+        act("username=admin' OR '1'='1&password=x", "err500"),
+        act("username=admin' OR 1=1 --&password=x", "err500"),
+        act("username=' OR 1=1 LIMIT 1-- -&password=x", "err500"),
+    ]
+    locked = progress.locked_families(actions, threshold=3)
+    assert locked == []
+    # Same tier repeated with the same fingerprint still locks quickly.
+    spam = [act("username=admin'&password=x", "err500") for _ in range(3)]
+    assert progress.locked_families(spam, threshold=3)
+
+
+def test_port_scan_observation_and_family():
+    result = {
+        "status": "ok",
+        "metadata": {
+            "host": "10.0.0.9",
+            "results": [
+                {"port": 80, "state": "open"},
+                {"port": 22, "state": "closed"},
+            ],
+        },
+    }
+    args = {"host": "10.0.0.9", "ports_preset": "common"}
+    family = progress.request_family("tcp.port_scan", args)
+    assert family == "tcp.port_scan|10.0.0.9"
+    assert (
+        progress.observation_signature("tcp.port_scan", args, result)
+        == "obs|scan|10.0.0.9|" + progress.observation_signature(
+            "tcp.port_scan", args, result
+        ).split("|")[-1]
+    )
+    changed = {
+        "status": "ok",
+        "metadata": {
+            "host": "10.0.0.9",
+            "results": [
+                {"port": 80, "state": "open"},
+                {"port": 9000, "state": "open"},
+            ],
+        },
+    }
+    assert (
+        progress.observation_signature("tcp.port_scan", args, result)
+        != progress.observation_signature("tcp.port_scan", args, changed)
+    )
+
+
+def test_working_state_prioritizes_unexplored_open_ports(board: Blackboard):
+    """A discovered-but-never-contacted port outranks more stalled-web work.
+
+    Regression (the 163-action round): the web surface showed static
+    fallbacks and an open 9000 existed from the scan, yet budget kept going
+    to web enumeration; the FastCGI confirmation arrived only after the
+    injection branch had burned the morning budget.
+    """
+    run = make_run(board, budget=make_budget(max_tool_calls_per_task=20, max_tool_calls=40))
+    run = board.get_run(run.run_id)
+    scope = run.scope.model_copy(update={"allow_raw_tcp": True})
+    board._require_run  # exists
+    with board.db.tx() as conn:
+        conn.execute(
+            "UPDATE runs SET scope_json = ? WHERE run_id = ?",
+            (scope.model_dump_json(), run.run_id),
+        )
+    decision = TaskDecision(
+        kind="act",
+        direction="recon",
+        hypothesis="stalled web",
+        objective="stall",
+        expected_observation="x",
+        allowed_capabilities=["http.request", "tcp.port_scan"],
+        target_scope_ref=scope.scope_id,
+        max_tool_calls=20,
+        max_seconds=60,
+    )
+    task = board.create_task(run, decision, "task-unexplored")
+    budget = board.budget_state(run.run_id)
+
+    def record(action_id, tool_id, arguments, metadata):
+        call = ToolCall(
+            action_id=action_id,
+            run_id=run.run_id,
+            task_id=task.task_id,
+            tool_id=tool_id,
+            tool_version="1",
+            arguments=arguments,
+            idempotency_key=f"idem-{action_id}",
+        )
+        board.reserve_action(task, call, budget)
+        board.start_action(action_id)
+        board.finish_action(
+            action_id,
+            ToolResult(
+                action_id=action_id,
+                tool_id=tool_id,
+                tool_version="1",
+                status="ok",
+                metadata=metadata,
+                raw_complete=True,
+            ),
+            ActionStatus.OBSERVED,
+            "none",
+        )
+
+    # A stalled web surface: identical bodies on one endpoint.
+    for index in range(3):
+        record(
+            f"act-stall-{index}",
+            "http.request",
+            {"method": "GET", "url": "http://target.test/index.php", "params": {"a": index}},
+            {
+                "method": "GET",
+                "final_url": "http://target.test/index.php",
+                "status_code": 302,
+                "body_sha256": "samebody",
+            },
+        )
+    # A scan that found 9000 open (never interacted with afterwards).
+    record(
+        "act-scan",
+        "tcp.port_scan",
+        {"host": "target.test", "ports_preset": "common"},
+        {
+            "host": "target.test",
+            "results": [
+                {"port": 80, "state": "open"},
+                {"port": 9000, "state": "open"},
+                {"port": 22, "state": "closed"},
+            ],
+            "open_ports": [80, 9000],
+            "scanned": 61,
+        },
+    )
+
+    state = board.working_state(run.run_id, max_family_repeats=10)
+    hints = state.get("next_candidates") or []
+    assert any("9000" in hint and "target.test" in hint for hint in hints), hints
+    assert any("never interacted" in hint for hint in hints)
+
+
+def _http_timeout(url: str):
+    return (
+        "http.request",
+        {"method": "GET", "url": url},
+        {"status": "timeout", "error_code": "timeout",
+         "metadata": {"outcome_unknown": True}},
+    )
+
+
+def _tcp_read_timeout(host: str = "target.test", port: int = 9000):
+    return (
+        "tcp.exchange",
+        {"host": host, "port": port},
+        {"status": "timeout", "error_code": "read_timeout",
+         "metadata": {"host": host, "port": port, "bytes_read": 0,
+                      "read_timed_out": True}},
+    )
+
+
+def _http_ok(url: str, body: str = "ok"):
+    return (
+        "http.request",
+        {"method": "GET", "url": url},
+        {"status": "ok", "metadata": {"status_code": 200,
+                                      "body_sha256": body}},
+    )
+
+
+def test_unresponsive_hosts_detects_degraded_instance_across_families():
+    hosts = progress.unresponsive_hosts(
+        [
+            _http_timeout("http://target.test/control.php"),
+            _http_timeout("http://target.test/index.php"),
+            _tcp_read_timeout(),
+        ]
+    )
+    info = hosts["target.test"]
+    assert info["degraded"] is True
+    assert info["count"] == 3
+    assert info["families"] == ["http", "tcp"]
+    assert "read_timeout" in info["errors"]
+
+
+def test_unresponsive_hosts_ignores_one_endpoint_retried():
+    hosts = progress.unresponsive_hosts(
+        [_http_timeout("http://target.test/slow.php") for _ in range(6)]
+    )
+    # One target, regardless of retry count, is a slow endpoint -- not an
+    # instance-health signal.
+    assert hosts["target.test"]["count"] == 1
+    assert hosts["target.test"]["degraded"] is False
+
+
+def test_unresponsive_hosts_allows_four_targets_one_family():
+    hosts = progress.unresponsive_hosts(
+        [
+            _http_timeout("http://target.test/a.php"),
+            _http_timeout("http://target.test/b.php"),
+            _http_timeout("http://target.test/c.php"),
+            _http_timeout("http://target.test/d.php"),
+        ]
+    )
+    assert hosts["target.test"]["degraded"] is True
+
+
+def test_unresponsive_hosts_later_success_clears_target():
+    hosts = progress.unresponsive_hosts(
+        [
+            _http_timeout("http://target.test/a.php"),
+            _http_timeout("http://target.test/b.php"),
+            _http_timeout("http://target.test/c.php"),
+            _http_ok("http://target.test/a.php"),
+        ]
+    )
+    info = hosts["target.test"]
+    # a.php answered later; only the still-silent targets count.
+    assert info["count"] == 2
+    assert all("/a.php" not in target for target in info["targets"])
+    assert info["degraded"] is False
+
+
+def test_working_state_flags_degraded_instance_before_direction(board: Blackboard):
+    run = make_run(
+        board,
+        target="http://target.test/",
+        budget=make_budget(max_tool_calls_per_task=20, max_tool_calls=40),
+    )
+    decision = TaskDecision(
+        kind="act",
+        direction="recon",
+        hypothesis="dynamic pages respond",
+        objective="read the control panel",
+        expected_observation="a 200 page with a form",
+        allowed_capabilities=["http.request", "tcp.exchange"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=20,
+        max_seconds=60,
+    )
+    task = board.create_task(run, decision, "task-degraded")
+    budget = board.budget_state(run.run_id)
+
+    def record(action_id, tool_id, arguments, status, error_code, metadata):
+        call = ToolCall(
+            action_id=action_id,
+            run_id=run.run_id,
+            task_id=task.task_id,
+            tool_id=tool_id,
+            tool_version="1",
+            arguments=arguments,
+            idempotency_key=f"idem-{action_id}",
+        )
+        board.reserve_action(task, call, budget)
+        board.start_action(action_id)
+        board.finish_action(
+            action_id,
+            ToolResult(
+                action_id=action_id,
+                tool_id=tool_id,
+                tool_version="1",
+                status=status,
+                error_code=error_code,
+                metadata=metadata,
+                preview="{}",
+                raw_complete=True,
+            ),
+            ActionStatus.OBSERVED,
+            "none",
+        )
+
+    record(
+        "act-degraded-http-1",
+        "http.request",
+        {"method": "GET", "url": "http://target.test/control.php"},
+        ToolResultStatus.TIMEOUT,
+        "timeout",
+        {"outcome_unknown": True},
+    )
+    record(
+        "act-degraded-http-2",
+        "http.request",
+        {"method": "GET", "url": "http://target.test/index.php"},
+        ToolResultStatus.TIMEOUT,
+        "timeout",
+        {"outcome_unknown": True},
+    )
+    record(
+        "act-degraded-tcp",
+        "tcp.exchange",
+        {"host": "target.test", "port": 9000},
+        ToolResultStatus.TIMEOUT,
+        "read_timeout",
+        {"host": "target.test", "port": 9000, "bytes_read": 0,
+         "read_timed_out": True},
+    )
+
+    state = board.working_state(run.run_id)
+    hints = state.get("next_candidates") or []
+    assert any("recycle the platform instance" in hint for hint in hints), hints
+    assert any("inconclusive" in hint for hint in hints), hints

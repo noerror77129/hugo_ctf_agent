@@ -32,6 +32,13 @@
   "max_direction_stalled_tasks": 2,
   "max_family_repeats": 10,
   "progress_audit_every_steps": 10,
+  "decision_control_enabled": false,
+  "max_control_recoveries": 2,
+  "max_experiment_slices": 3,
+  "max_experiment_tool_calls": 40,
+  "max_experiment_seconds": 900,
+  "exploration_reserve_fraction": 0.2,
+  "model_latency_fallback_seconds": 15,
   "require_fact_grounding": false,
   "snapshot": {
     "schema_version": 1,

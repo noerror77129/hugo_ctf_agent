@@ -23,6 +23,7 @@ from ..contracts import (
     ToolSpec,
 )
 from ..interfaces import ToolCatalog
+from ..ports import scan_ports
 from .scope import ScopeChecker
 
 
@@ -97,7 +98,7 @@ class Prechecker:
         except ValidationError as exc:
             return _deny("schema", f"invalid arguments: {exc.message}")
 
-        if spec.scope_check in {ScopeCheck.HTTP_URL, ScopeCheck.TCP} and (
+        if spec.scope_check in {ScopeCheck.HTTP_URL, ScopeCheck.TCP, ScopeCheck.TCP_PORTS} and (
             "authorized_target" not in spec.scope_tags
         ):
             return _deny("scope", "network tools must declare the authorized_target scope tag")
@@ -152,6 +153,19 @@ class Prechecker:
             allowed, reason, _addresses = self.scope_checker.check_tcp(host, port, run.scope)
             if not allowed:
                 return _deny("scope", reason)
+        elif spec.scope_check == ScopeCheck.TCP_PORTS:
+            host = str(call.arguments.get("host") or "").strip()
+            if not host:
+                return _deny("scope", "TCP port scan requires host")
+            ports = scan_ports(call.arguments)
+            if not ports:
+                return _deny("schema", "TCP port scan requires ports or ports_preset")
+            for port in ports:
+                allowed, reason, _addresses = self.scope_checker.check_tcp(
+                    host, port, run.scope
+                )
+                if not allowed:
+                    return _deny("scope", f"port {port}: {reason}")
         elif spec.scope_check == ScopeCheck.ARTIFACT_REF:
             artifact_id = str(call.arguments.get("artifact_id", ""))
             if not self.known_artifact(artifact_id):

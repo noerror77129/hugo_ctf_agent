@@ -49,6 +49,8 @@ from .tools.redis_command import RedisCommandTool
 from .tools.registry import ToolRegistry
 from .tools.surface_extract import SurfaceExtractTool
 from .tools.tcp_exchange import TcpExchangeTool
+from .tools.tcp_port_scan import TcpPortScanTool
+from .tools.workbench import WorkbenchTool
 from .tools.todo_write import TodoWriteTool
 from .tools.wordlists import WordlistTool
 
@@ -62,6 +64,7 @@ def build_catalog(
     enable_local_command: bool = False,
     enable_local_python: bool = False,
     enable_local_analysis: bool = False,
+    enable_workbench: bool = False,
     fixture_responses: dict[str, dict[str, Any]] | None = None,
     strict_contracts: bool = True,
 ) -> ToolRegistry:
@@ -77,12 +80,15 @@ def build_catalog(
         TodoWriteTool(),
         WordlistTool(),
         TcpExchangeTool(),
+        TcpPortScanTool(),
         RedisCommandTool(),
     ]
     if enable_local_command:
         tools.append(LocalCommandTool())
     if enable_local_python:
         tools.append(LocalPythonTool())
+    if enable_workbench:
+        tools.append(WorkbenchTool())
     if enable_local_analysis:
         tools.extend([LocalAnalysisTool(), ResponseCompareTool()])
     if profile == "test":
@@ -153,6 +159,8 @@ def build_prechecker(
         high_risk.add("local.command")
     if getattr(config, "enable_local_python", False):
         high_risk.add("local.python")
+    if getattr(config, "enable_workbench", False):
+        high_risk.add("workbench.run")
     return Prechecker(
         scope_checker,
         known_artifact=known_artifact,
@@ -282,6 +290,7 @@ def build_live_runner(
         enable_local_command=loaded.agent.enable_local_command,
         enable_local_python=loaded.agent.enable_local_python,
         enable_local_analysis=loaded.agent.enable_local_analysis,
+        enable_workbench=bool(getattr(loaded.agent, "enable_workbench", False)),
         strict_contracts=loaded.agent.strict_contracts,
     )
     models = build_models_from_config(
@@ -345,6 +354,7 @@ def build_offline_runner(
         enable_local_command=enable_local_command,
         enable_local_python=enable_local_python,
         enable_local_analysis=bool(getattr(config, "enable_local_analysis", False)),
+        enable_workbench=bool(getattr(config, "enable_workbench", False)),
         fixture_responses=fixture_responses,
     )
     # Keep the catalog and prechecker opt-ins identical for this offline

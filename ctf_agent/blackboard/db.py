@@ -160,6 +160,15 @@ CREATE TABLE IF NOT EXISTS intents (
 );
 CREATE INDEX IF NOT EXISTS idx_intents_run ON intents(run_id, status, created_at);
 
+CREATE TABLE IF NOT EXISTS experiment_checkpoints (
+    intent_id TEXT PRIMARY KEY REFERENCES intents(intent_id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL,
+    checkpoint_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_experiments_run ON experiment_checkpoints(run_id);
+
 CREATE TABLE IF NOT EXISTS flag_candidates (
     candidate_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,

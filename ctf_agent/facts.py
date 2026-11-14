@@ -448,6 +448,44 @@ def ingest_observation(
             )
         ]
 
+    if call.tool_id == "tcp.port_scan":
+        host = str(call.arguments.get("host") or "").strip()
+        facts: list[Fact] = []
+        for item in metadata.get("results") or []:
+            if not isinstance(item, dict) or item.get("state") != "open":
+                continue
+            port = item.get("port")
+            if port is None:
+                continue
+            facts.append(
+                _fact(
+                    run,
+                    kind=FactKind.SERVICE,
+                    title=f"service {host}:{port} open",
+                    description=(
+                        "TCP connect scan found the port open; protocol unknown, "
+                        "probe with tcp.exchange before drawing conclusions"
+                    ),
+                    data={
+                        "host": host,
+                        "port": port,
+                        "state": "open",
+                        "discovered_by": "tcp.port_scan",
+                    },
+                    source=source,
+                    evidence_refs=evidence,
+                    action_id=action_id,
+                    status=(
+                        FactStatus.VERIFIED
+                        if raw_complete and source == ObservationSource.TARGET_DIRECT
+                        else FactStatus.UNVERIFIED
+                    ),
+                    verified_by="tool" if raw_complete else None,
+                    verification_basis="direct TCP connect succeeded" if raw_complete else None,
+                )
+            )
+        return facts
+
     return []
 
 

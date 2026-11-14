@@ -5,7 +5,7 @@
   "max_model_calls": 300,
   "max_model_cost": null,
   "max_tool_calls": 160,
-  "max_tool_calls_per_task": 20,
+  "max_tool_calls_per_task": 40,
   "max_submissions": 20,
   "max_inspect_decisions": 8,
   "max_decisions": 60

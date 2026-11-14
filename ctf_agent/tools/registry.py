@@ -85,6 +85,7 @@ class ToolRegistry:
                 "max_output_bytes": spec.max_output_bytes,
                 "max_preview_bytes": spec.max_preview_bytes,
                 "retry_policy": spec.retry_policy.model_dump(mode="json"),
+                "planning": spec.planning.model_dump(mode="json") if spec.planning else None,
             }
             if include_schema:
                 item["input_schema"] = spec.input_schema

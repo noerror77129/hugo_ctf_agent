@@ -53,6 +53,9 @@ class HttpRequestTool(BaseTool):
         super().__init__(
             ToolSpec(
                 tool_id="http.request",
+                planning={"purpose": "request-verification",
+                          "consumes": ["endpoint", "contract", "session", "credential"],
+                          "produces": "endpoint", "requires_verified": False},
                 version="1",
                 description="对已授权目标发送单个 HTTP 请求并保存完整响应",
                 input_schema={

@@ -26,6 +26,7 @@ from ..contracts import (
     ClaimStatus,
     ClaimStrength,
     Event,
+    ExperimentCheckpoint,
     Fact,
     FactKind,
     FactStatus,
@@ -45,6 +46,7 @@ from ..contracts import (
     TaskRecord,
     ToolCall,
     ToolResult,
+    ToolSpec,
     UsageReservation,
     UsageTotals,
 )
@@ -1195,6 +1197,138 @@ class Blackboard:
             ).fetchone()
         return self._intent_from_row(row) if row else None
 
+    def save_experiment(self, checkpoint: ExperimentCheckpoint) -> None:
+        """Persist a bounded checkpoint and audit event in one transaction."""
+        checkpoint = ExperimentCheckpoint.model_validate(checkpoint.model_dump())
+        now = self.clock.now()
+        with self.db.tx() as conn:
+            run = self._require_run(conn, checkpoint.run_id)
+            intent = conn.execute(
+                "SELECT run_id FROM intents WHERE intent_id = ?", (checkpoint.intent_id,)
+            ).fetchone()
+            if (intent is None or intent["run_id"] != checkpoint.run_id
+                    or run["instance_id"] != checkpoint.instance_id):
+                raise ConfigError("experiment belongs to another run or instance")
+            old = conn.execute(
+                "SELECT checkpoint_json FROM experiment_checkpoints WHERE intent_id = ?",
+                (checkpoint.intent_id,),
+            ).fetchone()
+            if old:
+                previous = ExperimentCheckpoint.model_validate_json(old["checkpoint_json"])
+                if (
+                    previous.run_id != checkpoint.run_id
+                    or previous.instance_id != checkpoint.instance_id
+                    or previous.opportunity_id != checkpoint.opportunity_id
+                    or previous.dimension != checkpoint.dimension
+                    or previous.allowed_capabilities != checkpoint.allowed_capabilities
+                    or checkpoint.slices[:len(previous.slices)] != previous.slices
+                ):
+                    raise ConfigError("experiment identity and completed slices are immutable")
+            task_ids = [item.task_id for item in checkpoint.slices]
+            if len(task_ids) != len(set(task_ids)):
+                raise ConfigError("an experiment slice cannot be recorded twice")
+            if checkpoint.active_task_id:
+                if checkpoint.active_task_id in task_ids:
+                    raise ConfigError("a completed experiment slice cannot be active again")
+                task_ids.append(checkpoint.active_task_id)
+            for task_id in task_ids:
+                task = conn.execute(
+                    "SELECT run_id FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                if task is None or task["run_id"] != checkpoint.run_id:
+                    raise ConfigError("experiment task belongs to another run")
+            for item in checkpoint.slices:
+                for action_id in item.action_ids:
+                    action = conn.execute(
+                        "SELECT run_id, task_id FROM actions WHERE action_id = ?", (action_id,)
+                    ).fetchone()
+                    if (action is None or action["run_id"] != checkpoint.run_id
+                            or action["task_id"] != item.task_id):
+                        raise ConfigError("experiment action has invalid provenance")
+                for ref in item.artifact_refs:
+                    artifact = conn.execute(
+                        "SELECT run_id, instance_id, source_action_id FROM artifacts WHERE artifact_id = ?", (ref,)
+                    ).fetchone()
+                    if (artifact is None or artifact["run_id"] != checkpoint.run_id
+                            or artifact["instance_id"] != checkpoint.instance_id
+                            or artifact["source_action_id"] not in item.action_ids):
+                        raise ConfigError("experiment artifact has invalid provenance")
+            conn.execute(
+                "INSERT INTO experiment_checkpoints VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(intent_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json, "
+                "updated_at=excluded.updated_at",
+                (checkpoint.intent_id, checkpoint.run_id, checkpoint.instance_id,
+                 checkpoint.model_dump_json(), to_iso(now)),
+            )
+            self._append_event_conn(
+                conn, checkpoint.run_id, "experiment_checkpoint",
+                {"intent_id": checkpoint.intent_id, "slices": len(checkpoint.slices),
+                 "active_task_id": checkpoint.active_task_id,
+                 "continuation_eligible": checkpoint.continuation_eligible,
+                 "continuation_reason": checkpoint.continuation_reason},
+                now,
+            )
+
+    def get_experiment(self, intent_id: str) -> ExperimentCheckpoint | None:
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT checkpoint_json FROM experiment_checkpoints WHERE intent_id = ?",
+                (intent_id,),
+            ).fetchone()
+        return ExperimentCheckpoint.model_validate_json(row["checkpoint_json"]) if row else None
+
+    def list_experiments(self, run_id: str) -> list[ExperimentCheckpoint]:
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                "SELECT checkpoint_json FROM experiment_checkpoints WHERE run_id = ? ORDER BY rowid",
+                (run_id,),
+            ).fetchall()
+        return [ExperimentCheckpoint.model_validate_json(row["checkpoint_json"]) for row in rows]
+
+    def experiment_handoff(self, run_id: str, intent_id: str) -> list[dict[str, Any]]:
+        checkpoint = self.get_experiment(intent_id)
+        run = self.get_run(run_id)
+        if (checkpoint is None or checkpoint.run_id != run_id
+                or checkpoint.instance_id != run.instance_id):
+            raise ConfigError("cannot hand off another run or instance's experiment")
+        action_ids = {
+            action_id for item in checkpoint.slices for action_id in item.action_ids
+        }
+        history = []
+        for row in self.list_actions(run_id):
+            if row["action_id"] not in action_ids:
+                continue
+            result = _loads(row["result_json"], {})
+            history.append({
+                "kind": "tool_result", "action_id": row["action_id"],
+                "tool_id": row["tool_id"],
+                "arguments": truncate_for_prompt(
+                    redact_text(row["arguments_json"], redact_cookies=False), 2000
+                ),
+                "status": result.get("status", row["status"]),
+                "error_code": result.get("error_code"),
+                "preview": truncate_for_prompt(
+                    redact_text(str(result.get("preview") or ""), redact_cookies=False), 2000
+                ),
+                "artifact_refs": [
+                    ref.get("artifact_id") for ref in result.get("artifact_refs", [])
+                    if isinstance(ref, dict)
+                ],
+                "from_checkpoint": True,
+            })
+        return history[-12:]
+
+    def model_latency_estimate(self, run_id: str, fallback: float) -> float:
+        """Recent successful executor median, not a claimed latency guarantee."""
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                "SELECT latency_ms FROM usage WHERE run_id = ? AND role = 'executor' "
+                "AND state = 'reported' AND latency_ms > 0 ORDER BY rowid DESC LIMIT 20",
+                (run_id,),
+            ).fetchall()
+        values = sorted(float(row["latency_ms"]) / 1000 for row in rows)
+        return values[len(values) // 2] if len(values) >= 3 else fallback
+
     def list_intents(
         self,
         run_id: str,
@@ -1282,6 +1416,9 @@ class Blackboard:
         from_fact_ids: list[str],
         expected_fact_kind: FactKind | None,
         direction: str,
+        *,
+        dimension: str | None = None,
+        opportunity_id: str | None = None,
     ) -> IntentRecord | None:
         """Return a matching open/running/done intent, if any.
 
@@ -1305,15 +1442,23 @@ class Blackboard:
                 == kinds
                 and intent.direction == direction
             ):
+                if dimension is not None:
+                    experiment = self.get_experiment(intent.intent_id)
+                    if experiment and (
+                        experiment.dimension != dimension
+                        or experiment.opportunity_id != opportunity_id
+                    ):
+                        continue
                 return intent
         return None
 
     def fact_graph(self, run_id: str, *, max_facts: int = 40,
-                   max_frontier: int = 12, max_intents: int = 12) -> dict[str, Any]:
+                   max_frontier: int = 12, max_intents: int = 12,
+                   retain_source_facts: bool = False) -> dict[str, Any]:
         facts = self.list_facts(run_id, limit=400)
         intents = self.list_intents(run_id, limit=200)
         consumed: set[str] = set()
-        for intent in intents:
+        for intent in ([] if retain_source_facts else intents):
             if intent.status == IntentStatus.DONE:
                 consumed.update(intent.from_fact_ids)
         frontier: list[dict[str, Any]] = []
@@ -1349,7 +1494,7 @@ class Blackboard:
                 item["reason"] = "endpoint requires authentication"
             elif fact.status == FactStatus.VERIFIED and fact.fact_id not in consumed:
                 status = (fact.data or {}).get("status")
-                if fact.kind == FactKind.ENDPOINT and status in {404, 405, 410}:
+                if fact.kind == FactKind.ENDPOINT and status in {404, 410}:
                     # A confirmed 404 is useful negative knowledge, but it is
                     # not a next step; keep it out of the frontier.
                     continue
@@ -2045,6 +2190,7 @@ class Blackboard:
         max_family_repeats: int = 0,
         include_evidence_review: bool = False,
         include_artifact_handoff: bool = False,
+        planning_specs: list[ToolSpec] | None = None,
     ) -> dict[str, Any]:
         """Compact, derived view of what the run has learned and tried.
 
@@ -2064,7 +2210,7 @@ class Blackboard:
                 (run_id, max_actions),
             ).fetchall()
             task_rows = conn.execute(
-                "SELECT decision_json, summary, stop_reason FROM tasks "
+                "SELECT task_id, decision_json, summary, stop_reason FROM tasks "
                 "WHERE run_id = ? ORDER BY rowid DESC LIMIT 50",
                 (run_id,),
             ).fetchall()
@@ -2155,6 +2301,72 @@ class Blackboard:
                             "status": None,
                         }
                     )
+            elif tool_id == "tcp.port_scan":
+                scan_host = str(metadata.get("host") or args.get("host") or "")
+                for item in metadata.get("results") or []:
+                    if not isinstance(item, dict) or item.get("state") != "open":
+                        continue
+                    port = item.get("port")
+                    if scan_host and port:
+                        add_surface(
+                            {
+                                "source": "scan",
+                                "method": "TCP",
+                                "endpoint": f"{scan_host}:{port}",
+                                "status": None,
+                            }
+                        )
+
+        # Same-host service-port coverage: which ports this run has actually
+        # touched or scanned, per host.  A web entry that only ever speaks to
+        # :80 is invisible here unless a scan widens it -- surfacing the
+        # ledger makes "enumerate the host's other services" a checkable next
+        # dimension instead of relying on the model noticing.
+        host_ports: dict[str, dict[str, set[int]]] = {}
+
+        def _note_port(host: str, port: int, bucket: str) -> None:
+            entry = host_ports.setdefault(
+                str(host).lower(), {"requested": set(), "scanned": set(), "open": set()}
+            )
+            entry.setdefault(bucket, set()).add(int(port))
+
+        for row, args, _result, metadata in actions:
+            tool_id = row["tool_id"]
+            if tool_id in {"http.request", "http.download", "http.probe_paths"}:
+                url = str(
+                    metadata.get("final_url")
+                    or args.get("url")
+                    or args.get("base_url")
+                    or ""
+                )
+                origin = urlsplit(url)
+                if origin.hostname:
+                    try:
+                        port = origin.port or (
+                            443 if origin.scheme == "https" else 80
+                        )
+                    except ValueError:
+                        continue
+                    _note_port(origin.hostname, port, "requested")
+            elif tool_id in {"tcp.exchange", "redis.command"}:
+                host = str(metadata.get("host") or args.get("host") or "")
+                port = metadata.get("port") or args.get("port")
+                if host and port:
+                    _note_port(str(host), int(port), "requested")
+            elif tool_id == "tcp.port_scan":
+                scan_host = str(metadata.get("host") or args.get("host") or "")
+                if not scan_host:
+                    continue
+                for item in metadata.get("results") or []:
+                    if not isinstance(item, dict) or item.get("port") is None:
+                        continue
+                    _note_port(scan_host, int(item["port"]), "scanned")
+                    if item.get("state") == "open":
+                        _note_port(scan_host, int(item["port"]), "open")
+        host_port_coverage = {
+            host: {bucket: sorted(ports) for bucket, ports in entry.items()}
+            for host, entry in list(host_ports.items())[-6:]
+        }
 
         all_surface = list(surface.values())
 
@@ -2341,6 +2553,14 @@ class Blackboard:
             }
             break
 
+        task_information: dict[str, int] = {}
+        seen_information: set[str] = set()
+        for action_row, _args, result, _metadata in actions:
+            signature = progress.information_signature(action_row["tool_id"], result)
+            if signature and signature not in seen_information:
+                seen_information.add(signature)
+                task_id = action_row["task_id"]
+                task_information[task_id] = task_information.get(task_id, 0) + 1
         direction_state: dict[str, dict[str, Any]] = {}
         for row in reversed(task_rows):
             decision = _loads(row["decision_json"], {})
@@ -2352,6 +2572,8 @@ class Blackboard:
                 {
                     "tasks": 0,
                     "budget_exhausted_streak": 0,
+                    "format_error_streak": 0,
+                    "no_information_streak": 0,
                     "last_stop_reason": None,
                     "last_hypothesis": "",
                 },
@@ -2359,10 +2581,22 @@ class Blackboard:
             state["tasks"] += 1
             state["last_stop_reason"] = row["stop_reason"]
             state["last_hypothesis"] = str(decision.get("hypothesis") or "")[:200]
-            if row["stop_reason"] in {"budget_exhausted", "model_format_error"}:
+            if row["stop_reason"] == "budget_exhausted":
                 state["budget_exhausted_streak"] += 1
             else:
                 state["budget_exhausted_streak"] = 0
+            state["format_error_streak"] = (
+                state["format_error_streak"] + 1
+                if row["stop_reason"] == "model_format_error" else 0
+            )
+            if task_information.get(row["task_id"], 0):
+                state["no_information_streak"] = 0
+            elif row["stop_reason"] not in {
+                None, "budget_exhausted", "model_format_error", "model_error",
+                "interrupted", "platform_error", "model_incompatible",
+                "pause_requested", "stop_requested",
+            }:
+                state["no_information_streak"] += 1
 
         last_task: dict[str, Any] = {}
         if task_row is not None:
@@ -2377,6 +2611,28 @@ class Blackboard:
                 }
 
         hints: list[str] = []
+        # Application-layer silence across several targets of one host is an
+        # instance-health signal, not evidence that the direction is dead
+        # (decisions.md #41).  Surface it first so a degraded container is
+        # recycled before the run spends its remaining budget proving a
+        # negative against a stalled service.
+        silent_hosts = progress.unresponsive_hosts(progress_actions, max_actions=60)
+        degraded = {
+            host: info for host, info in silent_hosts.items() if info["degraded"]
+        }
+        if degraded:
+            target_host = str(urlsplit(run.target or "").hostname or "").lower()
+            host = target_host if target_host in degraded else next(iter(degraded))
+            info = degraded[host]
+            hints.append(
+                f"{info['count']} distinct targets on {host} "
+                f"({', '.join(info['targets'][:3])}) stopped answering at the "
+                "application layer (timeout or zero-byte read). Treat those "
+                "observations as inconclusive: a degraded/stalled instance looks "
+                "the same as a dead direction. Before concluding anything, "
+                "recycle the platform instance (close and reopen the challenge) "
+                "and re-test one baseline endpoint."
+            )
         for item in selected_surface:
             if item.get("status") in (401, 403):
                 hints.append(
@@ -2384,17 +2640,36 @@ class Blackboard:
                 )
             if len(hints) >= 2:
                 break
+        # Newly discovered, never-interacted service ports outrank more
+        # enumeration on a stalled web surface (decisions.md #40): a fresh
+        # dimension with untested potential beats a well-trodden one.
+        if run.scope.allow_raw_tcp and host_port_coverage:
+            web_stalled = bool(static_fallbacks or locked_families)
+            for host, entry in host_port_coverage.items():
+                unexplored = sorted(
+                    set(entry.get("open") or []) - set(entry.get("requested") or [])
+                )
+                if unexplored and web_stalled:
+                    hints.append(
+                        f"open port(s) {unexplored} on {host} were discovered but "
+                        "never interacted with; identify their protocol "
+                        "(kb.search: non-http fingerprint) before more requests "
+                        "to the exhausted web surface"
+                    )
+                    break
         if locked_families:
             top = locked_families[0]
             hints.append(
                 f"request family is exhausted ({top['family']} returned the same "
-                "result repeatedly); change endpoint, method or direction instead "
-                "of another parameter variant"
+                "result repeatedly); change endpoint, method or direction, or "
+                "escalate the payload grammar tier (comment truncation, result-set "
+                "convergence), instead of another same-tier parameter variant"
             )
         if static_fallbacks:
             hints.append(
-                "multiple request shapes share one response body; treat them as a "
-                "static fallback and switch to a 401/403 or independent endpoint"
+                "multiple request shapes share a response body; their internal "
+                "semantics remain unknown. Choose a distinguishing experiment "
+                "or another opportunity within the remaining budget"
             )
         if session.get("cookies"):
             hints.append("verify a protected page with the current session")
@@ -2402,7 +2677,21 @@ class Blackboard:
             hints.append("reuse the last_success_contract with the working credentials")
         if not selected_surface:
             hints.append("read full artifacts or try source/backup discovery")
-        hints = list(dict.fromkeys(hints))[:3]
+        if run.scope.allow_raw_tcp and host_port_coverage:
+            target_host = str(urlsplit(run.target or "").hostname or "").lower()
+            entry = host_port_coverage.get(target_host)
+            if (
+                entry
+                and not entry.get("scanned")
+                and not (set(entry.get("open") or []) - set(entry.get("requested") or []))
+            ):
+                hints.append(
+                    "only the entry port(s) of this host have been touched; "
+                    "tcp.port_scan can reveal non-HTTP services on other ports"
+                )
+        # This list already has a small structural bound. Fixed truncation
+        # previously hid late capability hints whenever auth/static hints won.
+        hints = list(dict.fromkeys(hints))
 
         view = {
             "challenge_id": run.challenge_id,
@@ -2419,11 +2708,13 @@ class Blackboard:
             "tried": tried,
             "static_fallbacks": static_fallbacks,
             "locked_families": locked_families,
+            "host_port_coverage": host_port_coverage,
             "todos": (
                 self.latest_tool_payload(run_id, "todo.write") or {}
             ).get("todos", []),
             "fact_graph": self.fact_graph(
-                run_id, max_facts=0, max_frontier=6, max_intents=4
+                run_id, max_facts=0, max_frontier=6, max_intents=4,
+                retain_source_facts=planning_specs is not None,
             ),
             "next_candidates": hints,
             "dropped": {
@@ -2441,6 +2732,51 @@ class Blackboard:
                 ),
             },
         }
+        if planning_specs is not None:
+            from ..opportunities import build_opportunities
+
+            experiments = self.list_experiments(run_id)
+            opportunities = build_opportunities(
+                run, self.list_facts(run_id, limit=400), planning_specs, experiments
+            )
+            view["opportunities"] = {
+                "candidates": [item.model_dump(mode="json") for item in opportunities[:12]],
+                "counts": {
+                    status: sum(item.status == status for item in opportunities)
+                    for status in ("available", "attempted", "completed", "blocked")
+                },
+                "dropped": max(0, len(opportunities) - 12),
+            }
+            intent_index = {item.intent_id: item for item in self.list_intents(run_id, limit=400)}
+            view["experiments"] = [{
+                "intent_id": item.intent_id, "opportunity_id": item.opportunity_id,
+                "from_fact_ids": intent_index[item.intent_id].from_fact_ids[-6:],
+                "direction": intent_index[item.intent_id].direction,
+                "expected_fact_kind": (
+                    intent_index[item.intent_id].expected_fact_kind.value
+                    if intent_index[item.intent_id].expected_fact_kind else None
+                ),
+                "hypothesis": str(intent_index[item.intent_id].hypothesis or "")[:300],
+                "objective": intent_index[item.intent_id].objective[:300],
+                "dimension": item.dimension, "active_task_id": item.active_task_id,
+                "pending_question": item.pending_question[:500],
+                "allowed_capabilities": item.allowed_capabilities,
+                "slices": len(item.slices),
+                "tool_calls_spent": sum(s.tool_calls for s in item.slices),
+                "elapsed_seconds": sum(s.elapsed_seconds for s in item.slices),
+                "last_slice": {
+                    "task_id": item.slices[-1].task_id,
+                    "execution_status": item.slices[-1].execution_status,
+                    "hypothesis_status": item.slices[-1].hypothesis_status,
+                    "acceptance_met": item.slices[-1].acceptance_met,
+                    "information_gain": item.slices[-1].information_gain,
+                    "action_ids": item.slices[-1].action_ids[-3:],
+                    "artifact_refs": item.slices[-1].artifact_refs[-3:],
+                } if item.slices else None,
+                "continuation_eligible": item.continuation_eligible,
+                "continuation_reason": item.continuation_reason,
+            } for item in experiments[-8:]]
+            view["recovery"] = run.metadata.get("decision_control", {})
         if include_evidence_review:
             from ..evidence_review import asset_view, compact_review
 
@@ -2487,7 +2823,8 @@ class Blackboard:
                  memory: list[dict[str, Any]] | None = None,
                  max_family_repeats: int = 0,
                  include_evidence_review: bool = False,
-                 include_artifact_handoff: bool = False) -> Snapshot:
+                 include_artifact_handoff: bool = False,
+                 planning_specs: list[ToolSpec] | None = None) -> Snapshot:
         limits = limits or SnapshotLimits()
         run = self.get_run(run_id)
         budget = self.budget_state(run_id)
@@ -2600,6 +2937,7 @@ class Blackboard:
             run_id, max_family_repeats=max_family_repeats,
             include_evidence_review=include_evidence_review,
             include_artifact_handoff=include_artifact_handoff,
+            planning_specs=planning_specs,
         )
         # The planner gets the full graph in ``fact_graph``; keep only one copy
         # of it in the prompt.
@@ -2632,7 +2970,8 @@ class Blackboard:
                 "refuted": groups["refuted"],
             },
             fact_graph=self.fact_graph(
-                run_id, max_facts=25, max_frontier=10, max_intents=8
+                run_id, max_facts=25, max_frontier=10, max_intents=8,
+                retain_source_facts=planning_specs is not None,
             ),
             working_state=working_state,
             artifacts=artifacts,
@@ -2657,6 +2996,7 @@ class Blackboard:
             "inspection_results": 0,
             "fact_graph_facts": 0,
             "fact_graph_frontier": 0,
+            "experiment_summaries": 0,
         }
         while size(snapshot) > max_chars:
             if snapshot.recent_events:
@@ -2680,6 +3020,9 @@ class Blackboard:
             elif snapshot.fact_graph.get("frontier"):
                 snapshot.fact_graph["frontier"].pop()
                 dropped["fact_graph_frontier"] += 1
+            elif len(snapshot.working_state.get("experiments", [])) > 1:
+                snapshot.working_state["experiments"].pop(0)
+                dropped["experiment_summaries"] += 1
             else:
                 break
         if any(dropped.values()):
@@ -2823,6 +3166,13 @@ class Blackboard:
         with self.db.tx() as conn:
             rows = conn.execute(
                 "SELECT * FROM actions WHERE run_id = ? ORDER BY created_at", (run_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_usage(self, run_id: str) -> list[dict[str, Any]]:
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM usage WHERE run_id = ? ORDER BY created_at", (run_id,)
             ).fetchall()
         return [dict(row) for row in rows]
 

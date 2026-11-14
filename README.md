@@ -7,7 +7,7 @@
 ## 当前实现范围
 
 - **M0**：合同类型、SQLite 事件黑板、原始产物存储、工具插件合同、确定性证据判定/Flag 提取、离线 FakeModel/FixtureTool/MockPlatform 全链路测试。
-- **M1**：受控 HTTP 工具（`http.request`、`http.download`、`http.probe_paths`、`js.extract_endpoints`）、按引用读取产物、字典读取、原始 TCP/Redis 工具（需 `scope.allow_raw_tcp`）、隔离本地命令与本地 Python（opt-in）、OpenAI-compatible/Anthropic 模型客户端与显式模型链、TSecBench 平台适配器、暂停/恢复、重启恢复与提交对账。
+- **M1**：受控 HTTP 工具（`http.request`、`http.download`、`http.probe_paths`、`js.extract_endpoints`）、按引用读取产物、字典读取、原始 TCP/Redis 工具（需 `scope.allow_raw_tcp`）、有界 TCP 端口发现 `tcp.port_scan`（同授权）、隔离本地命令与本地 Python（opt-in）、OpenAI-compatible/Anthropic 模型客户端与显式模型链、TSecBench 平台适配器、暂停/恢复、重启恢复与提交对账。
 - **未实现**：M2 比赛级并行调度器、实例槽位租约、Docker/平台托管打包、UI、Web 服务、MySQL。
 
 ## 架构
@@ -31,8 +31,8 @@
 - `verified` 只来自：平台 `accepted/duplicate`，或代码在完整原文中精确找到结构化 claim 的引用值。
 - 完成状态只由平台官方 `correct_flag_count/flag_count`（或预先配置的非 Flag 验收条件）决定；丞相的 `finish` 不能覆盖。
 - `duplicate` 只表示平台曾认可，不计本次新增得分；`rejected` 同一题/实例上下文终态缓存。
-- **进展按原始观察判定**：同一 `tool+method+endpoint` 返回相同 status + body hash 视为同一个观察，模型换措辞不算新证据；同一 URL 的 `?a=1`/`?a=2` 参数变体也会被识别为静态兜底。
-- **跨 task 熔断**：`max_family_repeats`（默认 10）对相同动作族+相同结果计数，达到阈值后同族调用被代码拒绝，并出现在 `working_state.locked_families` 中；换端点或方法才算换维度。
+- **区分观察与结论**：相同 status + body hash 只说明响应等价，不能推断内部执行路径相同或假设已被否定。覆盖数量、目标信息增益和验收结果分别记录；实验控制模式下，批量 404、同正文换参数或请求自带 Cookie 不会刷新信息预算。
+- **跨 task 熔断**：`max_family_repeats`（默认 10）对相同动作族+相同结果计数，达到阈值后同族调用被代码拒绝，并出现在 `working_state.locked_families` 中；动作族区分端点、方法与通用输入语法因素，新条件不表示已经获得新证据。
 - **独立进度审计**：每 `progress_audit_every_steps`（默认 10，0 关闭）次工具调用，由 `auditor` 角色在独立上下文中判定 `continue/refocus/completed/blocked`；它只能结束当前 task，不能宣布 run 完成。模型文件未配置 `auditor` 角色时跳过审计。
 - **类型化事实图**：`http.request`/`http.probe_paths`/`js.extract_endpoints`/`http.download` 的结果会确定性生成 `host/service/endpoint/contract/credential/session/primitive/loot/flag` 事实；相同的 `(kind, origin, path, status, body_sha256)` 只保留一个事实。
 - **意图约束**：PM 的 `act` 必须引用已有事实（首次侦察除外）、声明 `expected_fact_kind` 与 `timebox_seconds`；同一 `from_fact_ids + expected_fact_kind + direction` 的重复 intent 会被代码拒绝。
@@ -99,7 +99,7 @@ ctf-agent export <run-id> --out /tmp/run-export
 - 默认不访问真实公网目标；`scope` 必须显式授权，`0.0.0.0/0` 需要显式开关。
 - HTTP 每次重定向都重新检查主机/解析地址/端口/协议；平台 API 主机作为保留主机拒绝。`http.download` 把文件正文写入 `runs/<run_id>/artifacts/`，可选 materialize 到 `runs/<run_id>/workspace/downloads/`（文件名净化、0600、`O_EXCL|O_NOFOLLOW`）；workspace 副本不是权威证据，artifact 才是。
 - 原始 TCP/Redis 默认禁用；必须在 scope 中设置 `allow_raw_tcp: true`。`check_tcp` 只解析一次并返回已授权的 sockaddr，工具直接连接该地址，避免二次 DNS 解析；`allowed_ports` 仍然限制端口。
-- `local.command` 与 `local.python` 默认禁用；启用后尽力使用无网络 user/mount namespace + chroot，隔离建立失败时 fail-closed，不降级为宿主机直跑。它们不是强安全沙箱；`local.python` 的 audit hook 只是纵深防御。部分 WSL2 内核配置会拒绝非特权 bind mount，此时工具返回 `sandbox_unavailable`；这是预期行为，可改用真实 Linux 主机或禁用该工具。
+- `local.command` 与 `local.python` 默认禁用；启用后尽力使用无网络 user/mount namespace + chroot，隔离建立失败时 fail-closed，不降级为宿主机直跑。它们不是强安全沙箱；`local.python` 的 audit hook 只是纵深防御。沙箱按两遍装配（先建挂载点并冻结只读根、再挂内容；WSL2 上对含锁定子挂载的目录回退为逐子目录 bind），部分严格限制非特权 mount 的内核仍会返回 `sandbox_unavailable`；这是预期行为，可改用真实 Linux 主机或禁用该工具。
 - `local.python` 的输出按 `local_derivation` 记录，**不会**进入确定性 Flag 扫描/提交；它用于解码/解析/逆向辅助，不把本地计算直接当平台事实。
 - 原始产物按 `runs/<run_id>/artifacts/` 受控存储（0700/0600，sha256）。本项目只跑显式授权的靶场：目标数据（响应、目标凭据、Cookie、Flag）在日志/导出/snapshot 中保留，便于复盘和情报共享；操作方环境密钥（`BENCHMARK_TOKEN`、模型 API Key）仍然脱敏。
 - PM snapshot 与 executor prompt 都带一个很小的 `working_state`（已知表面、最近成功契约/凭据、会话、已试指纹、下一步候选、截断计数）。它从现有 actions/tasks 派生，不是新的权威存储；历史/snapshot 超限时会明确写“省略了什么、去哪读”，不再静默丢弃。
@@ -122,6 +122,7 @@ pytest -q -m integration
 3. 需要新 `ScopeCheck` 时，在 `contracts.py` 增加枚举并在 `policy/precheck.py` 增加显式分支；`precheck_call` 对未知枚举 fail-closed。
 4. 需要 opt-in 时，同时修改 `AgentConfig`、四个 `config/agent.*.json`、`build_catalog`、`build_prechecker`、`build_live_runner`/`build_offline_runner` 和 `ToolContext.options`，避免“注册了但被策略拒绝”。
 5. 在 `tests/contracts/test_tool_contracts.py` 增加合同用例（回环 HTTP/TCP、scope 拒绝、超时、截断、产物来源）；主决策循环不需要修改。
+6. 需要参与实验性机会发现时，在 `ToolSpec.planning` 声明用途、输入/产出事实、前置条件和预计调用数；这些元数据不授予执行权限。
 
 ## 设计文档
 
@@ -148,3 +149,36 @@ pytest -q -m integration
 默认值保留原有 3 秒行为，**不会自动估算模型的 p95**。对较慢的模型，应根据同一角色、相近上下文和输出规模下足够多的成功调用延迟，显式设置合理的 `min_call_seconds`；样本不足时不要把少量观测当作可靠 p95。阈值只是准入判断，不能保证模型按时返回，也可能让过短的任务直接结束。`model_call_started`、`model_call_attempt` 和 `model_call_deadline` 事件记录剩余时间、请求超时、延迟或跳过原因，用于核对配置。
 
 当前 HTTP 客户端超时是 HTTPX 的连接、读写等阶段超时，并非可以中断持续传输的严格总墙钟截止；路由在每次尝试、重试和切换前重新检查剩余时间，但单次请求仍可能超出该时间。已发出的超时请求可能产生未知供应商费用。
+
+### 实验性决策控制
+
+在 agent 配置中设置 `"decision_control_enabled": true`，可启用机会视图、实验账本、显式续接和有界恢复。PM 决策循环仍为单线程，机会视图由插件合同与当前 run 事实派生；同一事实可以支持多个用途，HTTP 枚举不会因候选排列靠前而挤掉所有其他用途。机会不会自动执行工具，原有范围和工具检查继续生效。
+
+执行状态、信息增益、任务验收和假设结论分开保存。时间片耗尽或格式错误不再直接等同于方向失败；重复阅读只命中缓存，不算新信息。触发止损后，控制器在全局预算内给 PM 有限次重新规划机会，仍无进展就停止。安全暂停或时间片结束后，只有已取得新信息或完成产物前置步骤的未决实验可以显式续接；效果未知的动作需要先对账，不能自动重放。
+
+默认参数见 `config/agent.example.json`：
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `decision_control_enabled` | `false` | 启用实验性控制路径 |
+| `max_control_recoveries` | `2` | 每个 run 的重新规划次数上限 |
+| `max_experiment_slices` | `3` | 同一实验累计执行片数，包括首次执行 |
+| `max_experiment_tool_calls` | `40` | 同一实验累计工具调用上限 |
+| `max_experiment_seconds` | `900` | 同一实验累计执行时间上限 |
+| `exploration_reserve_fraction` | `0.2` | 有其他可用机会时，为其保留原全局时间/工具预算的比例 |
+| `model_latency_fallback_seconds` | `15` | 成功 executor 延迟样本不足时的估计值 |
+
+新任务时间片至少需要容纳两个估计模型回合；已有至少三个成功样本时使用最近最多二十次 executor 调用的中位数，否则使用配置值。这只是规划估计，不能保证调用按时完成。所有任务与续接都受剩余全局预算限制。
+
+PM 可以用下面的决策续接，无须复述旧问题或执行历史；`target_scope_ref` 仍由 PM 服务绑定当前范围。显式更改问题、来源事实、机会、维度或扩大工具范围会被拒绝。
+
+```json
+{
+  "kind": "act",
+  "resume_intent_id": "<当前 run 的实验 intent_id>",
+  "max_tool_calls": 4,
+  "max_seconds": 60
+}
+```
+
+新策略默认关闭。固定脚本的离线对照证明了恢复和验收状态流转，但模型调用与估算 token 成本上升，无信息工具调用未减少，尚未证明真实模型解题收益。实现合同、复现实验命令和完整指标见 `docs/decision-control.md` 与 `docs/evaluations/decision-control-synthetic.json`。

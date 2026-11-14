@@ -36,6 +36,8 @@ class HttpProbeTool(BaseTool):
         super().__init__(
             ToolSpec(
                 tool_id="http.probe_paths",
+                planning={"purpose": "surface-coverage", "consumes": ["endpoint"],
+                          "produces": "endpoint", "estimated_calls": 2},
                 version="1",
                 description="对已授权目标批量探测路径，返回状态码/长度/Content-Type/Location；只做发现，正文需再用 http.request 获取",
                 input_schema={

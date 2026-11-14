@@ -46,6 +46,8 @@ class TcpExchangeTool(BaseTool):
         super().__init__(
             ToolSpec(
                 tool_id="tcp.exchange",
+                planning={"purpose": "protocol-observation", "consumes": ["service"],
+                          "produces": "service", "requires_raw_tcp": True},
                 version="1",
                 description="对已授权目标做一次有界原始 TCP 交换（telnet/Redis/自定义协议）；不发 Send 时只读 banner",
                 input_schema={

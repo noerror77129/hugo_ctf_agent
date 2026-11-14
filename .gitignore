@@ -14,3 +14,13 @@ runs/
 .env
 vpn/
 .DS_Store
+tests/*
+!tests/unit/
+tests/unit/*
+!tests/unit/test_decision_control.py
+!tests/integration/
+tests/integration/*
+!tests/integration/test_decision_control_replay.py
+!tests/evaluation/
+tests/evaluation/*
+!tests/evaluation/test_decision_control_comparison.py

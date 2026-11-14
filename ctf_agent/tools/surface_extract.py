@@ -69,6 +69,8 @@ class SurfaceExtractTool(BaseTool):
         super().__init__(
             ToolSpec(
                 tool_id="surface.extract",
+                planning={"purpose": "surface-extraction", "consumes": ["endpoint", "loot"],
+                          "produces": "endpoint", "requires_artifact": True},
                 version="1",
                 description=(
                     "从 HTML/JS/JSON artifact 中确定性提取 endpoint、host 和 "

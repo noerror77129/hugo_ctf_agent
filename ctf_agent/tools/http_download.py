@@ -94,6 +94,8 @@ class HttpDownloadTool(BaseTool):
         super().__init__(
             ToolSpec(
                 tool_id="http.download",
+                planning={"purpose": "artifact-acquisition", "consumes": ["endpoint"],
+                          "produces": "loot"},
                 version="1",
                 description="下载已授权目标的完整文件，按上限流式落盘并保存 sha256；可选 materialize 到 run workspace",
                 input_schema={

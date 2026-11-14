@@ -167,6 +167,9 @@ class AgentConfig(_ConfigBase):
     strict_contracts: bool = True
     enable_local_command: bool = False
     enable_local_python: bool = False
+    enable_workbench: bool = False
+    workbench_max_connections: int = Field(default=256, ge=1, le=4096)
+    workbench_max_bytes: int = Field(default=33554432, ge=1024)
     local_command_allowlist: list[str] = Field(
         default_factory=lambda: [
             "python3",
@@ -202,6 +205,15 @@ class AgentConfig(_ConfigBase):
     evidence_review_enabled: bool = False
     enable_local_analysis: bool = False
     enable_artifact_handoff: bool = False
+    # Single-threaded experiment/recovery policy. Opt-in pending independent
+    # model evaluation; no additional model roles or implicit budget increases.
+    decision_control_enabled: bool = False
+    max_control_recoveries: int = Field(default=2, ge=0, le=20)
+    max_experiment_slices: int = Field(default=3, ge=1, le=20)
+    max_experiment_tool_calls: int = Field(default=40, ge=1)
+    max_experiment_seconds: int = Field(default=900, ge=1)
+    exploration_reserve_fraction: float = Field(default=0.2, ge=0, lt=1)
+    model_latency_fallback_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
     # When true, an act must cite existing facts and declare the expected
     # fact kind once the run has any facts.  Benchmark configs enable it.
     require_fact_grounding: bool = False

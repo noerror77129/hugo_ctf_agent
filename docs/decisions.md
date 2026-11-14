@@ -161,3 +161,75 @@
 - 仅当有效模型因剩余时间不足无法尝试，或受预算收窄的请求超时后不足以继续，且没有其他基础设施失败时，归类为调用时间耗尽。executor 将其作为任务预算耗尽返回；全局规划器耗尽调用时间时归类为 run 预算耗尽。认证、网络、模型不可用及模型自身超时仍保留原有失败处理，不将混合故障一概降级。
 - `min_call_seconds` 默认 3 秒以维持既有准入行为；例子中显式设置 10 秒只是配置演示，不是模型 p95。未自动从少量样本推断 p95，使用慢模型需按实际延迟配置更高下限。此阈值可能提前结束任务；HTTPX 的分阶段超时不是严格总请求期限，单次请求可能超过剩余墙钟。
 - 离线合成回放固定任务和规划脚本：历史错误链模拟与修复版各 1 例，均无可解 Flag，官方解出率均 0/1；历史错误链是任务 `model_error`、run `blocked`、规划器调用 1 次，修复版是任务 `budget_exhausted`、规划器调用 2 次并主动停止。故障边界另用认证失败回放，仍为 run `blocked`。脚本没有真实供应商调用或真实 token 用量；这只能验证状态流转，不证明解题收益、真实成本或循环减少。真实慢模型与独立题集对照仍需完成。
+
+32. **同主机端口发现工具与 raw TCP 授权**
+
+- 维度：工具不足。新增 `tcp.port_scan`：对已授权主机做有界 TCP connect 探测（显式端口或 `ports_preset=common` 通用服务端口表，每次 ≤64 个），逐端口复用 `check_tcp` 的单次解析/授权路径，开放端口生成 `service` 事实；`ScopeCheck.TCP_PORTS` 在 precheck 显式分支逐端口校验，`allow_raw_tcp=false` 时整体拒绝。
+- 动机：a-18 类目标的入口清单只有 Web 端口；同主机非 HTTP 服务（如直暴露的 FastCGI）对纯 HTTP 工具集结构性不可见，模型无从"想到"。
+- 泛化性：端口表是任意扫描器通用的标准服务端口，不含题目特征；工具对任意授权主机成立。working_state 新增 `host_port_coverage`（requested/scanned/open 按主机），并在 `allow_raw_tcp` 且入口主机从未扫描时给出通用提示，让"换维度扫端口"成为可见候选而非依赖模型灵感。
+- 配置变化：benchmark scope 开启 `allow_raw_tcp`（仍限于授权网段与 `allowed_ports`）；其余 scope 默认关闭不变。
+
+33. **受限本地 Python 在 WSL2 可用（沙箱装配修复）**
+
+- 维度：AI/harness 约束 + 工具不足。`local.python` 的 namespace/chroot 沙箱在部分内核上从未真正装配成功：原 SETUP_SCRIPT 在内容 bind 之后自绑定 `$ROOT` 并 remount ro——bind 不携带子挂载，自绑定会把之前所有子挂载遮蔽成空目录，chroot 因此缺 `/bin/sh`；此前该失败被归为 `sandbox_unavailable`（fail-closed），掩盖了装配顺序错误。
+- 修复：两遍装配——prepare 阶段建齐挂载点目录/文件/符号链接，然后自绑定+只读化骨架，bind 阶段再挂内容（后挂载叠在只读根之上，`/tmp`/`/workspace` 可写）。另修复 WSL2 特有约束：`/usr`、`/usr/lib` 因内核在其下挂了锁定子挂载（WSL drivers/modules）而整体 bind 被拒，回退为逐同文件系统子目录 bind，跳过挂载点；usr-merged 系统的 `/bin` 等符号链接在沙箱内镜像为相对符号链接。
+- 验证：本机（WSL2）`local.python` 现可运行 stdlib/hashlib/base64，网络在 namespace 内被拒（PermissionError）；合同测试 `test_local_python_real_sandbox_flags_and_audit_hook` 不再 skip。benchmark/glm agent 配置开启 `enable_local_python`（沙箱、audit hook、`local_derivation` 证据规则不变：本地输出不进验旗扫描，目标侧验证仍由响应/平台回执决定）。
+
+34. **载荷语法阶梯进入动作族签名**
+
+- 维度：AI/harness 约束 + 解题方法。`request_family` 对 HTTP 工具加入确定性 payload 语法分层（baseline/quote_break/sql_tautology/sql_comment/row_convergence/stacked_union/template_marker/command_marker/path_traversal，取请求所有输入值的最高层级）：同端点同层级的重复同指纹仍按原阈值熔断，但"提升语法层级"总是新维度。
+- 动机：当目标把整类载荷折叠进同一个错误页（空结果崩溃与多行结果崩溃共用一个 500），旧签名把不同攻击维度记成"同族重复"，熔断把方向整体判死；a-03 的通过载荷与失败载荷只差一个结果集收敛子句。规则更新后，熔断语义与注入方法论一致：同层变体止损、跨层升级保留。PM 提示同步更新（locked_families 提示语 + 第 13/16 条），明确"错误页相同不代表注入语义相同"。
+- 泛化性：阶梯是通用注入语法（任意目标任意端点），不含题目特征；`static_fallbacks` 判定不受影响（按响应指纹分组，与请求侧签名无关）。
+
+35. **实验账本、机会发现与有界恢复**
+
+- 维度：AI/harness 约束 + 项目架构/解题方法。保持单线程 PM，通过确定性服务推导机会、执行结果分类、续接预算和恢复资格；插件声明输入/产出与前置条件，不按题目或目标特征分支。实验维度是并列通用因素，不写入具体攻击链。
+- 设计增量：新增 `experiment_checkpoints` 保存跨 task 的实验身份、已提交执行片与证据引用。理由是现有 task 终态无法同时表达“时间片已结束”和“原问题未决、可以继续”，只依靠模型摘要会丢失执行历史。历史片与身份不可改写；action/artifact 校验当前 run/instance 来源；进程中断的未知效果需要对账，不能自动重放。
+- 语义修正：覆盖、信息增益、任务验收、官方完成分开；相同响应只表示等价，假设保持未知。时间片耗尽与格式错误分开计数，不直接熔断整个方向。已有候选提示不再截掉其他能力。上述默认纠偏不要求开启实验策略。
+- 实验路径：`decision_control_enabled=false` 默认关闭机会视图、信息预算控制、实验续接及有界恢复。开启后通过原实验引用补齐未显式提供的决策字段；累计片数/调用/时间上限和探索预留不能突破全局预算。模型回合时间估计用成功 executor 近期中位数或 fallback，不声称 p95。恢复次数为 run 级持久化上限，不因换任务清零。
+- 通用性验证：开发种子与评估种子分离，固定脚本、预算、范围与系统提示策略，两组各九例离线回放。关闭组 Mock 验收 0/9，开启组 6/9；三例无解负例均停止。模型调用 72→96，估算 token 429,015→696,926，工具调用 21→27，无信息工具调用均为 12，重复 inspect 决策均为 6（开启组命中缓存）。完成增加只证明恢复状态流转，没有证明真实解题收益或减少循环；成本上升，故不进入默认策略。额外集成测试覆盖安全暂停后重开黑板、指针续接、未知效果不重放。
+- 复现方法、合同与完整局限见 `docs/decision-control.md`，机器报告见 `docs/evaluations/decision-control-synthetic.json`。真实模型和未参与开发题集对照仍需作为默认启用的前置验收。
+
+36. **持久执行会话、动态上下文与沙箱代码工作台**
+
+- 维度：AI/harness 约束 + 工具不足（定稿方案阶段 1/2）。
+- 会话连续：executor 会话按 `resume_intent_id` 携带（SessionStore）：续接的时间片从上一片的结构化历史播种，头部带 `session_resumed` 检查点（携带步数、已完成切片数、效果未知动作清单——只作数据，不自动重放）；每次任务结束保存最新视图，效果未知的动作从 ToolResult 的 TIMEOUT/OUTCOME_UNKNOWN/outcome_unknown 判定。
+- 上下文动态化：废固定 14K 历史上限，`history_char_budget(context_window)` 按主模型实测窗口换算字符预算（2.5 字符/token、35% 份额、14K 下限、400K 上限）；ModelRouter 新增 `context_chars_for(role)`，离线脚本网关无此方法时回退 14K。
+- 结论词汇：`hypothesis_status` 四值（supported / not_supported_under_tested_conditions / inconclusive / untested），执行结果（execution_status）与假设结论分开；done 动作可提出 verdict（代码校验枚举，非法值丢弃），runner 原样记录到切片——模型文字永远不直接成为目标事实。
+- 代码工作台：`workbench.run`（默认关闭，`enable_workbench` 开启，requires_authorization 高风险门）。持久 workspace + namespace/chroot 沙箱（自身无网络出口）；前台 exec 与后台作业（start/read/status/stop，进程组 kill、kill 后 outcome_unknown）。
+- 网络边界：`NetBroker` 是唯一出口——沙箱内脚本只能经 `/ctfnet/net.sock`（unix socket，宿主侧放短路径目录经 SETUP_SCRIPT 可选挂载，避开 AF_UNIX 108 字节限制）发 CONNECT；broker 逐连接复用 `check_tcp` 做 scope 校验（fail-closed），双向原始字节落盘，完成后以 TARGET_DIRECT 归档进 artifact store（完整交换 raw_complete=True，可进入确定性证据扫描），连接数/字节数按 run 计量，超限拒绝。规则由父进程持有，沙箱内脚本无法更改。
+- 已知边界：沙箱是 best-effort namespace/chroot，不是强安全沙箱（与 local.python 同级）；broker 记录的是脚本会话的真实目标流量，script stdout 仍是 local_derivation。工具默认关闭，需在新题集上与现有执行器按定稿方案的指标做 A/B 后才考虑默认启用。
+
+37. **端口发现工具实测闭环（32 号补充）**
+
+- （本条为 32 号决策的实测补充）`tcp.port_scan` 在真实靶场完成首次端到端验证：a-18 目标主机扫描确认 80/9000 双开放（hypothesis_confirmed），后续 `tcp.exchange` ×8 与 9000（FastCGI）实际交互、`local.python` ×3 参与利用构造。工具链路（授权→探测→service 事实→进入利用）闭环成立。
+
+38. **转录原生执行器：把省 token 的责任从架构压缩移交给上下文缓存**
+
+- 根因定位（L4）：此前所有轮次的失败共用一个可测量根源——每动作 token 单价 19-25K（平铺 agent 约 2-4K），利用链所需的 200-400 次经验迭代在预算上先天不可行。单价来自三个税源：对话每轮推倒重建（历史 JSON 重渲染 + artifact.read 回购）、PM 微任务化（每 3-5 动作一次 14K 快照决策）、以及为省上下文设的补偿机制（截断/摘要/审计）反过来消耗预算。a-18 的 docroot 只存在于靶机上，提示词与模型智力都无法替代观察迭代——约束在迭代次数，不在命中率。
+- 执行器重写：会话 = [system(角色+工具 schema，一次)] + [user(任务简报+工作状态要点，一次)]；此后 append-only——assistant 动作、单条紧凑工具结果消息（小输出全文、大输出头尾+artifact 定位符）、策略拒绝与审计提醒都以增量消息追加；格式修复在会话内继续而不是重建。稳定前缀使 provider 上下文缓存生效。压缩仅在转录超过模型实测窗口 60% 时触发：保留 system+简报+最新一半，中段折叠为里程碑笔记（已试条件/关键结果/定位符五要素）。
+- 会话持久化升级：SessionStore 携带 messages 而非渲染摘要；runner 在任务结束后把 decision_id 键别名到 intent_id，续接（resume_intent_id）默认复用同一转录并追加带 from_checkpoint 标记的新简报；效果未知动作清单随身携带。崩溃无活动会话时回退 committed-action 重建。
+- PM 降频与预算重定基线：提示词 17 条改为"一个 act 是一个完整实验"（多步实验 max_tool_calls=40/max_seconds=600，禁止把实验切成小 act）；新增 20a：检查点可续接时下一决策必须续接而非新开。budget 配置 per-task 上限 20→40。
+- 北极星指标：run 结束输出新增 economics.tokens_per_action（model_tokens/actions）——此后任何改动先看这个数升还是降；单元测试锁定 append-only 前缀不变量（第 N 轮消息是第 N-1 轮的严格扩展、system/简报只出现一次）。
+- 保留不动：黑板/事实/intents、scope/broker/验旗门、verdict 词汇、审计与熔断（仍在实验边界触发，数据侧 history 账本继续维护供审计与切片使用）。下一步验收：同预算下 tokens_per_action 从 ~21.6K 降到 2-4K 区间，并在未开发题集上按既定协议对照。
+
+39. **读税削减、协议指纹知识库与动作预算放宽**
+
+- 背景（160 动作轮）：格式容错生效后 run 首次跑满预算，但 artifact.read 占 79/160 动作（49%）——转录原生把单次调用变便宜后，"看全文"成了最贵动作；且对 9000 的探测退化为 HTTP 盲发（非 HTTP 服务对 HTTP 探针无响应 ≠ 方向死），跨 run 方法论方差无沉淀。
+- 读税：结果消息内联阈值 1200→4000 字符（头尾 700/500→1200/800），中等输出直接进转录，压缩路径兜底增长；目的映射到北极星：减少"为看全文而 read"的整次模型调用。
+- 知识库：新增通用词条 non-http-service-fingerprint（banner 读、按端口常见服务族构造探针、FastCGI 帧结构、docroot 判别、多步协议交 workbench）；PM 提示第 13 条明确"HTTP 探测无响应只证明非 HTTP"，并要求先 kb.search 协议指纹。均为教科书级通用方法，不含题目特征。
+- 预算：benchmark30 的 max_tool_calls 160→240（上轮 160 顶满时 token 尚余 570K，墙钟未到）。
+
+40. **新服务面优先于停滞 Web 表面（调度纪律机械化）**
+
+- 背景（163 动作轮）：读税已降（49%→27%）、协议指纹 KB 生效（FastCGI 帧正确确认 php-fpm），但 Web 注入分支在端口扫描发现 9000 之后仍持续消耗预算，FastCGI 确认来得太晚、余量不足以走完利用链。
+- 机械化提示：working_state 在 allow_raw_tcp 且存在"已发现但从未交互"的开放端口（open − requested）同时 Web 表面出现静态兜底/锁定族时，把"优先做新端口协议识别"插入 next_candidates 首位；PM 规则 13 同步加入调度纪律（新端口优先于停滞表面枚举；已确认原语独占剩余预算推进到 flag，不再平行开 Web 注入分支）。
+- 通用性：规则只引用"新维度优先于已停滞维度"的调度原则与事实图状态，不含题目特征。workbench 经 broker 的连接暂不回写 requested 集合（提示可能轻微过期，可接受：它在 hint 候选中竞争且协议确认后 PM 自然转向）。
+
+41. **应用层静默先按实例健康处理，不当作方向否定证据**
+
+- 背景（上一轮收尾）：新实例上 a-18 已解出（提交被接受），但更早一轮暴露了一类新故障：同一容器长时间复用后，动态 PHP 页面持续超时、9000 端口对完整 FastCGI 请求 0 字节回读，而 TCP 仍可连。旧的止损把“应用层无响应”与“方向被否定”混在一起，差一点把实例衰减写成方向结论。
+- 机械化信号：`progress.unresponsive_hosts` 维护每主机“最后一次观测”账本——HTTP timeout、`http.probe_paths` 单项 timeout、TCP `read_timeout/connect_timeout` 且 `bytes_read=0` 记为静默；同一目标后续成功会清除。阈值：≥3 个不同目标，且（跨 HTTP/TCP 两类或 ≥4 个目标）才标记 `degraded`，避免单个慢端点或同端点重试误报。
+- 呈现：`working_state.next_candidates` 置顶提示“回收实例（close + reopen）并用基线端点复测；这些观察记为 inconclusive”。PM 规则 24 与执行器规则同步要求：实例健康未确认前不得据此关闭方向或耗尽预算。
+- 通用性：信号只依赖工具结果形态（timeout/0 字节/目标集合），与题目、端口、路径无关；不引入任何题目特征。属于 AI/harness 约束维度：让“先查实例再下结论”由代码提示，而不是依赖模型记性。
+- 验证：`tests/unit/test_progress.py` 覆盖跨协议触发、单端点重试不触发、四目标同族触发、后续成功清除目标，以及 working_state 置顶提示；全套测试通过。

@@ -6,6 +6,7 @@ their context from the blackboard on every call.
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -27,6 +28,8 @@ from ..contracts import (
     FactKind,
     FactStatus,
     FailureClass,
+    ExperimentCheckpoint,
+    ExperimentSlice,
     IntentRecord,
     IntentStatus,
     ObservationOutcome,
@@ -47,6 +50,7 @@ from ..contracts import (
 from .. import facts as fact_ingest
 from .. import progress as progress_signals
 from .. import verify as fact_verify
+from .. import decision_control
 from ..errors import (
     ArtifactAccessError,
     BudgetExhausted,
@@ -150,6 +154,7 @@ class ObservationSinkImpl:
         self.target = run.target
         self.tool_calls = 0
         self.new_evidence = 0
+        self.new_information = 0
         self.accepted_new_flags = 0
         self.stop = False
         self.action_contexts: dict[str, dict[str, Any]] = {}
@@ -164,7 +169,7 @@ class ObservationSinkImpl:
         return self.board.budget_state(self.run.run_id)
 
     def working_state(self) -> dict[str, Any]:
-        return self.board.working_state(
+        state = self.board.working_state(
             self.run.run_id,
             include_evidence_review=bool(
                 getattr(self.deps.config, "evidence_review_enabled", False)
@@ -175,7 +180,16 @@ class ObservationSinkImpl:
             max_family_repeats=int(
                 getattr(self.deps.config, "max_family_repeats", 0) or 0
             ),
+            planning_specs=(
+                self.deps.catalog.specs()
+                if self.deps.config.decision_control_enabled else None
+            ),
         )
+        if self.decision.resume_intent_id and self.deps.config.decision_control_enabled:
+            state["resume_history"] = self.board.experiment_handoff(
+                self.run.run_id, self.decision.resume_intent_id
+            )
+        return state
 
     def should_stop(self) -> bool:
         if self.stop:
@@ -185,6 +199,13 @@ class ObservationSinkImpl:
         ):
             return True
         return self.budget_state().exhausted
+
+    def control_reason(self) -> str | None:
+        if self.board.stop_requested(self.run.run_id):
+            return "stop_requested"
+        if self.board.pause_requested(self.run.run_id):
+            return "pause_requested"
+        return None
 
     # ------------------------------------------------------------------
     def execute(self, task: TaskRecord, call: ToolCall, spec: ToolSpec) -> ObservationOutcome:
@@ -290,6 +311,15 @@ class ObservationSinkImpl:
                 "enable_local_python": bool(
                     getattr(self.deps.config, "enable_local_python", False)
                 ),
+                "enable_workbench": bool(
+                    getattr(self.deps.config, "enable_workbench", False)
+                ),
+                "workbench_max_connections": int(
+                    getattr(self.deps.config, "workbench_max_connections", 256)
+                ),
+                "workbench_max_bytes": int(
+                    getattr(self.deps.config, "workbench_max_bytes", 33_554_432)
+                ),
                 "local_command_allowlist": list(self.deps.config.local_command_allowlist),
                 "local_command_timeout_seconds": self.deps.config.local_command_timeout_seconds,
                 "state_dir": str(self.board.state_dir),
@@ -322,6 +352,12 @@ class ObservationSinkImpl:
         )
         if observation:
             self._mark_evidence(observation)
+        information = progress_signals.information_signature(
+            call.tool_id, result.model_dump(mode="json")
+        )
+        if information and information not in self.evidence_signatures:
+            self.evidence_signatures.add(information)
+            self.new_information += 1
         # Deterministic engagement facts.  These do not depend on model text
         # and are what the frontier is computed from.
         for fact in fact_ingest.ingest_observation(
@@ -593,7 +629,7 @@ def _direction_is_stalled(
     if threshold <= 0:
         return False
     state = direction_state.get(direction) or {}
-    return int(state.get("budget_exhausted_streak", 0)) >= threshold
+    return int(state.get("no_information_streak", 0)) >= threshold
 
 
 def _clamp_act_decision(decision: TaskDecision, run: Run,
@@ -673,6 +709,10 @@ class Runner:
             return self._outcome(run, "paused", "run is paused")
         report = board.recover(self.run_id)
         board.append_event(self.run_id, "run_recovered", report)
+        if self.deps.config.decision_control_enabled:
+            for checkpoint in board.list_experiments(self.run_id):
+                if checkpoint.active_task_id:
+                    self._close_interrupted_experiment(checkpoint)
         run = board.get_run(self.run_id)
 
         if run.status == RunStatus.CREATED:
@@ -747,8 +787,27 @@ class Runner:
                     include_artifact_handoff=bool(
                         getattr(self.deps.config, "enable_artifact_handoff", False)
                     ),
+                    planning_specs=(
+                        self.deps.catalog.specs()
+                        if self.deps.config.decision_control_enabled else None
+                    ),
                 )
+                if self.deps.config.decision_control_enabled:
+                    estimate = board.model_latency_estimate(
+                        self.run_id, self.deps.config.model_latency_fallback_seconds
+                    )
+                    snapshot.working_state["budget_advice"] = {
+                        "executor_model_seconds_estimate": estimate,
+                        "estimate_kind": "recent_median_or_configured_fallback",
+                        "minimum_two_model_turns_seconds": estimate * 2,
+                        "max_experiment_slices": self.deps.config.max_experiment_slices,
+                        "max_experiment_tool_calls": self.deps.config.max_experiment_tool_calls,
+                        "max_experiment_seconds": self.deps.config.max_experiment_seconds,
+                        "exploration_reserve_fraction": self.deps.config.exploration_reserve_fraction,
+                    }
                 decision = self.deps.pm.decide(snapshot, run, capabilities)
+                if self.deps.config.decision_control_enabled and decision.resume_intent_id:
+                    decision = self._hydrate_continuation(decision, run)
                 if (getattr(self.deps.config, "evidence_review_enabled", False)
                         and decision.kind.value == "act"):
                     from ..evidence_review import review_plan
@@ -766,20 +825,20 @@ class Runner:
                     )
                     stalled = int(
                         (direction_state.get(direction, {}) or {}).get(
-                            "budget_exhausted_streak", 0
+                            "no_information_streak", 0
                         )
                     )
                     if _direction_is_stalled(
                         direction_state,
                         direction,
                         int(self.deps.config.max_direction_stalled_tasks),
-                    ):
+                    ) and not self._has_new_experiment_condition(decision):
                         board.append_event(
                             self.run_id,
                             "decision_direction_stalled",
                             {
                                 "direction": direction,
-                                "budget_exhausted_streak": stalled,
+                                "no_information_streak": stalled,
                                 "max": int(self.deps.config.max_direction_stalled_tasks),
                                 "hypothesis": (decision.hypothesis or "")[:400],
                             },
@@ -791,6 +850,10 @@ class Runner:
                         if int(stagnation["rejections"]) >= int(
                             self.deps.config.max_consecutive_rejections
                         ):
+                            if self._try_control_recovery(
+                                "direction_stalled", stagnation, evidence_signatures
+                            ):
+                                continue
                             board.transition(
                                 self.run_id, RunStatus.STOPPED, "direction_stalled"
                             )
@@ -825,6 +888,41 @@ class Runner:
                             }
                         )
                 decision, clamps = _clamp_act_decision(decision, run, budget)
+                if self.deps.config.decision_control_enabled and decision.kind.value == "act":
+                    limits = {
+                        "max_tool_calls": min(
+                            int(decision.max_tool_calls or 0),
+                            self.deps.config.max_experiment_tool_calls,
+                        ),
+                        "max_seconds": min(
+                            int(decision.max_seconds or 0),
+                            int(decision.timebox_seconds or decision.max_seconds or 0),
+                            self.deps.config.max_experiment_seconds,
+                        ),
+                    }
+                    limits["timebox_seconds"] = min(
+                        int(decision.timebox_seconds or decision.max_seconds or 0),
+                        limits["max_seconds"],
+                    )
+                    if any(getattr(decision, key) != value for key, value in limits.items()):
+                        board.append_event(
+                            self.run_id, "experiment_budget_clamped",
+                            {"requested": {key: getattr(decision, key) for key in limits},
+                             "applied": limits},
+                        )
+                    decision = decision.model_copy(update=limits)
+                if self.deps.config.decision_control_enabled and decision.resume_intent_id:
+                    checkpoint = board.get_experiment(decision.resume_intent_id)
+                    if checkpoint is not None:
+                        calls, seconds, _reason = self._continuation_limits(checkpoint)
+                        if calls > 0 and seconds > 0:
+                            decision = decision.model_copy(update={
+                                "max_tool_calls": min(int(decision.max_tool_calls or 0), calls),
+                                "max_seconds": min(int(decision.max_seconds or 0), seconds),
+                                "timebox_seconds": min(
+                                    int(decision.timebox_seconds or decision.max_seconds or 0), seconds
+                                ),
+                            })
                 if clamps:
                     board.append_event(
                         self.run_id, "decision_clamped", clamps
@@ -848,6 +946,10 @@ class Runner:
                     stagnation["rejections"] = int(stagnation.get("rejections", 0)) + 1
                     self._persist_stagnation(stagnation, evidence_signatures)
                     if stagnation["rejections"] >= self.deps.config.max_consecutive_rejections:
+                        if self._try_control_recovery(
+                            "too_many_decision_rejections", stagnation, evidence_signatures
+                        ):
+                            continue
                         board.transition(
                             self.run_id, RunStatus.STOPPED, "too_many_decision_rejections"
                         )
@@ -876,6 +978,10 @@ class Runner:
                         if int(stagnation["rejections"]) >= int(
                             self.deps.config.max_consecutive_rejections
                         ):
+                            if self._try_control_recovery(
+                                "invalid_intent", stagnation, evidence_signatures
+                            ):
+                                continue
                             board.transition(
                                 self.run_id, RunStatus.STOPPED, "invalid_intent"
                             )
@@ -902,6 +1008,10 @@ class Runner:
                 if decision.kind.value == "inspect":
                     self._handle_inspect(decision, stagnation)
                     if int(stagnation.get("inspect_no_new", 0)) >= self.deps.config.max_inspect_without_new:
+                        if self._try_control_recovery(
+                            "inspect_no_progress", stagnation, evidence_signatures
+                        ):
+                            continue
                         board.transition(self.run_id, RunStatus.STOPPED, "inspect_no_progress")
                         break
                     self._persist_stagnation(stagnation, evidence_signatures)
@@ -910,13 +1020,19 @@ class Runner:
                 hypothesis_hash = sha256_hex((decision.hypothesis or "").strip().lower())
                 if (
                     stagnation.get("hypothesis_hash") == hypothesis_hash
+                    and not decision.resume_intent_id
                     and int(stagnation.get("hypothesis_count", 0))
                     >= self.deps.config.max_same_hypothesis
                 ):
+                    if self._try_control_recovery(
+                        "repeated_hypothesis", stagnation, evidence_signatures
+                    ):
+                        continue
                     board.transition(self.run_id, RunStatus.STOPPED, "repeated_hypothesis")
                     break
 
-                intent = IntentRecord(
+                intent = board.get_intent(decision.resume_intent_id) if decision.resume_intent_id else None
+                intent = intent or IntentRecord(
                     intent_id=new_id("intent"),
                     run_id=self.run_id,
                     from_fact_ids=list(decision.from_fact_ids),
@@ -932,7 +1048,8 @@ class Runner:
                     ),
                     status=IntentStatus.OPEN,
                 )
-                board.add_intent(intent)
+                if not decision.resume_intent_id:
+                    board.add_intent(intent)
                 task_id = new_id("task")
                 task = board.create_task(run, decision, task_id)
                 board.update_intent(
@@ -941,6 +1058,17 @@ class Runner:
                     task_id=task_id,
                     started=True,
                 )
+                if self.deps.config.decision_control_enabled:
+                    checkpoint = board.get_experiment(intent.intent_id) or ExperimentCheckpoint(
+                        intent_id=intent.intent_id, run_id=self.run_id,
+                        instance_id=run.instance_id,
+                        opportunity_id=decision.opportunity_id,
+                        dimension=decision.experiment_dimension,
+                        allowed_capabilities=list(decision.allowed_capabilities),
+                        pending_question=str(decision.expected_observation or ""),
+                    )
+                    checkpoint.active_task_id = task.task_id
+                    board.save_experiment(checkpoint)
                 sink = ObservationSinkImpl(
                     self.deps,
                     run,
@@ -951,6 +1079,7 @@ class Runner:
                 )
                 try:
                     outcome = self.deps.executor.run_task(task, decision, sink, budget)
+                    self._alias_executor_session(task, decision, intent)
                 except BudgetExhausted:
                     board.finish_task(task_id, "budget exhausted", "budget_exhausted")
                     self._fail_intent(intent, "budget_exhausted")
@@ -1006,13 +1135,20 @@ class Runner:
                             {"task_id": task.task_id, "error_type": type(exc).__name__},
                         )
                 self.tool_calls += sink.tool_calls
-                new_evidence = sink.new_evidence + sink.accepted_new_flags
+                new_evidence = (
+                    sink.new_information if self.deps.config.decision_control_enabled
+                    else sink.new_evidence
+                ) + sink.accepted_new_flags
                 if new_evidence > 0:
                     stagnation["no_progress"] = 0
                     stagnation["hypothesis_hash"] = None
                     stagnation["hypothesis_count"] = 0
-                    stagnation["format_errors"] = 0
-                else:
+                    if not self.deps.config.decision_control_enabled and not outcome.model_format_error:
+                        stagnation["format_errors"] = 0
+                elif not (
+                    self.deps.config.decision_control_enabled
+                    and outcome.stop_reason == "model_format_error"
+                ):
                     stagnation["no_progress"] = int(stagnation.get("no_progress", 0)) + 1
                     if stagnation.get("hypothesis_hash") == hypothesis_hash:
                         stagnation["hypothesis_count"] = int(
@@ -1046,6 +1182,10 @@ class Runner:
                     continue
                 self._persist_stagnation(stagnation, evidence_signatures)
                 if int(stagnation["no_progress"]) >= self.deps.config.max_no_progress_tasks:
+                    if self._try_control_recovery(
+                        "no_progress", stagnation, evidence_signatures
+                    ):
+                        continue
                     board.transition(self.run_id, RunStatus.STOPPED, "no_progress")
                     break
                 run = board.get_run(self.run_id)
@@ -1258,19 +1398,31 @@ class Runner:
             range_key = (
                 f"{artifact_id}@{decision.offset_bytes}:{decision.limit_bytes}"
             )
-            if range_key not in seen:
-                new_ref = True
-                seen.add(range_key)
+            cached = None
+            if self.deps.config.decision_control_enabled and range_key in seen:
+                for event in reversed(self.board.list_events(self.run_id, limit=200)):
+                    if (event.type == "inspection_result"
+                            and event.payload.get("artifact_id") == artifact_id
+                            and event.payload.get("offset_bytes") == decision.offset_bytes
+                            and event.payload.get("limit_bytes") == decision.limit_bytes):
+                        cached = event.payload.get("content")
+                        break
             try:
-                ref = self.board.get_artifact_ref(artifact_id)
-                raw = self.board.read_artifact(
-                    artifact_id,
-                    run_id=self.run_id,
-                    offset_bytes=decision.offset_bytes,
-                    limit_bytes=decision.limit_bytes,
-                    allowed_external_ids=set(self.board.get_run(self.run_id).carryover_refs),
-                )
-                content = decode_preview(raw, ref.media_type, decision.limit_bytes)
+                if cached is not None:
+                    content = str(cached)
+                else:
+                    ref = self.board.get_artifact_ref(artifact_id)
+                    raw = self.board.read_artifact(
+                        artifact_id,
+                        run_id=self.run_id,
+                        offset_bytes=decision.offset_bytes,
+                        limit_bytes=decision.limit_bytes,
+                        allowed_external_ids=set(self.board.get_run(self.run_id).carryover_refs),
+                    )
+                    content = decode_preview(raw, ref.media_type, decision.limit_bytes)
+                    if range_key not in seen and raw:
+                        new_ref = True
+                        seen.add(range_key)
             except Exception as exc:
                 content = f"<inspect failed: {redact_text(str(exc))}>"
             self.board.append_event(
@@ -1279,7 +1431,9 @@ class Runner:
                 {
                     "artifact_id": artifact_id,
                     "offset_bytes": decision.offset_bytes,
+                    "limit_bytes": decision.limit_bytes,
                     "content": redact_text(content, redact_cookies=False)[:4096],
+                    "cached": cached is not None,
                 },
             )
         stagnation["inspect_seen"] = sorted(seen)[-50:]
@@ -1290,6 +1444,53 @@ class Runner:
 
     def _intent_rejection(self, decision: TaskDecision) -> str | None:
         """Validate an act's grounding before a task is created."""
+        if not self.deps.config.decision_control_enabled:
+            if decision.resume_intent_id or decision.opportunity_id:
+                return "experiment control requires decision_control_enabled"
+        else:
+            run = self.board.get_run(self.run_id)
+            estimate = self.board.model_latency_estimate(
+                self.run_id, self.deps.config.model_latency_fallback_seconds
+            )
+            if int(decision.max_seconds or 0) < estimate * 2:
+                return "time slice cannot accommodate two estimated executor model turns"
+            if decision.resume_intent_id:
+                checkpoint = self.board.get_experiment(decision.resume_intent_id)
+                original = self.board.get_intent(decision.resume_intent_id)
+                if (checkpoint is None or original is None
+                        or checkpoint.run_id != self.run_id
+                        or checkpoint.instance_id != run.instance_id
+                        or checkpoint.active_task_id):
+                    return "continuation requires an idle checkpoint from this run and instance"
+                error = decision_control.continuation_error(decision, original, checkpoint)
+                if error:
+                    return error
+                if original.status == IntentStatus.DONE or any(
+                    (fact := self.board.get_fact(ref)) is None
+                    or fact.run_id != self.run_id or fact.status == FactStatus.REFUTED
+                    for ref in original.from_fact_ids
+                ):
+                    return "continuation source facts are no longer applicable"
+                calls, seconds, reason = self._continuation_limits(checkpoint)
+                if calls <= 0 or seconds <= 0:
+                    return f"continuation denied: {reason}"
+                return None
+            if decision.opportunity_id:
+                from ..opportunities import build_opportunities
+
+                candidates = build_opportunities(
+                    run, self.board.list_facts(self.run_id, limit=400),
+                    self.deps.catalog.specs(), self.board.list_experiments(self.run_id),
+                )
+                candidate = next(
+                    (item for item in candidates if item.opportunity_id == decision.opportunity_id), None
+                )
+                if candidate is None or candidate.status in {"blocked", "completed"}:
+                    return "opportunity is unavailable; cite a current available opportunity"
+                if (set(candidate.from_fact_ids) != set(decision.from_fact_ids)
+                        or candidate.expected_fact_kind != decision.expected_fact_kind
+                        or not set(candidate.capability_ids) & set(decision.allowed_capabilities)):
+                    return "decision does not match the opportunity contract"
         if bool(getattr(self.deps.config, "require_fact_grounding", False)):
             existing = self.board.list_facts(
                 self.run_id, statuses=[FactStatus.VERIFIED, FactStatus.UNVERIFIED], limit=1
@@ -1324,6 +1525,11 @@ class Runner:
                 from_facts,
                 decision.expected_fact_kind,
                 str(decision.direction or "other"),
+                dimension=(
+                    decision.experiment_dimension
+                    if self.deps.config.decision_control_enabled else None
+                ),
+                opportunity_id=decision.opportunity_id,
             )
             if duplicate is not None:
                 return (
@@ -1424,7 +1630,7 @@ class Runner:
         timebox = int(intent.timebox_seconds or decision.max_seconds or 0)
         if matched:
             status = IntentStatus.DONE
-        elif timebox and elapsed > timebox:
+        elif outcome.stop_reason == "budget_exhausted" or (timebox and elapsed > timebox):
             status = IntentStatus.EXPIRED
         else:
             status = IntentStatus.FAILED
@@ -1439,6 +1645,57 @@ class Runner:
             ),
             deviations=outcome.deviations,
         )
+        control_config = getattr(getattr(self, "deps", None), "config", None)
+        if control_config is not None and control_config.decision_control_enabled:
+            checkpoint = self.board.get_experiment(intent.intent_id)
+            if checkpoint is not None:
+                rows = [
+                    row for row in self.board.list_actions(self.run_id)
+                    if row["task_id"] == task.task_id
+                ]
+                results = [
+                    json.loads(row["result_json"] or "{}") for row in rows
+                ]
+                execution = decision_control.execution_status(
+                    outcome.stop_reason,
+                    [str(result.get("status", "")) for result in results],
+                )
+                refs = list(dict.fromkeys(
+                    ref for row in rows
+                    for ref in self.board.artifact_ids_for_action(row["action_id"])
+                ))
+                checkpoint.slices.append(ExperimentSlice(
+                    task_id=task.task_id, execution_status=execution,
+                    stop_reason=outcome.stop_reason, acceptance_met=matched,
+                    hypothesis_status=(
+                        outcome.hypothesis_status
+                        or ("inconclusive" if rows else "untested")
+                    ),
+                    tool_calls=sink.tool_calls,
+                    elapsed_seconds=max(0.0, time.monotonic() - sink.started),
+                    information_gain=sink.new_information,
+                    action_ids=[row["action_id"] for row in rows][-80:],
+                    artifact_refs=refs[-80:],
+                ))
+                checkpoint.active_task_id = None
+                prerequisite_step = not checkpoint.slices[:-1] and any(
+                    result.get("status") == "ok" and result.get("artifact_refs")
+                    and (tool := self.deps.catalog.get(row["tool_id"])) is not None
+                    and tool.spec().planning is not None
+                    and tool.spec().planning.requires_artifact
+                    for row, result in zip(rows, results)
+                )
+                checkpoint.continuation_eligible = bool(
+                    not matched
+                    and (execution == "time_slice_exhausted" or outcome.stop_reason == "pause_requested")
+                    and (sink.new_information > 0 or prerequisite_step)
+                )
+                checkpoint.continuation_reason = (
+                    "target information or a completed artifact prerequisite; question unresolved"
+                    if checkpoint.continuation_eligible
+                    else "requires a new experiment or reconciliation; no automatic replay"
+                )
+                self.board.save_experiment(checkpoint)
 
     def _fail_intent(self, intent: IntentRecord, reason: str) -> None:
         try:
@@ -1452,8 +1709,156 @@ class Runner:
                     status=IntentStatus.FAILED,
                     failure_reason=reason,
                 )
+            if self.deps.config.decision_control_enabled:
+                checkpoint = self.board.get_experiment(intent.intent_id)
+                if checkpoint and checkpoint.active_task_id:
+                    self._close_interrupted_experiment(checkpoint)
         except Exception:
             pass
+
+    def _alias_executor_session(self, task, decision, intent) -> None:
+        """Key the slice's carried session under the intent id (decisions #38).
+
+        The executor saves under decision_id (fresh acts) or resume_intent_id
+        (continuations); a fresh act's intent id is only known here, so alias
+        it immediately -- the next slice resumes the same transcript instead
+        of falling back to the committed-action reconstruction.
+        """
+        executor = getattr(self.deps, "executor", None)
+        sessions = getattr(executor, "sessions", None)
+        if sessions is None or decision.resume_intent_id:
+            return
+        try:
+            sessions.alias(task.run_id, task.decision_id, intent.intent_id)
+        except Exception:
+            pass
+
+    def _close_interrupted_experiment(self, checkpoint: ExperimentCheckpoint) -> None:
+        task_id = checkpoint.active_task_id
+        rows = [
+            row for row in self.board.list_actions(self.run_id) if row["task_id"] == task_id
+        ]
+        unknown = any(row["status"] == "outcome_unknown" for row in rows)
+        task = next(
+            (item for item in self.board.list_tasks(self.run_id) if item.task_id == task_id), None
+        )
+        reason = task.stop_reason if task and task.stop_reason else "interrupted"
+        execution = decision_control.execution_status(
+            reason, [json.loads(row["result_json"] or "{}").get("status", "") for row in rows]
+        )
+        if task and task.status != "finished":
+            self.board.finish_task(task.task_id, "Interrupted; effects require reconciliation.", reason)
+        intent = self.board.get_intent(checkpoint.intent_id)
+        if intent and intent.status == IntentStatus.RUNNING:
+            self.board.update_intent(
+                intent.intent_id, status=IntentStatus.FAILED, failure_reason=reason
+            )
+        checkpoint.slices.append(ExperimentSlice(
+            task_id=str(task_id),
+            execution_status="outcome_unknown" if unknown else execution,
+            stop_reason=reason,
+            hypothesis_status="inconclusive" if rows else "untested",
+            tool_calls=len(rows),
+            action_ids=[row["action_id"] for row in rows][-80:],
+            artifact_refs=[
+                ref for row in rows for ref in self.board.artifact_ids_for_action(row["action_id"])
+            ][-80:],
+        ))
+        checkpoint.active_task_id = None
+        checkpoint.continuation_eligible = False
+        checkpoint.continuation_reason = "interrupted task; reconcile effects before a new experiment"
+        self.board.save_experiment(checkpoint)
+
+    def _continuation_limits(self, checkpoint: ExperimentCheckpoint) -> tuple[int, int, str]:
+        from ..opportunities import build_opportunities
+
+        run = self.board.get_run(self.run_id)
+        opportunities = build_opportunities(
+            run, self.board.list_facts(self.run_id, limit=400),
+            self.deps.catalog.specs(), self.board.list_experiments(self.run_id),
+        )
+        return decision_control.continuation_limits(
+            checkpoint, self.deps.config, self.board.budget_state(self.run_id),
+            original_wall_seconds=run.budget.max_wall_seconds,
+            original_tool_calls=run.budget.max_tool_calls,
+            unexplored_opportunities=any(
+                item.status == "available" and item.opportunity_id != checkpoint.opportunity_id
+                for item in opportunities
+            ),
+            model_seconds=self.board.model_latency_estimate(
+                self.run_id, self.deps.config.model_latency_fallback_seconds
+            ),
+        )
+
+    def _has_new_experiment_condition(self, decision: TaskDecision) -> bool:
+        if not self.deps.config.decision_control_enabled:
+            return False
+        if decision.resume_intent_id:
+            # The actual continuation contract is checked before dispatch.
+            return True
+        if not decision.opportunity_id and decision.experiment_dimension in {"baseline", "other"}:
+            return False
+        for intent in self.board.list_intents(self.run_id, limit=400):
+            if (intent.direction != decision.direction
+                    or set(intent.from_fact_ids) != set(decision.from_fact_ids)):
+                continue
+            experiment = self.board.get_experiment(intent.intent_id)
+            if experiment and (
+                experiment.opportunity_id == decision.opportunity_id
+                and experiment.dimension == decision.experiment_dimension
+            ):
+                return False
+        # New conditions get a bounded chance; they do not reset the global
+        # information counter or imply that an observation was novel.
+        return True
+
+    def _hydrate_continuation(self, decision: TaskDecision, run: Run) -> TaskDecision:
+        """Resolve omitted immutable fields from the ledger, not model memory."""
+        checkpoint = self.board.get_experiment(str(decision.resume_intent_id))
+        original = self.board.get_intent(str(decision.resume_intent_id))
+        if (checkpoint is None or original is None
+                or checkpoint.run_id != self.run_id or original.run_id != self.run_id
+                or checkpoint.instance_id != run.instance_id):
+            return decision  # The normal rejection path explains the invalid ID.
+        values = {
+            "hypothesis": original.hypothesis, "objective": original.objective,
+            "expected_observation": original.expected_observation,
+            "from_fact_ids": original.from_fact_ids, "direction": original.direction,
+            "expected_fact_kind": original.expected_fact_kind,
+            "opportunity_id": checkpoint.opportunity_id,
+            "experiment_dimension": checkpoint.dimension,
+            "allowed_capabilities": checkpoint.allowed_capabilities,
+        }
+        return decision.model_copy(update={
+            key: value for key, value in values.items() if key not in decision.model_fields_set
+        })
+
+    def _try_control_recovery(
+        self, trigger: str, stagnation: dict[str, Any], evidence_signatures: set[str],
+    ) -> bool:
+        run = self.board.get_run(self.run_id)
+        state = dict(run.metadata.get("decision_control", {}))
+        count = int(state.get("recoveries", 0))
+        if not decision_control.can_recover(
+            self.deps.config, count, self.board.budget_state(self.run_id)
+        ):
+            return False
+        state.update(
+            recoveries=count + 1, trigger=trigger,
+            instruction=(
+                "The preceding behavior is locally stalled. Choose a distinguishing "
+                "experiment, an eligible continuation or another available opportunity. "
+                "Repeated observations and execution errors do not refute a direction."
+            ),
+        )
+        self.board.update_run_metadata(self.run_id, decision_control=state)
+        self.board.append_event(self.run_id, "decision_control_recovery", state)
+        stagnation.update(
+            no_progress=0, hypothesis_hash=None, hypothesis_count=0,
+            rejections=0, inspect_no_new=0,
+        )
+        self._persist_stagnation(stagnation, evidence_signatures)
+        return True
 
     def _persist_stagnation(self, stagnation: dict[str, Any],
                             evidence_signatures: set[str]) -> None:

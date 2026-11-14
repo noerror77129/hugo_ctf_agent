@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pytest
+from types import SimpleNamespace
 
 from ctf_agent.bootstrap import build_catalog
 from ctf_agent.contracts import (
@@ -20,7 +21,7 @@ from ctf_agent.core.runner import _direction_is_stalled
 from ctf_agent.errors import ModelFormatError
 from ctf_agent.executor.executor import LlmExecutor
 from ctf_agent.models.fake import ScriptedModelGateway
-from helpers import make_run
+from helpers import make_agent, make_run
 
 
 def _finish():
@@ -144,6 +145,8 @@ def test_prompts_include_static_fallback_rule():
 
 def test_direction_stall_helper():
     state = {"auth": {"budget_exhausted_streak": 2}}
+    assert not _direction_is_stalled(state, "auth", 2)
+    state["auth"]["no_information_streak"] = 2
     assert _direction_is_stalled(state, "auth", 2)
     assert not _direction_is_stalled(state, "recon", 2)
     assert not _direction_is_stalled(state, "auth", 0)
@@ -481,6 +484,7 @@ def test_inspect_new_byte_ranges_count_as_new_information(board):
         max_bytes=4096,
     )
     runner = Runner.__new__(Runner)
+    runner.deps = SimpleNamespace(config=make_agent())
     runner.board = board
     runner.run_id = run.run_id
     stagnation: dict = {}
@@ -502,3 +506,131 @@ def test_inspect_new_byte_ranges_count_as_new_information(board):
     assert stagnation["inspect_no_new"] == 0
     runner._handle_inspect(second, stagnation)
     assert stagnation["inspect_no_new"] == 1
+
+
+def test_executor_batches_independent_tool_calls(board):
+    run = make_run(board)
+    decision = TaskDecision(
+        kind="act",
+        hypothesis="batch",
+        objective="run independent reads in one turn",
+        expected_observation="two results",
+        allowed_capabilities=["fixture.replay"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=3,
+        max_seconds=60,
+    )
+    task = board.create_task(run, decision, "task-batch")
+    script = ScriptedModelGateway()
+    script.add(
+        "executor",
+        {
+            "kind": "tool_calls",
+            "calls": [
+                {
+                    "tool_id": "fixture.replay",
+                    "arguments": {"fixture_id": "a"},
+                    "rationale": "first",
+                },
+                {
+                    "tool_id": "fixture.replay",
+                    "arguments": {"fixture_id": "b"},
+                    "rationale": "second",
+                },
+            ],
+        },
+    )
+    script.add("executor", {"kind": "done", "summary": "batched", "claims": []})
+    sink = _ExecSink()
+    outcome = LlmExecutor(script, build_catalog(profile="test")).run_task(
+        task, decision, sink, sink.budget_state()
+    )
+    assert outcome.tool_calls == 2
+    assert sink.calls == 2
+    assert outcome.stop_reason == "objective_met"
+
+
+def test_executor_conversation_is_append_only_with_stable_prefix(board):
+    """Turn N's messages extend turn N-1's; nothing is re-rendered.
+
+    This is the invariant the per-action token price depends on (decisions
+    doc #38): a stable prefix lets provider context caching amortize the
+    system prompt + brief, and each tool result arrives as one incremental
+    message instead of a rebuilt history JSON.
+    """
+    run = make_run(board)
+    payload = _act("prefix")
+    payload["allowed_capabilities"] = ["wordlist.read"]
+    payload["max_tool_calls"] = 3
+    payload["target_scope_ref"] = run.scope.scope_id
+    decision = TaskDecision.model_validate(payload)
+    task = board.create_task(run, decision, "task-prefix")
+    script = ScriptedModelGateway()
+    script.add(
+        "executor",
+        '{"kind":"tool_call","tool_id":"wordlist.read","arguments":{"name":"paths","limit":5}}',
+    )
+    script.add(
+        "executor",
+        '{"kind":"tool_call","tool_id":"wordlist.read","arguments":{"name":"paths","limit":10}}',
+    )
+    script.add("executor", '{"kind":"done","summary":"finished"}')
+    class _ExecSink(_Sink):
+        def execute(self, task, call, spec):
+            result = ToolResult(
+                action_id=call.action_id,
+                tool_id=call.tool_id,
+                tool_version=spec.version,
+                status=ToolResultStatus.OK,
+                preview="wordlist preview",
+                artifact_refs=[],
+                metadata={"results": []},
+                raw_complete=True,
+            )
+            assessment = Assessment(
+                observation_source=ObservationSource.LOCAL_DERIVATION,
+                strength=ClaimStrength.WEAK,
+                failure_class="none",
+                raw_complete=True,
+                target_status=None,
+            )
+            return ObservationOutcome(
+                action_id=call.action_id,
+                result=result,
+                assessment=assessment,
+            )
+
+    snapshots: list[list[dict]] = []
+
+    class _RecordingGateway(ScriptedModelGateway):
+        def complete(self, **kwargs):
+            snapshots.append([dict(m) for m in kwargs["messages"]])
+            return super().complete(**kwargs)
+
+    gateway = _RecordingGateway()
+    for item in script.queue:
+        gateway.queue.append(item)
+    executor = LlmExecutor(gateway, build_catalog(profile="test"))
+    outcome = executor.run_task(
+        task, task.decision, _ExecSink(), _ExecSink().budget_state()
+    )
+    assert outcome.stop_reason == "objective_met"
+    assert len(snapshots) == 3
+    first = snapshots[0]
+    second = snapshots[1]
+    third = snapshots[2]
+    # Stable prefix: every later call is a strict extension of the first.
+    assert second[: len(first)] == first
+    assert third[: len(second)] == second
+    # The system prompt and brief are sent exactly once and never re-rendered.
+    assert first[0]["role"] == "system"
+    assert "可用工具 schema" in first[0]["content"]
+    assert first[1]["role"] == "user"
+    assert "任务 objective" in first[1]["content"]
+    system_count = sum(
+        1 for m in third if m["role"] == "system"
+    )
+    assert system_count == 1
+    # Each tool result is one compact incremental user message.
+    assert second[-1]["role"] == "user"
+    assert '"kind":"tool_result"' in second[-1]["content"]

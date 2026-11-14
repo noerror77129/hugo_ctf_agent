@@ -6,7 +6,7 @@
   "tool_profile": "production",
   "strict_contracts": true,
   "enable_local_command": false,
-  "enable_local_python": false,
+  "enable_local_python": true,
   "local_command_allowlist": [
     "python3",
     "file",

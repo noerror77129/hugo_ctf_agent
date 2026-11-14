@@ -134,6 +134,15 @@ def _status_payload(board: Blackboard, run_id: str) -> dict[str, Any]:
     claims = board.list_claims(run_id, limit=1000)
     submissions = board.list_submissions(run_id)
     actions = board.list_actions(run_id)
+    # North-star economics (decisions.md #38): token cost per executed
+    # action.  Reported first-class so every future change is judged by
+    # whether iteration got cheaper, not by whether a component test went
+    # green.
+    usage_rows = board.list_usage(run_id) if hasattr(board, "list_usage") else []
+    model_tokens = sum(
+        int(row.get("total_tokens") or 0) for row in usage_rows
+    )
+    model_calls = len(usage_rows)
     return {
         "run_id": run.run_id,
         "challenge_id": run.challenge_id,
@@ -149,6 +158,14 @@ def _status_payload(board: Blackboard, run_id: str) -> dict[str, Any]:
             "baseline_correct_flag_count": run.baseline_correct_flag_count,
             "new_flags_this_run": max(
                 0, run.official_correct_flag_count - run.baseline_correct_flag_count
+            ),
+        },
+        "economics": {
+            "actions": len(actions),
+            "model_calls": model_calls,
+            "model_tokens": model_tokens,
+            "tokens_per_action": (
+                round(model_tokens / len(actions), 1) if actions else None
             ),
         },
         "budget": budget.model_dump(mode="json"),

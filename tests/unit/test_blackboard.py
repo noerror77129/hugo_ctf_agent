@@ -343,11 +343,15 @@ def test_working_state_direction_state(board: Blackboard):
     add_task("task-dir-1", "auth", "budget_exhausted")
     add_task("task-dir-2", "auth", "budget_exhausted")
     add_task("task-dir-3", "recon", "objective_met")
+    add_task("task-dir-4", "analysis", "model_format_error")
 
     state = board.working_state(run.run_id)
     assert state["direction_state"]["auth"]["budget_exhausted_streak"] == 2
+    assert state["direction_state"]["auth"]["no_information_streak"] == 0
+    assert state["direction_state"]["analysis"]["format_error_streak"] == 1
+    assert state["direction_state"]["analysis"]["no_information_streak"] == 0
     assert state["direction_state"]["recon"]["budget_exhausted_streak"] == 0
-    assert state["last_task"]["direction"] == "recon"
+    assert state["last_task"]["direction"] == "analysis"
 
 
 def test_working_state_detects_static_fallbacks(board: Blackboard):
@@ -416,7 +420,7 @@ def test_working_state_detects_static_fallbacks(board: Blackboard):
         "http://target.test/login",
         "http://target.test/register",
     }
-    assert any("static fallback" in hint for hint in state["next_candidates"])
+    assert any("semantics remain unknown" in hint for hint in state["next_candidates"])
     # User-Agent is not a credential, and a static 200 URL is not a success.
     assert state["working_credentials"] == []
     assert state["session"]["last_success"]["url"] == "http://target.test/unique"

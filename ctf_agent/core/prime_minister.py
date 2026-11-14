@@ -10,7 +10,7 @@ from ..contracts import Run, Snapshot, TaskDecision
 from ..errors import ModelFormatError
 from ..jsonutil import parse_json_object
 from ..redaction import redact_text, truncate_for_prompt
-from ..prompts import PM_SYSTEM, pm_user_prompt
+from ..prompts import DECISION_CONTROL_SYSTEM, PM_SYSTEM, pm_user_prompt
 
 
 class PrimeMinister:
@@ -20,7 +20,9 @@ class PrimeMinister:
     def decide(self, snapshot: Snapshot, run: Run,
                capabilities: list[dict[str, Any]]) -> TaskDecision:
         messages = [
-            {"role": "system", "content": PM_SYSTEM},
+            {"role": "system", "content": PM_SYSTEM + (
+                DECISION_CONTROL_SYSTEM if "opportunities" in snapshot.working_state else ""
+            )},
             {"role": "user", "content": pm_user_prompt(snapshot, run)},
         ]
         cost_budget_active = run.budget.max_model_cost is not None

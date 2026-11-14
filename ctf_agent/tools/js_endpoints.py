@@ -34,6 +34,8 @@ class JsEndpointTool(BaseTool):
         super().__init__(
             ToolSpec(
                 tool_id="js.extract_endpoints",
+                planning={"purpose": "surface-extraction", "consumes": ["endpoint", "loot"],
+                          "produces": "endpoint", "requires_artifact": True},
                 version="1",
                 description="从 HTML/JS artifact 中确定性提取 fetch/axios/href/form action/src 端点，供后续 probe/request 使用",
                 input_schema={

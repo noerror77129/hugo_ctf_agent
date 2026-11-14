@@ -180,6 +180,21 @@ class ModelRouter:
             return "cost_unknown"
         return None
 
+    def context_chars_for(self, role: str) -> int | None:
+        """Context window (in characters) of the role chain's primary model.
+
+        Used for dynamic history sizing: the executor keeps more carried
+        context when the primary model has room for it and falls back to a
+        small default when the gateway cannot answer (e.g. offline scripts).
+        """
+        role_config = self.models.roles.get(role)
+        if role_config is None or not role_config.chain:
+            return None
+        spec = self.models.models.get(role_config.chain[0])
+        if spec is None or spec.context_window <= 0:
+            return None
+        return spec.context_window
+
     def _keys(self, alias: str) -> list[str]:
         spec = self.models.models[alias]
         values = []

@@ -170,6 +170,7 @@ class SideEffectClass(str, Enum):
 class ScopeCheck(str, Enum):
     HTTP_URL = "http_url"
     TCP = "tcp"
+    TCP_PORTS = "tcp_ports"
     ARTIFACT_REF = "artifact_ref"
     ANALYSIS_ARTIFACTS = "analysis_artifacts"
     COMMAND_ARGV = "command_argv"
@@ -376,6 +377,14 @@ class TaskDecision(_Base):
     expected_fact_kind: FactKind | None = None
     timebox_seconds: int | None = None
     doc: str | None = Field(default=None, max_length=3000)
+    # Experimental decision control. These describe an experiment, never a
+    # target-specific recipe. Continuations are validated against the ledger.
+    opportunity_id: str | None = Field(default=None, min_length=1, max_length=100)
+    experiment_dimension: Literal[
+        "baseline", "input-location", "encoding", "type", "cardinality",
+        "session-state", "protocol", "coverage", "verification", "other",
+    ] = "baseline"
+    resume_intent_id: str | None = Field(default=None, min_length=1, max_length=100)
 
     # inspect
     artifact_refs: list[str] = Field(default_factory=list)
@@ -396,21 +405,20 @@ class TaskDecision(_Base):
     @model_validator(mode="after")
     def _conditional_fields(self) -> "TaskDecision":
         if self.kind == DecisionKind.ACT:
+            required = (
+                ("target_scope_ref", "max_tool_calls", "max_seconds")
+                if self.resume_intent_id
+                else ("hypothesis", "objective", "expected_observation",
+                      "target_scope_ref", "max_tool_calls", "max_seconds")
+            )
             missing = [
                 name
-                for name in (
-                    "hypothesis",
-                    "objective",
-                    "expected_observation",
-                    "target_scope_ref",
-                    "max_tool_calls",
-                    "max_seconds",
-                )
+                for name in required
                 if getattr(self, name) in (None, "")
             ]
             if missing:
                 raise ValueError(f"act decision missing: {', '.join(missing)}")
-            if not self.allowed_capabilities:
+            if not self.allowed_capabilities and not self.resume_intent_id:
                 raise ValueError("act decision requires allowed_capabilities")
             if int(self.max_tool_calls or 0) <= 0 or int(self.max_seconds or 0) <= 0:
                 raise ValueError("act decision limits must be positive")
@@ -445,6 +453,9 @@ class TaskDecision(_Base):
                 "expected_fact_kind",
                 "timebox_seconds",
                 "doc",
+                "opportunity_id",
+                "experiment_dimension",
+                "resume_intent_id",
                 "reason",
                 "proposed_outcome",
                 "evidence_refs",
@@ -468,6 +479,9 @@ class TaskDecision(_Base):
                 "expected_fact_kind",
                 "timebox_seconds",
                 "doc",
+                "opportunity_id",
+                "experiment_dimension",
+                "resume_intent_id",
                 "artifact_refs",
                 "offset_bytes",
                 "limit_bytes",
@@ -508,12 +522,93 @@ class TaskOutcome(_Base):
     accepted_new_flags: int = 0
     tool_calls: int = 0
     model_format_error: bool = False
+    # Executor's proposed verdict for the experiment hypothesis.  Always a
+    # proposal: the runner records it verbatim on the slice and never lets it
+    # create target facts; "blocked/budget" outcomes leave it None because
+    # execution failure carries no hypothesis evidence.
+    hypothesis_status: (
+        Literal[
+            "supported",
+            "not_supported_under_tested_conditions",
+            "inconclusive",
+            "untested",
+        ]
+        | None
+    ) = None
     # Model-declared typed facts.  They stay unverified until the verifier
     # accepts their evidence; deterministic tool ingestion does not use this.
     fact_drafts: list[dict[str, Any]] = Field(default_factory=list)
     deviations: list[dict[str, Any]] = Field(default_factory=list)
     branch_notes: list[BranchNote] = Field(default_factory=list, max_length=10)
     invalid_branch_notes: int = Field(default=0, ge=0)
+
+
+class ExperimentSlice(_Base):
+    """Code-derived execution result; acceptance is not a hypothesis verdict."""
+
+    task_id: str
+    execution_status: Literal[
+        "completed", "time_slice_exhausted", "model_format_error",
+        "tool_error", "model_error", "platform_error", "outcome_unknown", "interrupted",
+    ]
+    stop_reason: str
+    acceptance_met: bool = False
+    # Verdict vocabulary (finalized plan §4): a hypothesis is never "refuted"
+    # by budget exhaustion or execution failure; those live in execution_status.
+    hypothesis_status: Literal[
+        "supported",
+        "not_supported_under_tested_conditions",
+        "inconclusive",
+        "untested",
+    ] = "inconclusive"
+    tool_calls: int = Field(default=0, ge=0)
+    elapsed_seconds: float = Field(default=0, ge=0, allow_inf_nan=False)
+    information_gain: int = Field(default=0, ge=0)
+    action_ids: list[str] = Field(default_factory=list, max_length=80)
+    artifact_refs: list[str] = Field(default_factory=list, max_length=80)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ExperimentCheckpoint(_Base):
+    intent_id: str
+    run_id: str
+    instance_id: str
+    opportunity_id: str | None = None
+    dimension: str = Field(default="baseline", min_length=1, max_length=80)
+    allowed_capabilities: list[str] = Field(default_factory=list)
+    active_task_id: str | None = None
+    # A planner's question is a proposal, not a target fact.
+    pending_question: str = Field(default="", max_length=2000)
+    slices: list[ExperimentSlice] = Field(default_factory=list, max_length=20)
+    continuation_eligible: bool = False
+    continuation_reason: str = ""
+
+
+class CapabilityPlanning(_Base):
+    """Declarative plugin metadata; does not grant execution authority."""
+
+    purpose: str = Field(min_length=1, max_length=80)
+    consumes: list[FactKind] = Field(min_length=1)
+    produces: FactKind
+    requires_verified: bool = True
+    requires_raw_tcp: bool = False
+    requires_artifact: bool = False
+    accepts_negative_endpoints: bool = False
+    estimated_calls: int = Field(default=1, ge=1, le=40)
+
+
+class Opportunity(_Base):
+    opportunity_id: str
+    from_fact_ids: list[str]
+    purpose: str
+    expected_fact_kind: FactKind
+    capability_ids: list[str]
+    status: Literal["available", "attempted", "completed", "blocked"] = "available"
+    reason: str
+    attempts: int = 0
+    estimated_calls: int = 1
+    evidence_refs: list[str] = Field(default_factory=list)
+    source: dict[str, Any] = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -554,6 +649,7 @@ class ToolSpec(_Base):
     requires_authorization: bool = True
     sandbox_profile: str = "network-scoped"
     contract_test_ref: str
+    planning: CapabilityPlanning | None = None
 
     @field_validator("tool_id")
     @classmethod

@@ -99,6 +99,10 @@ class LocalAnalysisTool(BaseTool):
     def __init__(self):
         super().__init__(ToolSpec(
             tool_id='local.analysis', version='1',
+            planning={'purpose': 'local-data-analysis',
+                      'consumes': ['loot', 'session', 'credential'],
+                      'produces': 'loot', 'requires_verified': False,
+                      'requires_artifact': True},
             description='受限离线 base64url/HMAC/JWT 对称签名及 Flask 默认 session 验证、签名和候选匹配；不访问目标',
             input_schema={'type': 'object', 'additionalProperties': False,
                 'properties': {

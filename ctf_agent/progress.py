@@ -8,6 +8,7 @@ execution sink can share one definition.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
@@ -15,6 +16,98 @@ from .jsonutil import canonical_json, sha256_hex
 
 # An ``action`` is ``(tool_id, arguments, result)`` where result is a plain
 # dict (``ToolResult.model_dump(mode="json")``).
+
+# Payload-grammar tiers.  When a target collapses whole payload classes into
+# one error page (the classic "same 500 for every login attempt"), tier 1-4
+# payloads are still *different attack dimensions* even though the response
+# fingerprint is identical: `' OR 1=1--` (multi-row) and `' OR 1=1 LIMIT 1--`
+# (single-row) can differ between crash and success while sharing one error
+# body.  The family key therefore carries the tier, so the circuit breaker
+# locks per tier and escalating the grammar always remains a fresh dimension
+# instead of being counted as "same family, same result" churn.
+TIER_NAMES = (
+    "baseline",
+    "quote_break",
+    "sql_tautology",
+    "sql_comment",
+    "row_convergence",
+    "stacked_union",
+    "template_marker",
+    "command_marker",
+    "path_traversal",
+)
+
+_TAUTOLOGY = re.compile(r"\bor\s+1\s*=\s*1\b|\bor\s+'[^']*'\s*=\s*'|\|\|\s*1\s*=\s*1", re.I)
+_COMMENT = re.compile(r"--|/\*|(^|\s)#")
+_ROW_CONVERGENCE = re.compile(
+    r"\blimit\s+1\b|\blimit\s+0\s*,\s*1\b|\btop\s+1\b|\brownum\b|\bfetch\s+first\b", re.I
+)
+_STACKED_UNION = re.compile(
+    r"\bunion\s+(all\s+)?select\b|;\s*(select|insert|update|delete|drop|exec)\b|\bxp_\w+", re.I
+)
+
+
+def _value_tier(value: str) -> int:
+    lowered = value.lower()
+    tier = 0
+    if "'" in value or '"' in value or "\\" in value:
+        tier = max(tier, 1)
+    if _TAUTOLOGY.search(value):
+        tier = max(tier, 2)
+    if _COMMENT.search(lowered):
+        tier = max(tier, 3)
+    if _ROW_CONVERGENCE.search(value):
+        tier = max(tier, 4)
+    if _STACKED_UNION.search(value):
+        tier = max(tier, 5)
+    if "{{" in value or "}}" in value or "${" in value or "<%" in value:
+        tier = max(tier, 6)
+    if "$(" in value or "`" in value:
+        tier = max(tier, 7)
+    if "../" in value or "..\\" in value:
+        tier = max(tier, 8)
+    return tier
+
+
+def _walk_values(node: Any, out: list[str]) -> None:
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, (int, float)) and not isinstance(node, bool):
+        out.append(str(node))
+    elif isinstance(node, dict):
+        for item in node.values():
+            _walk_values(item, out)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _walk_values(item, out)
+
+
+def payload_tier(arguments: Any) -> int:
+    """Highest injection-grammar tier carried by the request's input values.
+
+    Looks at params/json/multipart values, the raw body string and the URL
+    query string.  A request with no payload markers is tier 0 (baseline).
+    """
+    args = arguments if isinstance(arguments, dict) else {}
+    values: list[str] = []
+    for key in ("params", "json", "multipart"):
+        _walk_values(args.get(key), values)
+    data = args.get("data")
+    if isinstance(data, str):
+        values.append(data)
+    else:
+        _walk_values(data, values)
+    url = str(args.get("url") or args.get("base_url") or "")
+    if url:
+        query = urlsplit(url).query
+        if query:
+            values.append(query)
+    return max((_value_tier(value) for value in values), default=0)
+
+
+def payload_tier_name(arguments: Any) -> str:
+    return TIER_NAMES[payload_tier(arguments)]
+
 
 
 def request_endpoint(url: str) -> str:
@@ -35,22 +128,28 @@ def request_endpoint(url: str) -> str:
 
 
 def request_family(tool_id: str, arguments: Any) -> str:
-    """Coarse action family: tool + method + endpoint.
+    """Coarse action family: tool + method + endpoint + payload tier.
 
     Changing a query value, body field or payload encoding stays in the same
     family -- that is exactly the "different input, same dimension" churn a
-    circuit breaker should stop.  Switching endpoint or method changes family.
+    circuit breaker should stop.  Switching endpoint or method changes family,
+    and so does escalating the injection-grammar tier (see :data:`TIER_NAMES`):
+    the breaker locks per tier, so "one more variant of the same shape" is
+    stopped while "add a comment / add row convergence" stays a live dimension.
     """
     args = arguments if isinstance(arguments, dict) else {}
     tool = str(tool_id or "")
     method = str(args.get("method") or "GET").upper()
     if tool in {"http.request", "http.download", "http.probe_paths"}:
         url = args.get("url") or args.get("base_url") or ""
-        return f"{tool}|{method}|{request_endpoint(str(url))}"
+        tier = payload_tier_name(args)
+        return f"{tool}|{method}|{request_endpoint(str(url))}|{tier}"
     if tool == "artifact.read":
         return f"{tool}|{args.get('artifact_id') or ''}"
     if tool in {"tcp.exchange", "redis.command"}:
         return f"{tool}|{args.get('host') or ''}:{args.get('port') or ''}"
+    if tool == "tcp.port_scan":
+        return f"{tool}|{args.get('host') or ''}"
     return tool
 
 
@@ -70,6 +169,7 @@ def result_fingerprint(tool_id: str, result: Any) -> str:
                     "status": metadata.get("status_code"),
                     "body": metadata.get("body_sha256"),
                     "error": error,
+                    "response_effects": response_effects(metadata),
                 }
             )
         )[:16]
@@ -108,6 +208,13 @@ def result_fingerprint(tool_id: str, result: Any) -> str:
                 }
             )
         )[:16]
+    if tool == "tcp.port_scan":
+        items = sorted(
+            (int(item["port"]), str(item.get("state") or ""))
+            for item in metadata.get("results") or []
+            if isinstance(item, dict) and item.get("port") is not None
+        )
+        return sha256_hex(canonical_json(items))[:16]
     return sha256_hex(
         canonical_json(
             {
@@ -117,6 +224,71 @@ def result_fingerprint(tool_id: str, result: Any) -> str:
             }
         )
     )[:16]
+
+
+def response_effects(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Use target response headers, never the merged request/response cookie jar."""
+    headers = metadata.get("response_headers") or {}
+    if not isinstance(headers, dict):
+        return {}
+    return {
+        str(key).lower(): value
+        for key, value in headers.items()
+        if str(key).lower() in {"location", "set-cookie", "www-authenticate", "allow"}
+    }
+
+
+def information_signature(tool_id: str, result: Any) -> str | None:
+    """A budget signal separate from raw evidence identity and input coverage.
+
+    Identical error bodies at new paths do not replenish an experiment budget.
+    New response-side effects are observations, not proof of authentication.
+    Rotating cookie values alone do not create unlimited information gain.
+    """
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        return None
+    metadata = result.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        return None
+    if tool_id == "http.request":
+        if not metadata.get("body_sha256") or not result.get("raw_complete", True):
+            return None
+        effects = response_effects(metadata)
+        if "set-cookie" in effects:
+            cookies = effects["set-cookie"]
+            cookies = cookies if isinstance(cookies, list) else [cookies]
+            effects["set-cookie"] = sorted({
+                str(value).split("=", 1)[0].strip() for value in cookies
+            })
+        return "info|http|" + sha256_hex(canonical_json({
+            "status": metadata.get("status_code"),
+            "body": metadata.get("body_sha256"),
+            "effects": effects,
+            "origin": urlsplit(str(metadata.get("final_url") or metadata.get("url") or "")).netloc,
+        }))[:20]
+    if tool_id == "http.probe_paths":
+        # A batch of negative paths increases coverage, not actionable surface.
+        hits = sorted({
+            str(item.get("url") or item.get("path"))
+            for item in metadata.get("results", [])
+            if isinstance(item, dict) and isinstance(item.get("status"), int)
+            and item["status"] not in {404, 410} and not item.get("error")
+        })
+        return "info|surface|" + sha256_hex(canonical_json(hits))[:20] if hits else None
+    if tool_id == "tcp.port_scan":
+        hits = sorted({
+            int(item["port"]) for item in metadata.get("results", [])
+            if isinstance(item, dict) and item.get("port") is not None
+            and item.get("state") == "open"
+        })
+        return "info|ports|" + sha256_hex(canonical_json({
+            "host": metadata.get("host"), "open": hits,
+        }))[:20] if hits else None
+    if tool_id in {"http.download", "tcp.exchange", "redis.command"}:
+        return f"info|{tool_id}|{result_fingerprint(tool_id, result)}"
+    # Reading, local computation and a new model description do not create
+    # target information. Their useful outputs remain available as artifacts.
+    return None
 
 
 def observation_signature(tool_id: str, arguments: Any, result: Any) -> str | None:
@@ -137,7 +309,8 @@ def observation_signature(tool_id: str, arguments: Any, result: Any) -> str | No
         body = metadata.get("body_sha256")
         if not body:
             return None
-        return f"obs|{family}|{metadata.get('status_code')}|{body}"
+        effects = sha256_hex(canonical_json(response_effects(metadata)))[:12]
+        return f"obs|{family}|{metadata.get('status_code')}|{body}|{effects}"
     if tool == "http.probe_paths":
         items = []
         for item in metadata.get("results") or []:
@@ -167,6 +340,18 @@ def observation_signature(tool_id: str, arguments: Any, result: Any) -> str | No
         if not digest:
             return None
         return f"obs|download|{digest}"
+    if tool == "tcp.port_scan":
+        host = str(
+            (arguments if isinstance(arguments, dict) else {}).get("host") or ""
+        ).strip().lower()
+        open_ports = sorted(
+            int(item["port"])
+            for item in metadata.get("results") or []
+            if isinstance(item, dict) and item.get("state") == "open"
+        )
+        if not host:
+            return None
+        return f"obs|scan|{host}|{sha256_hex(canonical_json(open_ports))[:16]}"
     return None
 
 
@@ -253,6 +438,8 @@ def static_fallback_groups(
                 "urls": group["urls"][:8],
                 "variants": variants,
                 "count": variants,
+                "interpretation": "response_equivalence_only",
+                "hypothesis_status": "inconclusive",
             }
         )
     result.sort(key=lambda item: (-item["variants"], str(item["endpoint"])))
@@ -329,3 +516,156 @@ def family_locked(
     if repeats < threshold:
         return None
     return {"family": family, "repeats": repeats, "fingerprint": fingerprint}
+
+
+# Application-layer silence is not direction evidence.  A target can keep
+# accepting TCP while the service behind it is stalled, or a reused benchmark
+# instance can degrade after many long sessions.  These helpers separate
+# "the target did not answer now" from "the tested hypothesis is false".
+
+_UNRESPONSIVE_CODES = {"timeout", "read_timeout", "connect_timeout"}
+
+
+def _http_url_observation(
+    arguments: Any, result: Any
+) -> tuple[str, str, bool, bool, str]:
+    """Return (host, label, unresponsive, responded, error) for one HTTP action."""
+    args = arguments if isinstance(arguments, dict) else {}
+    payload = result if isinstance(result, dict) else {}
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    url = str(args.get("url") or args.get("base_url") or metadata.get("final_url") or "")
+    host = str(urlsplit(url).hostname or "").lower()
+    if not host:
+        return "", "", False, False, ""
+    label = request_endpoint(url)
+    error = str(payload.get("error_code") or "")
+    unresponsive = payload.get("status") == "timeout" or error in _UNRESPONSIVE_CODES
+    responded = payload.get("status") == "ok" and bool(
+        metadata.get("status_code") is not None
+        or metadata.get("body_sha256")
+        or metadata.get("bytes_read")
+        or metadata.get("sha256")
+    )
+    return host, label, unresponsive, responded, error
+
+
+def unresponsive_hosts(
+    actions: Iterable[tuple[str, Any, Any]],
+    *,
+    max_actions: int = 60,
+    min_targets: int = 3,
+) -> dict[str, dict[str, Any]]:
+    """Per-host application-layer silence ledger.
+
+    A multi-step exploit often ends with repeated timeouts or zero-byte reads
+    on several endpoints and ports of the same host.  That pattern is also
+    what a degraded/stalled instance looks like, so it must not be recorded as
+    evidence that the *direction* is dead.  This ledger keeps the last outcome
+    per target (so a later successful response clears it) and marks a host as
+    ``degraded`` when at least ``min_targets`` distinct targets are silent and
+    either two tool families (HTTP/TCP) are affected or the count is one above
+    the minimum.  The caller decides how to surface it; the signal itself is
+    target-agnostic and contains no challenge-specific knowledge.
+    """
+    recent = list(actions)[-max_actions:] if max_actions > 0 else list(actions)
+    latest: dict[str, dict[str, Any]] = {}
+
+    def note(key: str, host: str, family: str, label: str, silent: bool,
+             responded: bool, error: str) -> None:
+        if not key or not host:
+            return
+        entry = latest.setdefault(
+            key,
+            {"host": host, "family": family, "target": label,
+             "unresponsive": False, "error": ""},
+        )
+        if responded:
+            entry["unresponsive"] = False
+            entry["error"] = ""
+        elif silent:
+            entry["unresponsive"] = True
+            entry["error"] = error
+
+    for tool_id, arguments, result in recent:
+        tool = str(tool_id or "")
+        payload = result if isinstance(result, dict) else {}
+        metadata = payload.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+
+        if tool in {"http.request", "http.download"}:
+            host, label, silent, responded, error = _http_url_observation(
+                arguments, payload
+            )
+            note(f"http|{label}", host, "http", label, silent, responded, error)
+
+        elif tool == "http.probe_paths":
+            args = arguments if isinstance(arguments, dict) else {}
+            base = str(args.get("base_url") or args.get("url") or "")
+            base_host = str(urlsplit(base).hostname or "").lower()
+            for item in metadata.get("results") or []:
+                if not isinstance(item, dict):
+                    continue
+                item_url = str(item.get("url") or "")
+                if not item_url and item.get("path"):
+                    item_url = base.rstrip("/") + "/" + str(item["path"]).lstrip("/")
+                if not item_url:
+                    continue
+                label = request_endpoint(item_url)
+                host = str(urlsplit(item_url).hostname or base_host).lower()
+                error = str(item.get("error") or "")
+                silent = "timeout" in error.lower()
+                responded = item.get("status") is not None and not error
+                note(f"http|{label}", host, "http", label, silent, responded, error)
+
+        elif tool in {"tcp.exchange", "redis.command"}:
+            args = arguments if isinstance(arguments, dict) else {}
+            host = str(metadata.get("host") or args.get("host") or "").lower()
+            port = metadata.get("port") or args.get("port")
+            if not host or port is None:
+                continue
+            label = f"{host}:{int(port)}"
+            error = str(payload.get("error_code") or "")
+            bytes_read = int(metadata.get("bytes_read") or 0)
+            silent = (
+                payload.get("status") == "timeout"
+                and error in _UNRESPONSIVE_CODES
+                and bytes_read == 0
+            )
+            responded = payload.get("status") == "ok"
+            note(f"tcp|{label}", host, "tcp", label, silent, responded, error)
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for entry in latest.values():
+        if not entry["unresponsive"]:
+            continue
+        bucket = grouped.setdefault(
+            entry["host"],
+            {"host": entry["host"], "targets": set(), "families": set(),
+             "errors": set()},
+        )
+        bucket["targets"].add(entry["target"])
+        bucket["families"].add(entry["family"])
+        if entry["error"]:
+            bucket["errors"].add(entry["error"])
+
+    result: dict[str, dict[str, Any]] = {}
+    for host, bucket in grouped.items():
+        targets = sorted(bucket["targets"])
+        families = sorted(bucket["families"])
+        count = len(targets)
+        result[host] = {
+            "host": host,
+            "count": count,
+            "targets": targets[:8],
+            "families": families,
+            "errors": sorted(bucket["errors"]),
+            # One endpoint retried five times is one target, not an instance
+            # signal; three targets across two families, or four targets of
+            # one family, is enough to ask for a health check first.
+            "degraded": count >= min_targets
+            and (len(families) >= 2 or count >= min_targets + 1),
+        }
+    return result

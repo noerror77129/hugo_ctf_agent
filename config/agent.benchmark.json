@@ -6,7 +6,7 @@
   "tool_profile": "production",
   "strict_contracts": true,
   "enable_local_command": false,
-  "enable_local_python": false,
+  "enable_local_python": true,
   "local_command_allowlist": [
     "python3",
     "file",
@@ -44,5 +44,6 @@
   "success_criteria": null,
   "cleanup_instances": true,
   "log_level": "INFO",
-  "log_file": null
+  "log_file": null,
+  "enable_workbench": true
 }

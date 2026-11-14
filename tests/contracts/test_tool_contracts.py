@@ -1044,6 +1044,71 @@ def test_tcp_exchange_connection_refused(board, run_fixture):
     assert result.artifact_refs == []
 
 
+def test_tcp_port_scan_classifies_open_and_closed(board, run_fixture, tcp_banner_target):
+    port = tcp_banner_target
+    closed_probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    closed_probe.bind(("127.0.0.1", 0))
+    closed_port = closed_probe.getsockname()[1]
+    closed_probe.close()
+    scope = run_fixture.scope.model_copy(
+        update={"allow_raw_tcp": True, "allowed_ports": [port, closed_port]}
+    )
+    tool = build_catalog(profile="production").get("tcp.port_scan")
+    result = tool.execute(
+        {
+            "host": "127.0.0.1",
+            "ports": [port, closed_port],
+            "connect_timeout_seconds": 1,
+        },
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    states = {item["port"]: item["state"] for item in result.metadata["results"]}
+    assert states[port] == "open"
+    assert states[closed_port] == "closed"
+    assert result.metadata["open_ports"] == [port]
+    assert result.raw_complete is True
+    raw = board.artifacts.read(
+        result.artifact_refs[0].artifact_id, run_id=run_fixture.run_id
+    )
+    assert b'"open_ports"' in raw
+
+
+def test_tcp_port_scan_requires_raw_tcp_authorization(board, run_fixture, tcp_banner_target):
+    port = tcp_banner_target
+    scope = run_fixture.scope.model_copy(
+        update={"allow_raw_tcp": False, "allowed_ports": [port]}
+    )
+    tool = build_catalog(profile="production").get("tcp.port_scan")
+    result = tool.execute(
+        {"host": "127.0.0.1", "ports": [port]},
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.TOOL_ERROR
+    assert result.error_code == "scope_rejected"
+
+
+def test_tcp_port_scan_preset_is_bounded(board, run_fixture, tcp_banner_target):
+    port = tcp_banner_target
+    from ctf_agent.ports import COMMON_TCP_PORTS, MAX_SCAN_PORTS
+
+    assert len(COMMON_TCP_PORTS) <= MAX_SCAN_PORTS
+    scope = run_fixture.scope.model_copy(
+        update={
+            "allow_raw_tcp": True,
+            "allowed_ports": sorted(set(COMMON_TCP_PORTS) | {port}),
+        }
+    )
+    tool = build_catalog(profile="production").get("tcp.port_scan")
+    result = tool.execute(
+        {"host": "127.0.0.1", "ports": [port], "ports_preset": "common"},
+        _context(board, run_fixture, scope=scope),
+    )
+    assert result.status == ToolResultStatus.OK
+    assert port in result.metadata["open_ports"]
+    assert result.metadata["scanned"] == len(set(COMMON_TCP_PORTS) | {port})
+
+
 def test_redis_command_zero_byte_timeout(board, run_fixture):
     def handler(conn):
         try:

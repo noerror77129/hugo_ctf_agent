@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 
@@ -57,6 +58,14 @@ def _first_object(text: str) -> str | None:
     return None
 
 
+# Observed provider shape typos (deepseek): "tool_calls" with the array
+# attached directly to the kind value instead of a "calls" property --
+# {"kind":"tool_calls":[...]} instead of {"kind":"tool_calls","calls":[...]}.
+_SHAPE_FIXES = [
+    (re.compile(r'("tool_calls")\s*:?\s*(\[)'), r'\1,"calls":\2'),
+]
+
+
 def parse_json_object(text: str) -> dict[str, Any]:
     """Parse a JSON object from model output, tolerating code fences/prose.
 
@@ -69,6 +78,20 @@ def parse_json_object(text: str) -> dict[str, Any]:
             return value
     except json.JSONDecodeError:
         pass
+
+    # Deterministic shape repairs for recurring provider typos, applied only
+    # after the strict parse failed.  Each entry is a (pattern, fix) pair
+    # documented with the observed producer; they never alter output that
+    # already parses.
+    for pattern, fix in _SHAPE_FIXES:
+        patched = pattern.sub(fix, candidate)
+        if patched != candidate:
+            try:
+                value = json.loads(patched)
+                if isinstance(value, dict):
+                    return value
+            except json.JSONDecodeError:
+                continue
 
     obj = _first_object(candidate)
     if obj is None:

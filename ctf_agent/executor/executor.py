@@ -17,18 +17,33 @@ from ..contracts import (
     TaskOutcome,
     TaskRecord,
     ToolCall,
+    ToolResultStatus,
     ToolSpec,
 )
 from ..errors import BudgetExhausted, ModelDeadlineExhausted
 from ..ids import new_id
 from ..jsonutil import canonical_json, parse_json_object, sha256_hex
 from ..redaction import redact_text, truncate_for_prompt
+import json
+
 from ..prompts import (
-    EXECUTOR_SYSTEM,
     PROGRESS_AUDIT_SYSTEM,
     audit_user_prompt,
-    executor_user_prompt,
+    executor_brief,
+    executor_system_prompt,
+    milestone_note,
+    render_result_message,
 )
+from .sessions import SessionStore
+
+# A done action may propose one of these verdicts for the experiment
+# hypothesis; anything else is dropped to the code-derived default.
+_HYPOTHESIS_STATUSES = {
+    "supported",
+    "not_supported_under_tested_conditions",
+    "inconclusive",
+    "untested",
+}
 
 
 # A model call that would be given less than this much task/wall time cannot
@@ -45,6 +60,7 @@ class LlmExecutor:
         self.models = models
         self.catalog = catalog
         self.config = config
+        self.sessions = SessionStore()
 
     def run_task(self, task: TaskRecord, decision: TaskDecision,
                  sink: Any, budget: BudgetState) -> TaskOutcome:
@@ -60,23 +76,124 @@ class LlmExecutor:
                 stop_reason="no_allowed_tools",
             )
         allowed_ids = {spec.tool_id for spec in allowed_specs}
-        history: list[dict[str, Any]] = []
-        calls = 0
-        proposals = 0
-        max_proposals = max(4, int(decision.max_tool_calls or 1) * 2 + 2)
-        started = time.monotonic()
-        working_state: dict[str, Any] = {}
+        intent_key = decision.resume_intent_id or task.decision_id
+        carried = (
+            self.sessions.load(task.run_id, decision.resume_intent_id)
+            if decision.resume_intent_id
+            else None
+        )
         try:
             working_state = sink.working_state()
         except Exception:
             working_state = {}
 
+        # Transcript-native session (decisions.md #38): append-only messages
+        # with a stable prefix.  Continuations reuse the carried transcript
+        # and append a fresh brief; a crash without a live session falls
+        # back to the committed-action reconstruction (data, never replay).
+        system_extra = (
+            "\n结束时可增加 branch_notes 数组，每项包含 hypothesis、observation、"
+            "conclusion、uncertainty 和 evidence_refs。只引用本任务的动作或产物；"
+            "超时、缺少证据或工具错误不能推断假设已被否定。"
+            if getattr(self.config, "evidence_review_enabled", False)
+            else ""
+        )
+        budget_now = sink.budget_state()
+        brief = executor_brief(
+            decision,
+            target=getattr(sink, "target", None),
+            working_state=working_state,
+            remaining_calls=int(decision.max_tool_calls or 0),
+            remaining_seconds=float(decision.max_seconds or 0),
+            budget=budget_now,
+            continuation=carried is not None,
+            carried_unknown_actions=(
+                carried.unknown_effect_actions if carried else None
+            ),
+        )
+        if carried is not None and carried.messages:
+            messages: list[dict[str, Any]] = list(carried.messages)
+            messages.append({"role": "user", "content": brief})
+        else:
+            messages = [
+                {
+                    "role": "system",
+                    "content": executor_system_prompt(
+                        allowed_specs, suffix=system_extra
+                    ),
+                },
+                {"role": "user", "content": brief},
+            ]
+
+        # Compression threshold from the primary executor model's measured
+        # window; unknown gateways get a conservative default.
+        try:
+            window_chars = self.models.context_chars_for("executor")
+        except AttributeError:
+            window_chars = None
+        compress_threshold = (
+            int(window_chars * 0.6) if window_chars else 160_000
+        )
+
+        history: list[dict[str, Any]] = []
+        if carried is None and decision.resume_intent_id:
+            history = list(working_state.get("resume_history", []))
+        if carried is not None:
+            history.append(carried.checkpoint_entry())
+        unknown_effect_actions: list[str] = (
+            list(carried.unknown_effect_actions) if carried else []
+        )
+
+        try:
+            return self._run_loop(
+                task,
+                decision,
+                sink,
+                budget,
+                allowed_ids,
+                messages,
+                history,
+                compress_threshold,
+                unknown_effect_actions,
+            )
+        finally:
+            try:
+                self.sessions.save(
+                    task.run_id,
+                    intent_key,
+                    messages,
+                    unknown_effect_actions=unknown_effect_actions,
+                )
+            except Exception:
+                pass
+
+    def _run_loop(
+        self,
+        task: TaskRecord,
+        decision: TaskDecision,
+        sink: Any,
+        budget: Any,
+        allowed_ids: set[str],
+        messages: list[dict[str, Any]],
+        history: list[dict[str, Any]],
+        compress_threshold: int,
+        unknown_effect_actions: list[str],
+    ) -> TaskOutcome:
+        calls = 0
+        proposals = 0
+        format_repairs = 0
+        empty_retries = 0
+        repairing = False
+        max_proposals = max(4, int(decision.max_tool_calls or 1) * 2 + 2)
+        started = time.monotonic()
+
         while True:
             if sink.should_stop():
+                control_reason = getattr(sink, "control_reason", lambda: None)()
                 return TaskOutcome(
                     task_id=task.task_id,
                     summary="stopped by budget/control",
-                    stop_reason="budget_exhausted",
+                    stop_reason=control_reason or "budget_exhausted",
                     tool_calls=calls,
                 )
             elapsed = time.monotonic() - started
@@ -98,116 +215,132 @@ class LlmExecutor:
                     tool_calls=calls,
                 )
 
-            # Refresh the derived view every turn: facts, frontier and locked
-            # families change as soon as the previous action lands.
-            try:
-                working_state = sink.working_state()
-            except Exception:
-                pass
-            messages = [
-                {"role": "system", "content": EXECUTOR_SYSTEM + (
-                    "\n结束时可增加 branch_notes 数组，每项包含 hypothesis、observation、"
-                    "conclusion、uncertainty 和 evidence_refs。只引用本任务的动作或产物；"
-                    "超时、缺少证据或工具错误不能推断假设已被否定。"
-                    if getattr(self.config, "evidence_review_enabled", False) else ""
-                )},
-                {
-                    "role": "user",
-                    "content": executor_user_prompt(
-                        task,
-                        decision,
-                        history,
-                        remaining_calls,
-                        remaining_seconds,
-                        allowed_specs,
-                        target=getattr(sink, "target", None),
-                        working_state=working_state,
-                        budget=budget_now,
-                        deduplicate_artifact_reads=bool(
-                            getattr(self.config, "enable_artifact_handoff", False)
-                        ),
-                    ),
-                },
-            ]
-            conversation = list(messages)
-            action: dict[str, Any] | None = None
-            response = None
-            for repair_index in range(_MAX_FORMAT_REPAIRS + 1):
-                remaining_seconds = float(decision.max_seconds or 0) - (time.monotonic() - started)
-                live_wall = sink.budget_state().wall_seconds_remaining
-                timeout_seconds = max(
-                    0.1, min(remaining_seconds, live_wall)
-                )
-                if timeout_seconds < _MIN_MODEL_SECONDS:
-                    return TaskOutcome(
-                        task_id=task.task_id,
-                        summary="task budget exhausted before model call",
-                        stop_reason="budget_exhausted",
-                        tool_calls=calls,
-                    )
-                try:
-                    response = self.models.complete(
-                        role="executor",
-                        messages=conversation,
-                        purpose=(
-                            "tool_selection"
-                            if repair_index == 0
-                            else "tool_selection_repair"
-                        ),
-                        run_id=task.run_id,
-                        task_id=task.task_id,
-                        json_mode=True,
-                        cost_budget_active=budget.model_cost_budget_active,
-                        timeout_seconds=timeout_seconds,
-                    )
-                except ModelDeadlineExhausted:
-                    return TaskOutcome(
-                        task_id=task.task_id,
-                        summary="insufficient time for another model attempt",
-                        stop_reason="budget_exhausted",
-                        tool_calls=calls,
-                    )
-                try:
-                    action = self._parse_action(response.text)
-                    break
-                except (ValueError, ValidationError) as error:
-                    if repair_index >= _MAX_FORMAT_REPAIRS:
-                        return TaskOutcome(
-                            task_id=task.task_id,
-                            summary=(
-                                "executor output remained invalid after "
-                                f"{_MAX_FORMAT_REPAIRS} repairs"
-                            ),
-                            stop_reason="model_format_error",
-                            tool_calls=calls,
-                            model_format_error=True,
-                        )
-                    conversation = conversation + [
-                        {"role": "assistant", "content": response.text},
-                        {
-                            "role": "user",
-                            "content": (
-                                "上一个输出不是合法的单一 JSON 动作，错误如下：\n"
-                                f"{truncate_for_prompt(redact_text(str(error)), 1500)}\n"
-                                "只输出一个 {\"kind\":\"tool_call\",...} 或 {\"kind\":\"done\",...} 对象。"
-                            ),
-                        },
-                    ]
-            if action is None:
+            self._maybe_compress(messages, compress_threshold)
+
+            timeout_seconds = max(
+                0.1,
+                min(
+                    float(decision.max_seconds or 0)
+                    - (time.monotonic() - started),
+                    sink.budget_state().wall_seconds_remaining,
+                ),
+            )
+            if timeout_seconds < _MIN_MODEL_SECONDS:
                 return TaskOutcome(
                     task_id=task.task_id,
-                    summary="executor produced no parseable action",
-                    stop_reason="model_format_error",
+                    summary="task budget exhausted before model call",
+                    stop_reason="budget_exhausted",
                     tool_calls=calls,
-                    model_format_error=True,
                 )
+            try:
+                response = self.models.complete(
+                    role="executor",
+                    messages=messages,
+                    purpose=(
+                        "tool_selection_repair" if repairing else "tool_selection"
+                    ),
+                    run_id=task.run_id,
+                    task_id=task.task_id,
+                    json_mode=True,
+                    cost_budget_active=budget.model_cost_budget_active,
+                    timeout_seconds=timeout_seconds,
+                )
+            except ModelDeadlineExhausted:
+                return TaskOutcome(
+                    task_id=task.task_id,
+                    summary="insufficient time for another model attempt",
+                    stop_reason="budget_exhausted",
+                    tool_calls=calls,
+                )
+            # A whitespace-only response is a transient provider quirk
+            # (observed with deepseek json_mode), not a format regression:
+            # retry inside the session without burning the repair budget.
+            if not str(response.text or "").strip():
+                empty_retries += 1
+                if empty_retries > 3:
+                    return TaskOutcome(
+                        task_id=task.task_id,
+                        summary="executor returned empty output 4 times in a row",
+                        stop_reason="model_format_error",
+                        tool_calls=calls,
+                        model_format_error=True,
+                    )
+                messages.append(
+                    {"role": "assistant", "content": str(response.text or "")}
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "输出为空白。只输出一个 "
+                            '{"kind":"tool_call",...} 或 {"kind":"done",...} JSON 对象。'
+                        ),
+                    }
+                )
+                continue
+
+            try:
+                action = self._parse_action(response.text)
+                repairing = False
+            except (ValueError, ValidationError) as error:
+                proposals += 1
+                repairing = True
+                if format_repairs >= _MAX_FORMAT_REPAIRS:
+                    excerpt = truncate_for_prompt(
+                        redact_text(response.text), 600
+                    )
+                    return TaskOutcome(
+                        task_id=task.task_id,
+                        summary=(
+                            "executor output remained invalid after "
+                            f"{_MAX_FORMAT_REPAIRS} repairs; last error: "
+                            f"{truncate_for_prompt(redact_text(str(error)), 200)}"
+                            f"; last output excerpt: {excerpt}"
+                        ),
+                        stop_reason="model_format_error",
+                        tool_calls=calls,
+                        model_format_error=True,
+                    )
+                format_repairs += 1
+                if proposals > max_proposals:
+                    return TaskOutcome(
+                        task_id=task.task_id,
+                        summary="too many rejected or malformed tool proposals",
+                        stop_reason="too_many_proposals",
+                        tool_calls=calls,
+                    )
+                # The failed attempt is part of the transcript (append-only);
+                # repairs continue in the same session instead of rebuilding.
+                messages.append(
+                    {"role": "assistant", "content": response.text}
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "上一个输出不是合法的单一 JSON 动作，错误如下：\n"
+                            + truncate_for_prompt(
+                                redact_text(str(error)), 1500
+                            )
+                            + "\n只输出一个 {\"kind\":\"tool_call\",...} 或 "
+                            "{\"kind\":\"done\",...} 的纯 JSON 对象；"
+                            "禁止 <｜｜DSML｜｜> 等原生工具调用标记、"
+                            "禁止 markdown 围栏、禁止 JSON 之外的任何文字。"
+                        ),
+                    }
+                )
+                continue
+
+            messages.append({"role": "assistant", "content": response.text})
 
             kind = action["kind"]
             if kind == "done":
                 summary = str(action.get("summary", "")).strip()
                 drafts = action.get("claims") or []
                 if isinstance(drafts, list):
-                    sink.record_claims(task, [item for item in drafts if isinstance(item, dict)])
+                    sink.record_claims(
+                        task, [item for item in drafts if isinstance(item, dict)]
+                    )
                 fact_drafts = action.get("facts") or []
                 if not isinstance(fact_drafts, list):
                     fact_drafts = []
@@ -227,11 +360,15 @@ class LlmExecutor:
                         except (ValidationError, TypeError):
                             invalid_branch_notes += 1
                     invalid_branch_notes += max(0, len(proposed_notes) - 10)
+                verdict = str(action.get("hypothesis_status") or "").strip()
+                if verdict not in _HYPOTHESIS_STATUSES:
+                    verdict = None
                 return TaskOutcome(
                     task_id=task.task_id,
                     summary=(summary or "executor finished the task")[:4000],
                     stop_reason=str(action.get("stop_reason") or "objective_met"),
                     tool_calls=calls,
+                    hypothesis_status=verdict,
                     fact_drafts=[
                         item for item in fact_drafts if isinstance(item, dict)
                     ][:10],
@@ -245,18 +382,18 @@ class LlmExecutor:
             if kind == "tool_calls":
                 proposed = action.get("calls")
                 if not isinstance(proposed, list) or not proposed:
-                    history.append(
+                    messages.append(
                         {
-                            "kind": "rejected",
-                            "reason": "tool_calls requires a non-empty calls list",
+                            "role": "user",
+                            "content": "拒绝：tool_calls 需要非空 calls 列表。重新输出一个动作。",
                         }
                     )
                     continue
                 if len(proposed) > 4:
-                    history.append(
+                    messages.append(
                         {
-                            "kind": "rejected",
-                            "reason": "at most 4 tool calls per turn; split the batch",
+                            "role": "user",
+                            "content": "拒绝：每回合最多 4 个工具调用，请拆分。重新输出。",
                         }
                     )
                     continue
@@ -275,23 +412,27 @@ class LlmExecutor:
                 tool_id = str(item.get("tool_id", ""))
                 arguments = item.get("arguments")
                 if tool_id not in allowed_ids:
-                    history.append(
+                    messages.append(
                         {
-                            "kind": "rejected",
-                            "reason": f"tool is not allowed for this task: {tool_id}",
+                            "role": "user",
+                            "content": f"拒绝：工具不在本任务允许列表：{tool_id}。重新输出。",
                         }
                     )
                     continue
                 if not isinstance(arguments, dict):
-                    history.append(
-                        {"kind": "rejected", "reason": "arguments must be an object"}
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "拒绝：arguments 必须是对象。重新输出。",
+                        }
                     )
                     continue
                 tool = self.catalog.get(tool_id)
                 assert tool is not None
                 spec = tool.spec()
                 remaining_seconds = min(
-                    float(decision.max_seconds or 0) - (time.monotonic() - started),
+                    float(decision.max_seconds or 0)
+                    - (time.monotonic() - started),
                     float(sink.budget_state().wall_seconds_remaining),
                 )
                 if remaining_seconds < 1:
@@ -338,9 +479,30 @@ class LlmExecutor:
                             "reason": outcome.rejected_reason,
                         }
                     )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"策略拒绝 {tool_id}：{outcome.rejected_reason}"
+                                "。调整参数或换动作。"
+                            ),
+                        }
+                    )
                     continue
                 calls += 1
-                history.append(self._history_entry(outcome, call))
+                entry = self._history_entry(outcome, call)
+                history.append(entry)
+                result_status = getattr(outcome.result, "status", None)
+                metadata = getattr(outcome.result, "metadata", {}) or {}
+                if result_status in {
+                    ToolResultStatus.TIMEOUT,
+                    ToolResultStatus.OUTCOME_UNKNOWN,
+                } or (
+                    isinstance(metadata, dict) and metadata.get("outcome_unknown")
+                ):
+                    # External effects cannot be ruled out; the carried session
+                    # must surface this for reconciliation (plan §1).
+                    unknown_effect_actions.append(call.action_id)
                 if outcome.stop_task or outcome.accepted_new_flags > 0:
                     return TaskOutcome(
                         task_id=task.task_id,
@@ -349,9 +511,35 @@ class LlmExecutor:
                         accepted_new_flags=outcome.accepted_new_flags,
                         tool_calls=calls,
                     )
+                budget_now = sink.budget_state()
+                remaining = min(
+                    float(decision.max_seconds or 0)
+                    - (time.monotonic() - started),
+                    float(budget_now.wall_seconds_remaining),
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": render_result_message(
+                            entry,
+                            remaining_calls=min(
+                                int(decision.max_tool_calls or 0) - calls,
+                                budget_now.tool_calls_remaining,
+                            ),
+                            remaining_seconds=remaining,
+                            notes=list(getattr(outcome, "notes", []) or []),
+                        ),
+                    }
+                )
                 audit = self._audit_progress(
-                    task, decision, history, sink, budget_now,
-                    float(decision.max_seconds or 0) - (time.monotonic() - started), calls
+                    task,
+                    decision,
+                    history,
+                    sink,
+                    budget_now,
+                    float(decision.max_seconds or 0)
+                    - (time.monotonic() - started),
+                    calls,
                 )
                 if audit is not None:
                     verdict, reason = audit
@@ -369,7 +557,54 @@ class LlmExecutor:
                             "reason": reason,
                         }
                     )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "进度审计（独立上下文判定 continue）："
+                                f"{reason}。继续当前实验。"
+                            ),
+                        }
+                    )
 
+    def _maybe_compress(
+        self, messages: list[dict[str, Any]], threshold: int
+    ) -> None:
+        """Fold the oldest turns into a milestone note past the threshold.
+
+        Keeps the stable prefix (system + brief) and the newest half; the
+        folded note preserves tried conditions, key results and artifact
+        locators (the five essentials; the current question lives in the
+        brief that survives untouched).
+        """
+        total = sum(len(str(item.get("content") or "")) for item in messages)
+        if total <= threshold or len(messages) <= 8:
+            return
+        foldable = messages[2:]
+        keep_from = max(4, len(foldable) // 2)
+        dropped = foldable[:keep_from]
+        pseudo_entries = []
+        for item in dropped:
+            content = str(item.get("content") or "")
+            head = content.split("\n", 1)[0]
+            try:
+                parsed = json.loads(head)
+                if isinstance(parsed, dict):
+                    pseudo_entries.append(parsed)
+                    continue
+            except (ValueError, TypeError):
+                pass
+            pseudo_entries.append(
+                {
+                    "tool_id": item.get("role"),
+                    "preview": content[:200],
+                }
+            )
+        note = milestone_note(pseudo_entries, f"transcript {total} > {threshold} chars")
+        messages[:] = (
+            [messages[0], messages[1], {"role": "user", "content": note}]
+            + foldable[keep_from:]
+        )
     def _role_configured(self, role: str) -> bool:
         models_config = getattr(self.models, "models", None)
         roles = getattr(models_config, "roles", None)

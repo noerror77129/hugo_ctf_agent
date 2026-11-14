@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "models": {
+    "glm-5.3-flash": {
+      "provider": "openai_compatible",
+      "model_name": "glm-5.3-flash",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key_envs": [
+        "GLM_API_KEY"
+      ],
+      "context_window": 131072,
+      "max_output_tokens": 32768,
+      "supports_structured_output": true,
+      "input_cost_per_1m": null,
+      "output_cost_per_1m": null,
+      "timeout_seconds": 240,
+      "max_retries": 1,
+      "temperature": 0.2,
+      "data_policy": "benchmark-authorized"
+    }
+  },
+  "roles": {
+    "prime_minister": {
+      "required_capabilities": [
+        "structured_output"
+      ],
+      "chain": [
+        "glm-5.3-flash"
+      ]
+    },
+    "executor": {
+      "required_capabilities": [
+        "structured_output"
+      ],
+      "chain": [
+        "glm-5.3-flash"
+      ]
+    },
+    "auditor": {
+      "required_capabilities": [
+        "structured_output"
+      ],
+      "chain": [
+        "glm-5.3-flash"
+      ]
+    }
+  }
+}
