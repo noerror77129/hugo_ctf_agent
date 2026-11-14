@@ -2660,9 +2660,10 @@ class Blackboard:
                 f"returned the same "
                 f"{top['statuses'] or top['errors']} response; that is a control "
                 "group, not direction evidence. Before refocusing, run a batch "
-                "(workbench.run) that changes response shape or result-set "
-                "cardinality (convergence clauses, body type, parameter "
-                "location) and compare full responses."
+                "(workbench.run) that repeats the same confirmed input field "
+                "with a single-row convergence clause (e.g. LIMIT 1/TOP 1), "
+                "changes the payload grammar tier, body type or parameter "
+                "location, and compares full responses."
             )
         for item in selected_surface:
             if item.get("status") in (401, 403):

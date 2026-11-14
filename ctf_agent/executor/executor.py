@@ -705,9 +705,10 @@ class LlmExecutor:
                     f"{top.get('classes', 'several')} input classes share the same "
                     f"response ({reason})",
                     [
-                        "change result-set cardinality or response shape "
-                        "(convergence clauses, body type, parameter location) "
-                        "and compare full responses"
+                        "repeat the same confirmed input field with a "
+                        "single-row convergence clause (e.g. LIMIT 1/TOP 1), "
+                        "change the payload grammar tier, body type or "
+                        "parameter location, and compare full responses"
                     ],
                 )
         raw_remaining = payload.get("remaining_work")
