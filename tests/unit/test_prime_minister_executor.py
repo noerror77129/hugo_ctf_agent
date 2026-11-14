@@ -155,8 +155,9 @@ def test_direction_stall_helper():
 class _ExecSink:
     """Minimal sink that executes one successful request per proposal."""
 
-    def __init__(self):
+    def __init__(self, controls=None):
         self.calls = 0
+        self.controls = list(controls or [])
 
     def budget_state(self) -> BudgetState:
         return BudgetState(
@@ -170,7 +171,11 @@ class _ExecSink:
         )
 
     def working_state(self):
-        return {"locked_families": [], "static_fallbacks": []}
+        return {
+            "locked_families": [],
+            "static_fallbacks": [],
+            "input_surface_controls": self.controls,
+        }
 
     def should_stop(self) -> bool:
         return False
@@ -291,6 +296,55 @@ def test_progress_audit_continue_lets_task_finish(board):
     )
     # The auditor's remaining_work must reach the executor, not be discarded.
     assert "change endpoint" in last_prompt
+
+
+def test_progress_audit_refocus_overridden_by_input_controls(board):
+    from helpers import make_agent
+
+    run = make_run(board)
+    decision = TaskDecision(
+        kind="act",
+        hypothesis="audit",
+        objective="keep the input matrix alive",
+        expected_observation="a response that differs from the baseline",
+        allowed_capabilities=["fixture.replay"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=3,
+        max_seconds=60,
+    )
+    task = board.create_task(run, decision, "task-audit-controls")
+    script = ScriptedModelGateway()
+    script.roles.add("auditor")
+    script.add("executor", _tool_call())
+    script.add("auditor", _audit_decision("refocus"))
+    script.add("executor", {"kind": "done", "summary": "continued", "claims": []})
+    executor = LlmExecutor(
+        script,
+        build_catalog(profile="test"),
+        make_agent(progress_audit_every_steps=1),
+    )
+    sink = _ExecSink(
+        controls=[
+            {
+                "method": "POST",
+                "endpoint": "http://target.test/login",
+                "classes": 4,
+                "statuses": [500],
+            }
+        ]
+    )
+    outcome = executor.run_task(task, decision, sink, sink.budget_state())
+    # The auditor said refocus, but the control group has an untested
+    # response-shape class; the task must continue.
+    assert outcome.stop_reason == "objective_met"
+    last_prompt = "\n".join(
+        str(message.get("content", ""))
+        for message in [
+            item for item in script.prompts if item["purpose"] == "tool_selection"
+        ][-1]["messages"]
+    )
+    assert "control group" in last_prompt
+    assert "result-set cardinality" in last_prompt
 
 
 def test_executor_done_returns_fact_drafts_and_deviations(board):

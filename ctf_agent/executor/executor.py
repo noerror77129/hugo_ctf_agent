@@ -62,6 +62,9 @@ class LlmExecutor:
         self.catalog = catalog
         self.config = config
         self.sessions = SessionStore()
+        # Per-task cap for overriding a refocus while an input-surface control
+        # group still has untested classes (see decisions.md #42).
+        self._control_overrides: dict[str, int] = {}
 
     def run_task(self, task: TaskRecord, decision: TaskDecision,
                  sink: Any, budget: BudgetState) -> TaskOutcome:
@@ -681,6 +684,32 @@ class LlmExecutor:
         if verdict not in {"continue", "refocus", "completed", "blocked"}:
             return None
         reason = str(payload.get("reason") or "").strip()[:600]
+        controls = (
+            working_state.get("input_surface_controls")
+            if isinstance(working_state, dict)
+            else []
+        )
+        if verdict == "refocus" and controls and budget_now.tool_calls_remaining > 0:
+            # Equal error responses from several input classes are a control
+            # group.  Do not let the auditor close the direction before the
+            # response-shape/result-cardinality class is tried.  The cap keeps
+            # a genuinely exhausted surface from looping.
+            used = self._control_overrides.get(task.task_id, 0)
+            if used < 2:
+                self._control_overrides[task.task_id] = used + 1
+                top = controls[0] if isinstance(controls[0], dict) else {}
+                return (
+                    "continue",
+                    "input-surface control group on "
+                    f"{top.get('method', '')} {top.get('endpoint', '')}: "
+                    f"{top.get('classes', 'several')} input classes share the same "
+                    f"response ({reason})",
+                    [
+                        "change result-set cardinality or response shape "
+                        "(convergence clauses, body type, parameter location) "
+                        "and compare full responses"
+                    ],
+                )
         raw_remaining = payload.get("remaining_work")
         remaining_work = (
             [str(item).strip()[:200] for item in raw_remaining if str(item).strip()][:6]
