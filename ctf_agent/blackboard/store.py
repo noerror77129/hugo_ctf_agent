@@ -2661,8 +2661,9 @@ class Blackboard:
                 f"{top['statuses'] or top['errors']} response; that is a control "
                 "group, not direction evidence. Before refocusing, run a batch "
                 "(workbench.run) that repeats the same confirmed input field "
-                "with a single-row convergence clause (e.g. LIMIT 1/TOP 1), "
-                "changes the payload grammar tier, body type or parameter "
+                "with a single-row convergence clause (e.g. LIMIT 1/TOP 1) and "
+                "a valid comment terminator (`-- -` or `#`), changes the "
+                "payload grammar tier, body type or parameter "
                 "location, and compares full responses."
             )
         for item in selected_surface:

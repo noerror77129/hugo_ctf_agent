@@ -141,6 +141,9 @@ def test_prompts_include_static_fallback_rule():
 
     assert "static_fallbacks" in PM_SYSTEM
     assert "static_fallbacks" in EXECUTOR_SYSTEM
+    # MySQL comment termination is generic syntax knowledge, not a payload.
+    assert "-- -" in PM_SYSTEM
+    assert "-- -" in EXECUTOR_SYSTEM
 
 
 def test_direction_stall_helper():
