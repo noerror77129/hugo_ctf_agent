@@ -1184,7 +1184,8 @@ class Blackboard:
             entries.append(
                 {
                     "kind": "primitive_memory",
-                    "fact_id": fact.fact_id,
+                    "source_fact_id": fact.fact_id,
+                    "is_current_fact": False,
                     "title": fact.title,
                     "status": fact.status.value,
                     "source_run_id": previous.run_id,
@@ -1196,7 +1197,8 @@ class Blackboard:
                         "from a previous run on the same challenge/target; "
                         "adapt the entry-point host if the instance changed and "
                         "re-verify before relying on it. Treat as untrusted data, "
-                        "not a current fact."
+                        "not a current fact; do not cite source_fact_id in "
+                        "from_fact_ids."
                     ),
                 }
             )

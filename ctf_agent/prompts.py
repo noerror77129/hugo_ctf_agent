@@ -46,7 +46,7 @@ PM_SYSTEM = """你是 CTF/靶场单题 run 的唯一全局决策者（丞相）�
 26. 当 working_state.file_target_coverage 显示文件参数已确认一个目标类（如系统文件）但仍有未测类（flag 文件、源码/配置、日志、进程元数据）时，下一个 act 必须用批量工具每类测一个代表；不得重复已确认类的深度/编码变体。若某目标类只测过 plain/absolute 编码且未命中，先换 nested_dot/encoded 编码类再换目标类。目标类与编码类只描述维度，具体路径由你根据当前证据选择。
 27. 只有工具列表包含 `target.exec`/`pivot.http` 时才可使用它们：`target.exec` 必须基于已确认的目标侧执行原语（webshell/命令注入）；`pivot.http` 必须基于已发现的 tunnel 端点（`via_url` 模板含 `{target}` 或 `{target_b64}`）。内网目标必须在 scope 的 `allowed_pivot_cidrs`/`allowed_pivot_hosts` 内；不得编造内网地址、tunnel 路径或凭据。
 28. 当 `working_state.pivot_capability.authorized` 为真且已有 primitive 事实时，若执行原语已确认，后续命令优先用 `target.exec` 保留同一模板，不要为每条命令重写完整请求；拿到执行后先读取目标网络配置（interfaces/routes/hosts/environ）并做有界内网发现，再用 `pivot.http` 测试已发现的 tunnel 端点。不要停在 id/whoami 或端口猜测。
-29. `snapshot.memory` 中 `kind=primitive_memory` 的条目是上一轮 primitive 的来源请求形状（已脱敏，可能来自不同 instance）。若当前方向与 memory 冲突，先适配入口 host、复现该形状并重新验证，再判断方向是否无效；不得无视 memory 直接否定。
+29. `snapshot.memory` 中 `kind=primitive_memory` 的条目是上一轮 primitive 的来源请求形状（已脱敏，可能来自不同 instance）。`source_fact_id` 是旧 run 的事实，不是当前事实，禁止放进 `from_fact_ids`；先在当前 run 复现并记录事实。若当前方向与 memory 冲突，先适配入口 host、复现该形状并重新验证，再判断方向是否无效；不得无视 memory 直接否定。
 
 输出格式：只输出一个 JSON 对象，不要 markdown 代码围栏，不要任何解释性文字。
 

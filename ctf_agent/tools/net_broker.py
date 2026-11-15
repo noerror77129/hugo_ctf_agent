@@ -41,6 +41,7 @@ class NetBroker:
         scope_checker: Any,
         max_connections: int = 256,
         max_total_bytes: int = 33_554_432,
+        max_connection_bytes: int = 4_194_304,
         connect_timeout: float = 10.0,
     ):
         self.socket_path = Path(socket_path)
@@ -49,6 +50,7 @@ class NetBroker:
         self.scope_checker = scope_checker
         self.max_connections = max(1, int(max_connections))
         self.max_total_bytes = max(1024, int(max_total_bytes))
+        self.max_connection_bytes = max(1024, int(max_connection_bytes))
         self.connect_timeout = float(connect_timeout)
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
@@ -101,6 +103,10 @@ class NetBroker:
                 "bytes_total": self.bytes_total,
                 "max_connections": self.max_connections,
                 "max_total_bytes": self.max_total_bytes,
+                "max_connection_bytes": self.max_connection_bytes,
+                "truncated_records": sum(
+                    1 for item in self.records.values() if item.get("truncated")
+                ),
             }
 
     def finished_records(self) -> list[dict[str, Any]]:
@@ -217,7 +223,10 @@ class NetBroker:
             "down_path": str(self.records_dir / f"{conn_id}_down.bin"),
             "up_bytes": 0,
             "down_bytes": 0,
+            "conn_bytes": 0,
             "complete": False,
+            "truncated": False,
+            "truncated_reason": None,
             "started": time.time(),
         }
         with self._lock:
@@ -245,13 +254,46 @@ class NetBroker:
                     chunk = src.recv(65536)
                     if not chunk:
                         break
-                    sink_file.write(chunk)
                     with self._lock:
-                        record[counter] += len(chunk)
-                        self.bytes_total += len(chunk)
+                        remaining = min(
+                            self.max_connection_bytes - record["conn_bytes"],
+                            self.max_total_bytes - self.bytes_total,
+                        )
+                        if remaining <= 0:
+                            record["truncated"] = True
+                            record["truncated_reason"] = (
+                                "run_byte_cap"
+                                if record["conn_bytes"] < self.max_connection_bytes
+                                else "connection_byte_cap"
+                            )
+                    if remaining <= 0:
+                        stopped.set()
+                        for sock in (src, dst):
+                            try:
+                                sock.close()
+                            except OSError:
+                                pass
+                        break
+                    piece = chunk if len(chunk) <= remaining else chunk[:remaining]
+                    sink_file.write(piece)
+                    with self._lock:
+                        record[counter] += len(piece)
+                        record["conn_bytes"] += len(piece)
+                        self.bytes_total += len(piece)
                     try:
-                        dst.sendall(chunk)
+                        dst.sendall(piece)
                     except OSError:
+                        break
+                    if len(piece) < len(chunk):
+                        with self._lock:
+                            record["truncated"] = True
+                            record["truncated_reason"] = "connection_byte_cap"
+                        stopped.set()
+                        for sock in (src, dst):
+                            try:
+                                sock.close()
+                            except OSError:
+                                pass
                         break
             except OSError:
                 pass

@@ -590,3 +590,6 @@ def test_cross_run_primitive_memory_is_sanitized_and_requires_opt_in(board: Blac
     assert entry["arguments"]["headers"]["Cookie"] == "<redacted>"
     assert "<?php" in entry["arguments"]["headers"]["User-Agent"]
     assert entry["source_run_id"] == first.run_id
+    assert entry["source_fact_id"] == "fact-memory"
+    assert entry["is_current_fact"] is False
+    assert "fact_id" not in entry

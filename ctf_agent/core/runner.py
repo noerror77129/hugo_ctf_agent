@@ -323,6 +323,13 @@ class ObservationSinkImpl:
                 "workbench_max_bytes": int(
                     getattr(self.deps.config, "workbench_max_bytes", 33_554_432)
                 ),
+                "workbench_max_connection_bytes": int(
+                    getattr(
+                        self.deps.config,
+                        "workbench_max_connection_bytes",
+                        4_194_304,
+                    )
+                ),
                 "local_command_allowlist": list(self.deps.config.local_command_allowlist),
                 "local_command_timeout_seconds": self.deps.config.local_command_timeout_seconds,
                 "state_dir": str(self.board.state_dir),

@@ -174,6 +174,7 @@ class AgentConfig(_ConfigBase):
     enable_pivot: bool = False
     workbench_max_connections: int = Field(default=256, ge=1, le=4096)
     workbench_max_bytes: int = Field(default=33554432, ge=1024)
+    workbench_max_connection_bytes: int = Field(default=4194304, ge=1024)
     local_command_allowlist: list[str] = Field(
         default_factory=lambda: [
             "python3",

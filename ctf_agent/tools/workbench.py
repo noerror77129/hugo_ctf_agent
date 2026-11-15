@@ -446,6 +446,9 @@ class WorkbenchTool(BaseTool):
                     scope_checker=ctx.scope_checker,
                     max_connections=int(ctx.options.get("workbench_max_connections", 256)),
                     max_total_bytes=int(ctx.options.get("workbench_max_bytes", 33_554_432)),
+                    max_connection_bytes=int(
+                        ctx.options.get("workbench_max_connection_bytes", 4_194_304)
+                    ),
                 )
                 broker.start()
                 WorkbenchTool._brokers[ctx.run_id] = broker
@@ -503,6 +506,8 @@ class WorkbenchTool(BaseTool):
                 "up_sha256": record.get("up_sha256"),
                 "down_sha256": record.get("down_sha256"),
                 "complete": bool(record.get("complete")),
+                "truncated": bool(record.get("truncated")),
+                "truncated_reason": record.get("truncated_reason"),
                 "down_artifact": ids[-1] if down_bytes else None,
             }
             body = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
@@ -551,6 +556,7 @@ class WorkbenchTool(BaseTool):
             **summary,
             "stdout_artifact": ref.artifact_id,
             "network_records": len(record_refs),
+            "network_truncated": int(broker.status().get("truncated_records", 0)),
             "network_record_refs": [
                 item.artifact_id for item in record_refs
             ],
