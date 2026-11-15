@@ -158,9 +158,10 @@ def test_direction_stall_helper():
 class _ExecSink:
     """Minimal sink that executes one successful request per proposal."""
 
-    def __init__(self, controls=None):
+    def __init__(self, controls=None, file_target_coverage=None):
         self.calls = 0
         self.controls = list(controls or [])
+        self.file_target_coverage = list(file_target_coverage or [])
 
     def budget_state(self) -> BudgetState:
         return BudgetState(
@@ -178,6 +179,7 @@ class _ExecSink:
             "locked_families": [],
             "static_fallbacks": [],
             "input_surface_controls": self.controls,
+            "file_target_coverage": self.file_target_coverage,
         }
 
     def should_stop(self) -> bool:
@@ -730,3 +732,50 @@ def test_audit_prompt_distinguishes_input_classes():
 
     assert "输入类" in PROGRESS_AUDIT_SYSTEM
     assert "result-set" in PROGRESS_AUDIT_SYSTEM or "结果集" in PROGRESS_AUDIT_SYSTEM
+
+
+def test_progress_audit_refocus_overridden_by_file_targets(board):
+    from helpers import make_agent
+
+    run = make_run(board)
+    decision = TaskDecision(
+        kind="act",
+        hypothesis="audit",
+        objective="cover the file surface",
+        expected_observation="a response that differs by target class",
+        allowed_capabilities=["fixture.replay"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=3,
+        max_seconds=60,
+    )
+    task = board.create_task(run, decision, "task-audit-file-targets")
+    script = ScriptedModelGateway()
+    script.roles.add("auditor")
+    script.add("executor", _tool_call())
+    script.add("auditor", _audit_decision("refocus"))
+    script.add("executor", {"kind": "done", "summary": "continued", "claims": []})
+    executor = LlmExecutor(
+        script,
+        build_catalog(profile="test"),
+        make_agent(progress_audit_every_steps=1),
+    )
+    sink = _ExecSink(
+        file_target_coverage=[
+            {
+                "param": "lang",
+                "endpoint": "http://target.test/services.php",
+                "confirmed_classes": ["system_file"],
+                "untested": ["flag_common", "log_file"],
+            }
+        ]
+    )
+    outcome = executor.run_task(task, decision, sink, sink.budget_state())
+    assert outcome.stop_reason == "objective_met"
+    last_prompt = "\n".join(
+        str(message.get("content", ""))
+        for message in [
+            item for item in script.prompts if item["purpose"] == "tool_selection"
+        ][-1]["messages"]
+    )
+    assert "flag_common" in last_prompt
+    assert "one representative" in last_prompt

@@ -687,3 +687,89 @@ def test_working_state_surfaces_input_surface_controls(board: Blackboard):
     state = board.working_state(run.run_id)
     assert state["input_surface_controls"]
     assert any("control group" in hint for hint in state["next_candidates"])
+
+
+def _file_action(value, body, *, status=200, url="http://target.test/services.php"):
+    return (
+        "http.request",
+        {"method": "GET", "url": url, "params": {"lang": value}},
+        {"status": "ok", "metadata": {"status_code": status,
+                                      "body_sha256": body}},
+    )
+
+
+def test_file_target_classification_is_generic():
+    assert progress.file_target_class("....//....//etc/passwd") == "system_file"
+    assert progress.file_target_class("....//....//var/log/nginx/access.log") == "log_file"
+    assert progress.file_target_class("....//challenge/flag1.txt") == "flag_common"
+    assert progress.file_target_class("....//var/www/html/index.php") == "source_code"
+    assert progress.file_target_class("en") == "other"
+
+
+def test_file_target_coverage_lists_untested_classes():
+    coverage = progress.file_target_coverage(
+        [
+            _file_action("en", "error"),
+            _file_action("....//....//etc/passwd", "passwd"),
+            _file_action("....//var/www/html/index.php", "error"),
+        ]
+    )
+    top = coverage[0]
+    assert top["param"] == "lang"
+    assert top["confirmed_classes"] == ["system_file"]
+    assert "flag_common" in top["untested"]
+    assert "log_file" in top["untested"]
+
+
+def test_working_state_surfaces_file_target_gaps(board: Blackboard):
+    run = make_run(
+        board,
+        target="http://target.test/",
+        budget=make_budget(max_tool_calls_per_task=20, max_tool_calls=40),
+    )
+    decision = TaskDecision(
+        kind="act",
+        direction="file-read",
+        hypothesis="a file parameter may read more than system files",
+        objective="cover file target classes",
+        expected_observation="a response that differs by target class",
+        allowed_capabilities=["http.request"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=20,
+        max_seconds=60,
+    )
+    task = board.create_task(run, decision, "task-file-coverage")
+    budget = board.budget_state(run.run_id)
+
+    def record(action_id, value, body):
+        call = ToolCall(
+            action_id=action_id, run_id=run.run_id, task_id=task.task_id,
+            tool_id="http.request", tool_version="1",
+            arguments={"method": "GET", "url": "http://target.test/services.php",
+                       "params": {"lang": value}},
+            idempotency_key=f"idem-{action_id}",
+        )
+        board.reserve_action(task, call, budget)
+        board.start_action(action_id)
+        board.finish_action(
+            action_id,
+            ToolResult(
+                action_id=action_id, tool_id="http.request", tool_version="1",
+                status=ToolResultStatus.OK, preview=body,
+                metadata={"status_code": 200, "body_sha256": body},
+                raw_complete=True,
+            ),
+            ActionStatus.OBSERVED, "none",
+        )
+
+    record("act-file-1", "en", "error")
+    record("act-file-2", "....//....//etc/passwd", "passwd")
+    record("act-file-3", "....//var/www/html/index.php", "error")
+
+    state = board.working_state(run.run_id)
+    assert state["file_target_coverage"]
+    hints = state["next_candidates"]
+    assert any("untested target classes" in hint for hint in hints), hints
+    assert any("flag_common" in hint for hint in hints), hints
+    # The hint names classes, never a challenge-specific file path.
+    assert all("etc/passwd" not in hint for hint in hints)

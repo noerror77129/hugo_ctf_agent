@@ -2666,6 +2666,39 @@ class Blackboard:
                 "payload grammar tier, body type or parameter "
                 "location, and compares full responses."
             )
+        # A confirmed file-read primitive is one target class, not the whole
+        # file surface (decisions.md #43).  Surface untested target classes so
+        # the planner chooses one representative per class instead of
+        # repeating depth/encoding variants of the class that already worked.
+        file_coverage = progress.file_target_coverage(progress_actions)
+        file_gap = next(
+            (
+                item for item in file_coverage
+                if item["confirmed_classes"] and item["untested"]
+            ),
+            None,
+        )
+        if file_gap is not None:
+            hints.append(
+                f"file input {file_gap['param']} on {file_gap['endpoint']} "
+                f"confirmed {file_gap['confirmed_classes']}; untested target "
+                f"classes: {file_gap['untested']}. Test one representative per "
+                "untested class in a batch (workbench.run) and compare full "
+                "responses; do not repeat depth or encoding variants of the "
+                "confirmed class."
+            )
+        elif file_coverage:
+            first = next(
+                (item for item in file_coverage if item["untested"]), None
+            )
+            if first is not None:
+                hints.append(
+                    f"file input {first['param']} on {first['endpoint']} has "
+                    f"{first['tried_total']} values but no class distinguishes "
+                    f"from the dominant response; test one representative per "
+                    f"target class ({first['untested']}) in a batch before "
+                    "closing the file surface."
+                )
         for item in selected_surface:
             if item.get("status") in (401, 403):
                 hints.append(
@@ -2742,6 +2775,7 @@ class Blackboard:
             "static_fallbacks": static_fallbacks,
             "locked_families": locked_families,
             "input_surface_controls": input_controls,
+            "file_target_coverage": file_coverage,
             "host_port_coverage": host_port_coverage,
             "todos": (
                 self.latest_tool_payload(run_id, "todo.write") or {}

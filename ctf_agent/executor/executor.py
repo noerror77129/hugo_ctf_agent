@@ -689,26 +689,56 @@ class LlmExecutor:
             if isinstance(working_state, dict)
             else []
         )
-        if verdict == "refocus" and controls and budget_now.tool_calls_remaining > 0:
-            # Equal error responses from several input classes are a control
-            # group.  Do not let the auditor close the direction before the
-            # response-shape/result-cardinality class is tried.  The cap keeps
-            # a genuinely exhausted surface from looping.
+        file_gaps = (
+            [
+                item for item in (working_state.get("file_target_coverage") or [])
+                if isinstance(item, dict)
+                and item.get("confirmed_classes")
+                and item.get("untested")
+            ]
+            if isinstance(working_state, dict)
+            else []
+        )
+        if (
+            verdict == "refocus"
+            and (controls or file_gaps)
+            and budget_now.tool_calls_remaining > 0
+        ):
+            # A confirmed class is not the whole surface.  Do not let the
+            # auditor close the direction before the untested response-shape
+            # or file-target classes are tried.  The cap keeps a genuinely
+            # exhausted surface from looping.
             used = self._control_overrides.get(task.task_id, 0)
             if used < 2:
                 self._control_overrides[task.task_id] = used + 1
-                top = controls[0] if isinstance(controls[0], dict) else {}
+                if controls:
+                    top = controls[0] if isinstance(controls[0], dict) else {}
+                    return (
+                        "continue",
+                        "input-surface control group on "
+                        f"{top.get('endpoint', '')}: "
+                        f"{top.get('classes', 'several')} input classes share "
+                        f"the same response ({reason})",
+                        [
+                            "repeat the same confirmed input field with a "
+                            "single-row convergence clause (e.g. LIMIT 1/TOP 1), "
+                            "change the payload grammar tier, body type or "
+                            "parameter location, and compare full responses"
+                        ],
+                    )
+                gap = file_gaps[0]
                 return (
                     "continue",
-                    "input-surface control group on "
-                    f"{top.get('method', '')} {top.get('endpoint', '')}: "
-                    f"{top.get('classes', 'several')} input classes share the same "
-                    f"response ({reason})",
+                    "file-read primitive confirmed "
+                    f"({', '.join(gap.get('confirmed_classes') or [])}) but "
+                    f"target classes {', '.join(gap.get('untested') or [])} "
+                    f"remain untested on {gap.get('param')} ({reason})",
                     [
-                        "repeat the same confirmed input field with a "
-                        "single-row convergence clause (e.g. LIMIT 1/TOP 1), "
-                        "change the payload grammar tier, body type or "
-                        "parameter location, and compare full responses"
+                        "test one representative per untested file target "
+                        f"class ({', '.join(gap.get('untested') or [])}) on "
+                        f"{gap.get('param')} in a batch and compare full "
+                        "responses; do not repeat depth/encoding variants of "
+                        "the confirmed class"
                     ],
                 )
         raw_remaining = payload.get("remaining_work")

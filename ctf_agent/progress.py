@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Iterable
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
 
 from .jsonutil import canonical_json, sha256_hex
 
@@ -774,3 +774,177 @@ def input_surface_controls(
             )
     controls.sort(key=lambda item: (-int(item["classes"]), str(item["endpoint"])))
     return controls[:max_groups]
+
+
+# Generic file-target classes.  These are coverage dimensions, not file names:
+# the model still chooses which representative path to test in each class.
+FILE_TARGET_CLASSES = (
+    "system_file",
+    "log_file",
+    "source_code",
+    "flag_common",
+    "other",
+)
+
+_FILE_PARAM_KEYS = {
+    "file", "filename", "path", "page", "lang", "language", "include",
+    "template", "view", "load", "read", "download", "doc", "document",
+    "log", "dir", "source",
+}
+
+
+def file_target_class(value: str) -> str:
+    """Classify one file-like input value into a generic target class."""
+    text = unquote_plus(str(value or "")).lower()
+    if (
+        "/var/log/" in text
+        or text.endswith(".log")
+        or "access.log" in text
+        or "error.log" in text
+    ):
+        return "log_file"
+    if any(
+        item in text
+        for item in ("/etc/", "/proc/", "/var/log/", "win.ini", "boot.ini",
+                     "system32", "/root/", "/home/")
+    ):
+        return "system_file"
+    if any(item in text for item in ("flag", "challenge", "secret")):
+        return "flag_common"
+    if any(
+        item in text
+        for item in ("config", "index", "app", "www", "backup", "source",
+                     "include", "template", ".php", ".py", ".js", ".conf",
+                     ".env", ".ini", ".yml", ".yaml", ".bak", ".zip", ".tar",
+                     ".sql", ".json", ".xml")
+    ):
+        return "source_code"
+    return "other"
+
+
+def _file_params(arguments: Any) -> list[tuple[str, str]]:
+    args = arguments if isinstance(arguments, dict) else {}
+    found: list[tuple[str, str]] = []
+
+    def add(item: Any) -> None:
+        if not isinstance(item, dict):
+            return
+        for key, value in item.items():
+            if str(key).lower() in _FILE_PARAM_KEYS:
+                found.append((str(key).lower(), str(value)))
+
+    url = str(args.get("url") or args.get("base_url") or "")
+    for key, value in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+        if key.lower() in _FILE_PARAM_KEYS:
+            found.append((key.lower(), value))
+    add(args.get("params"))
+    data = args.get("data")
+    if isinstance(data, str):
+        for key, value in parse_qsl(data, keep_blank_values=True):
+            if key.lower() in _FILE_PARAM_KEYS:
+                found.append((key.lower(), value))
+    else:
+        add(data)
+    return found
+
+
+def file_target_coverage(
+    actions: Iterable[tuple[str, Any, Any]],
+    *,
+    max_actions: int = 200,
+) -> list[dict[str, Any]]:
+    """Coverage of file-like inputs by generic target class.
+
+    A confirmed arbitrary-file-read primitive (for example, a system file)
+    does not mean the *other* target classes were tested.  This ledger counts
+    which classes were attempted and which responses differed from the
+    dominant baseline, so the planner can choose one representative per
+    untested class instead of repeating depth/encoding variants of the class
+    that already worked.  It records class names and counts only; it never
+    embeds a challenge-specific path.
+    """
+    recent = list(actions)[-max_actions:] if max_actions > 0 else list(actions)
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for tool_id, arguments, result in recent:
+        tool = str(tool_id or "")
+        if tool not in {"http.request", "http.download"}:
+            continue
+        args = arguments if isinstance(arguments, dict) else {}
+        payload = result if isinstance(result, dict) else {}
+        metadata = payload.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+        url = str(args.get("url") or args.get("base_url") or metadata.get("final_url") or "")
+        if not url:
+            continue
+        endpoint = request_endpoint(url)
+        fingerprint = result_fingerprint(tool, payload)
+        preview = str(payload.get("preview") or "")
+        status = metadata.get("status_code")
+        for key, value in _file_params(args):
+            group = groups.setdefault(
+                (endpoint, key),
+                {"endpoint": endpoint, "param": key, "classes": {}},
+            )
+            bucket = group["classes"].setdefault(
+                file_target_class(value),
+                {"values": set(), "fingerprints": {}, "statuses": set(),
+                 "flag_like": False},
+            )
+            bucket["values"].add(value)
+            bucket["fingerprints"][fingerprint] = (
+                bucket["fingerprints"].get(fingerprint, 0) + 1
+            )
+            if isinstance(status, int):
+                bucket["statuses"].add(status)
+            if "flag{" in preview.lower():
+                bucket["flag_like"] = True
+
+    result_rows: list[dict[str, Any]] = []
+    for group in groups.values():
+        total_fingerprints: dict[str, int] = {}
+        for bucket in group["classes"].values():
+            for fingerprint, count in bucket["fingerprints"].items():
+                total_fingerprints[fingerprint] = (
+                    total_fingerprints.get(fingerprint, 0) + count
+                )
+        if not total_fingerprints:
+            continue
+        dominant = max(total_fingerprints, key=total_fingerprints.get)
+        classes: dict[str, dict[str, Any]] = {}
+        confirmed: list[str] = []
+        tried_total = 0
+        for name, bucket in group["classes"].items():
+            tried_total += sum(bucket["fingerprints"].values())
+            hits = sum(
+                count for fingerprint, count in bucket["fingerprints"].items()
+                if fingerprint != dominant
+            )
+            classes[name] = {
+                "tried": sum(bucket["fingerprints"].values()),
+                "distinct": len(bucket["values"]),
+                "hits": hits,
+                "statuses": sorted(bucket["statuses"]),
+                "flag_like": bucket["flag_like"],
+            }
+            if hits or bucket["flag_like"]:
+                confirmed.append(name)
+        untested = [name for name in FILE_TARGET_CLASSES if name not in classes]
+        result_rows.append(
+            {
+                "endpoint": group["endpoint"],
+                "param": group["param"],
+                "classes": classes,
+                "confirmed_classes": sorted(confirmed),
+                "untested": untested,
+                "tried_total": tried_total,
+            }
+        )
+    result_rows.sort(
+        key=lambda item: (
+            -len(item["confirmed_classes"]),
+            -int(bool(item["untested"])),
+            -item["tried_total"],
+        )
+    )
+    return result_rows[:6]
