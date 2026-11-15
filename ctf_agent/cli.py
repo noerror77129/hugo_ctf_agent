@@ -55,6 +55,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--run-id")
     run.add_argument("--carryover-run")
     run.add_argument("--carryover-ref", action="append", default=[])
+    run.add_argument("--carryover-cross-instance", action="store_true")
 
     status = sub.add_parser("status", help="show a run summary")
     status.add_argument("run_id")
@@ -256,6 +257,9 @@ def _run_command(args: argparse.Namespace) -> int:
             run_id=args.run_id,
             carryover_run_id=args.carryover_run,
             carryover_refs=args.carryover_ref,
+            allow_cross_instance_carryover=bool(
+                getattr(args, "carryover_cross_instance", False)
+            ),
             baseline_correct_flag_count=baseline,
             official_flag_count=flag_count,
             official_correct_flag_count=official_correct,

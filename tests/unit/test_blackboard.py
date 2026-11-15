@@ -15,6 +15,9 @@ from ctf_agent.contracts import (
     Claim,
     ClaimStatus,
     ClaimStrength,
+    Fact,
+    FactKind,
+    FactStatus,
     ObservationSource,
     RunStatus,
     SnapshotLimits,
@@ -511,3 +514,79 @@ def test_reset_progress_drops_previous_task_completion(board: Blackboard):
     run = board.get_run(current.run_id)
     assert run.official_correct_flag_count == 0
     assert run.official_is_completed is False
+
+
+def test_cross_run_primitive_memory_is_sanitized_and_requires_opt_in(board: Blackboard):
+    first = make_run(board)
+    decision = TaskDecision(
+        kind="act",
+        direction="injection",
+        hypothesis="log poisoning may execute",
+        objective="confirm execution",
+        expected_observation="command output",
+        allowed_capabilities=["http.request"],
+        target_scope_ref=first.scope.scope_id,
+        max_tool_calls=2,
+        max_seconds=30,
+    )
+    task = board.create_task(first, decision, "task-memory")
+    budget = board.budget_state(first.run_id)
+    call = ToolCall(
+        action_id="act-memory",
+        run_id=first.run_id,
+        task_id=task.task_id,
+        tool_id="http.request",
+        tool_version="1",
+        arguments={
+            "method": "GET",
+            "url": "http://127.0.0.1:8080/poison.php",
+            "headers": {"User-Agent": "<?php system($_GET['c']); ?>", "Cookie": "sid=secret"},
+        },
+        idempotency_key="idem-memory",
+    )
+    board.reserve_action(task, call, budget)
+    board.start_action("act-memory")
+    board.finish_action(
+        "act-memory",
+        ToolResult(
+            action_id="act-memory",
+            tool_id="http.request",
+            tool_version="1",
+            status=ToolResultStatus.OK,
+            preview="uid=33",
+            metadata={"status_code": 200, "url": "http://127.0.0.1:8080/poison.php"},
+            raw_complete=True,
+        ),
+        ActionStatus.OBSERVED,
+        "none",
+    )
+    board.add_fact(
+        Fact(
+            fact_id="fact-memory",
+            run_id=first.run_id,
+            kind=FactKind.PRIMITIVE,
+            title="log poisoning execution",
+            data={},
+            status=FactStatus.UNVERIFIED,
+            observation_source=ObservationSource.TARGET_DIRECT,
+            source_action_id="act-memory",
+            fact_hash=sha256_hex("memory"),
+        )
+    )
+
+    with pytest.raises(Exception):
+        make_run(board, instance_id="inst-other", carryover_run_id=first.run_id)
+    second = make_run(
+        board,
+        instance_id="inst-other",
+        carryover_run_id=first.run_id,
+        allow_cross_instance_carryover=True,
+    )
+    entries = board.carryover_primitive_memory(second.run_id)
+    assert entries
+    entry = entries[0]
+    assert entry["tool_id"] == "http.request"
+    assert entry["status"] == "unverified"
+    assert entry["arguments"]["headers"]["Cookie"] == "<redacted>"
+    assert "<?php" in entry["arguments"]["headers"]["User-Agent"]
+    assert entry["source_run_id"] == first.run_id

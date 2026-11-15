@@ -163,6 +163,17 @@ class TargetExecTool(_PivotBase):
                         },
                         "headers": {"type": "object"},
                         "cookies": {"type": "object"},
+                        "baseline_sha256": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128,
+                            "description": "optional baseline body sha256; confirmation is body_sha256 != this value",
+                        },
+                        "expect_contains": {
+                            "type": "string",
+                            "maxLength": 512,
+                            "description": "optional marker expected in the command output",
+                        },
                         "verify_tls": {"type": "boolean"},
                         "timeout_seconds": {"type": "number", "minimum": 0.1, "maximum": 120},
                     },
@@ -249,6 +260,14 @@ class TargetExecTool(_PivotBase):
                     content=request_body.encode() if request_body is not None else None,
                 ) as response:
                     body, truncated = _read_capped(response, self.spec().max_output_bytes)
+                    body_sha = hashlib.sha256(body).hexdigest()
+                    expect = args.get("expect_contains")
+                    baseline = args.get("baseline_sha256")
+                    confirmed = None
+                    if expect is not None:
+                        confirmed = str(expect) in body.decode("utf-8", "replace")
+                    elif baseline:
+                        confirmed = body_sha != str(baseline)
                     return self._result(
                         ctx,
                         action_id,
@@ -260,6 +279,7 @@ class TargetExecTool(_PivotBase):
                         metadata={
                             "method": method,
                             "target_side_execution": True,
+                            "execution_confirmed": confirmed,
                             "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
                             "command_bytes": len(command),
                             "encoding": encoding,

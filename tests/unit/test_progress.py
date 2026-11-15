@@ -855,16 +855,16 @@ def test_working_state_surfaces_encoding_gap(board: Blackboard):
     assert all("etc/passwd" not in hint for hint in hints)
 
 
-def _primitive_fact(run, suffix="rce"):
+def _primitive_fact(run, suffix="rce", status=FactStatus.VERIFIED):
     return Fact(
         fact_id=f"fact-{suffix}",
         run_id=run.run_id,
         kind=FactKind.PRIMITIVE,
         title="synthetic target-side execution",
         data={},
-        status=FactStatus.VERIFIED,
+        status=status,
         observation_source=ObservationSource.TARGET_DIRECT,
-        fact_hash=sha256_hex(suffix),
+        fact_hash=sha256_hex(suffix + status.value),
     )
 
 
@@ -886,4 +886,17 @@ def test_working_state_does_not_surface_pivot_without_authorization(board: Black
     board.add_fact(_primitive_fact(run))
     state = board.working_state(run.run_id)
     assert state["pivot_capability"]["authorized"] is False
+    assert all("target.exec" not in hint for hint in state["next_candidates"])
+
+
+def test_working_state_does_not_confirm_unverified_primitive(board: Blackboard):
+    scope = make_scope(
+        allowed_hosts=["target.test"],
+        allowed_pivot_cidrs=["10.20.0.0/16"],
+    )
+    run = make_run(board, scope=scope)
+    board.add_fact(_primitive_fact(run, status=FactStatus.UNVERIFIED))
+    state = board.working_state(run.run_id)
+    assert state["pivot_capability"]["authorized"] is True
+    assert state["pivot_capability"]["confirmed"] is False
     assert all("target.exec" not in hint for hint in state["next_candidates"])

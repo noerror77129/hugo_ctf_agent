@@ -202,6 +202,8 @@ def _scope_signature(scope: Scope) -> tuple:
         scope.allow_insecure_tls,
         scope.allow_broad_cidrs,
         scope.allow_raw_tcp,
+        tuple(scope.allowed_pivot_cidrs),
+        tuple(scope.allowed_pivot_hosts),
     )
 
 
@@ -218,6 +220,7 @@ def create_run(
     run_id: str | None = None,
     carryover_run_id: str | None = None,
     carryover_refs: list[str] | None = None,
+    allow_cross_instance_carryover: bool = False,
     baseline_correct_flag_count: int = 0,
     official_flag_count: int = 0,
     official_correct_flag_count: int = 0,
@@ -232,12 +235,21 @@ def create_run(
             effective_instance = old.instance_id
         if old.challenge_id != challenge.challenge_id:
             raise ConfigError("carryover run has a different challenge_id")
-        if old.instance_id != effective_instance:
-            raise ConfigError("carryover is only allowed for the same instance_id")
+        if (
+            old.instance_id != effective_instance
+            and not allow_cross_instance_carryover
+        ):
+            raise ConfigError(
+                "carryover is only allowed for the same instance_id "
+                "(set allow_cross_instance_carryover for same-target primitive memory)"
+            )
         if platform_name and old.platform and old.platform != platform_name:
             raise ConfigError("carryover run has a different platform")
-        if old.target != target:
-            raise ConfigError("carryover run has a different target")
+        if old.target != target and not allow_cross_instance_carryover:
+            raise ConfigError(
+                "carryover run has a different target "
+                "(allowed with cross-instance primitive memory; host is adapted)"
+            )
         if _scope_signature(old.scope) != _scope_signature(scope):
             raise ConfigError("carryover run has a different authorization scope")
         verified_claims = {

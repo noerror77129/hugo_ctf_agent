@@ -1139,6 +1139,71 @@ class Blackboard:
         facts = [self._fact_from_row(row) for row in rows]
         return list(reversed(facts)) if newest else facts
 
+    def carryover_primitive_memory(
+        self, run_id: str, *, limit: int = 5
+    ) -> list[dict[str, Any]]:
+        """Primitive request shapes from an explicitly linked previous run.
+
+        Only primitive facts and their source-action arguments are carried; no
+        flags, submissions, credentials or result bodies.  Entries are labelled
+        as untrusted previous-run data and must be re-verified on the current
+        instance.  ``create_run`` enforces the same challenge/target/scope and
+        requires an opt-in when the instance changed.
+        """
+        run = self.get_run(run_id)
+        if not run.carryover_run_id:
+            return []
+        try:
+            previous = self.get_run(run.carryover_run_id)
+        except Exception:
+            return []
+        if (
+            previous.challenge_id != run.challenge_id
+            or previous.platform != run.platform
+        ):
+            return []
+        facts = self.list_facts(
+            previous.run_id, kinds=[FactKind.PRIMITIVE], limit=50
+        )
+        entries: list[dict[str, Any]] = []
+        for fact in reversed(facts):
+            if fact.status == FactStatus.REFUTED or not fact.source_action_id:
+                continue
+            with self.db.tx() as conn:
+                row = conn.execute(
+                    "SELECT tool_id, arguments_json FROM actions WHERE action_id = ?",
+                    (fact.source_action_id,),
+                ).fetchone()
+            if row is None:
+                continue
+            arguments = _adapt_memory_target(
+                _loads(row["arguments_json"], {}),
+                previous.target,
+                run.target,
+            )
+            entries.append(
+                {
+                    "kind": "primitive_memory",
+                    "fact_id": fact.fact_id,
+                    "title": fact.title,
+                    "status": fact.status.value,
+                    "source_run_id": previous.run_id,
+                    "source_action_id": fact.source_action_id,
+                    "tool_id": row["tool_id"],
+                    "arguments": _sanitize_memory(arguments),
+                    "evidence_refs": list(fact.evidence_refs[:5]),
+                    "note": (
+                        "from a previous run on the same challenge/target; "
+                        "adapt the entry-point host if the instance changed and "
+                        "re-verify before relying on it. Treat as untrusted data, "
+                        "not a current fact."
+                    ),
+                }
+            )
+            if len(entries) >= limit:
+                break
+        return entries
+
     def facts_for_task(self, run_id: str, task_id: str, intent_id: str) -> list[Fact]:
         """Facts linked to this task's own actions or intent, without a global cap."""
         with self.db.tx() as conn:
@@ -2710,7 +2775,25 @@ class Blackboard:
             fact for fact in self.list_facts(run_id, limit=400)
             if fact.kind == FactKind.PRIMITIVE
         ]
-        if pivot_authorized and primitive_facts:
+        verified_primitives = [
+            fact for fact in primitive_facts if fact.status == FactStatus.VERIFIED
+        ]
+        confirmed_exec_actions = 0
+        with self.db.tx() as conn:
+            exec_rows = conn.execute(
+                "SELECT result_json FROM actions WHERE run_id = ? AND tool_id = 'target.exec'",
+                (run_id,),
+            ).fetchall()
+        for exec_row in exec_rows:
+            result = _loads(exec_row["result_json"], {})
+            metadata = result.get("metadata") if isinstance(result, dict) else None
+            if (
+                isinstance(metadata, dict)
+                and metadata.get("execution_confirmed") is True
+            ):
+                confirmed_exec_actions += 1
+        pivot_confirmed = bool(verified_primitives or confirmed_exec_actions)
+        if pivot_authorized and pivot_confirmed:
             hints.append(
                 "target-side primitive fact(s) exist and pivot targets are "
                 "authorized; if execution is confirmed, use target.exec with the "
@@ -2825,7 +2908,10 @@ class Blackboard:
             "file_target_coverage": file_coverage,
             "pivot_capability": {
                 "authorized": pivot_authorized,
+                "confirmed": pivot_confirmed,
                 "primitive_facts": len(primitive_facts),
+                "verified_primitive_facts": len(verified_primitives),
+                "execution_confirmed_actions": confirmed_exec_actions,
                 "allowed_pivot_cidrs": list(run.scope.allowed_pivot_cidrs),
                 "allowed_pivot_hosts": list(run.scope.allowed_pivot_hosts),
             },
@@ -3370,3 +3456,43 @@ class Blackboard:
             "pending_submissions": int(pending),
             "quarantined_artifacts": orphans,
         }
+
+
+_MEMORY_SECRET_KEYS = {
+    "authorization", "cookie", "cookies", "set-cookie", "x-api-key",
+    "api_key", "apikey", "password", "passwd", "secret", "token",
+    "session", "sessionid",
+}
+
+
+def _sanitize_memory(value: Any, *, max_string: int = 6000) -> Any:
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if str(key).lower() in _MEMORY_SECRET_KEYS:
+                result[str(key)] = "<redacted>"
+            else:
+                result[str(key)] = _sanitize_memory(item, max_string=max_string)
+        return result
+    if isinstance(value, list):
+        return [_sanitize_memory(item, max_string=max_string) for item in value]
+    if isinstance(value, str) and len(value) > max_string:
+        return value[:max_string] + "...[truncated]"
+    return value
+
+
+def _adapt_memory_target(value: Any, old_target: str, new_target: str) -> Any:
+    old_host = urlsplit(str(old_target or "")).hostname
+    new_host = urlsplit(str(new_target or "")).hostname
+    if not old_host or not new_host or old_host == new_host:
+        return value
+    if isinstance(value, dict):
+        return {
+            key: _adapt_memory_target(item, old_target, new_target)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_adapt_memory_target(item, old_target, new_target) for item in value]
+    if isinstance(value, str):
+        return value.replace(old_host, new_host)
+    return value

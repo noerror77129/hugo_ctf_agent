@@ -776,6 +776,12 @@ class Runner:
                     item.model_dump(mode="json")
                     for item in self.deps.memory.search(run.goal, limit=5)
                 ]
+                try:
+                    memory.extend(
+                        board.carryover_primitive_memory(self.run_id, limit=3)
+                    )
+                except Exception:
+                    pass
                 snapshot = board.snapshot(
                     self.run_id,
                     limits,

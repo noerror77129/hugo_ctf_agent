@@ -1482,6 +1482,7 @@ def test_target_exec_and_pivot_http(http_target, board: Blackboard, run_fixture)
             "url": f"{base}/exec?cmd={{cmd}}",
             "command": "id; uname -a",
             "encoding": "url",
+            "expect_contains": "cmd=",
         },
         ctx,
     )
@@ -1489,6 +1490,17 @@ def test_target_exec_and_pivot_http(http_target, board: Blackboard, run_fixture)
     assert "cmd=id" in exec_result.preview
     assert exec_result.artifact_refs
     assert exec_result.metadata["target_side_execution"] is True
+    assert exec_result.metadata["execution_confirmed"] is True
+    unconfirmed = TargetExecTool().execute(
+        {
+            "url": f"{base}/exec?cmd={{cmd}}",
+            "command": "id",
+            "encoding": "url",
+            "expect_contains": "not-present-marker",
+        },
+        ctx,
+    )
+    assert unconfirmed.metadata["execution_confirmed"] is False
 
     pivot_result = PivotHttpTool().execute(
         {
