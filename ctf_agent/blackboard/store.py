@@ -2699,6 +2699,32 @@ class Blackboard:
                     f"target class ({first['untested']}) in a batch before "
                     "closing the file surface."
                 )
+        # A target class tested only with literal/absolute traversal is not
+        # exhausted: the encoding dimension is still untested (decisions.md
+        # #43).  Name encoding classes, never concrete payloads.
+        encoding_gap = None
+        for item in file_coverage:
+            for name, info in item["classes"].items():
+                tried_encodings = set(info.get("encodings") or {})
+                if (
+                    not info.get("hits")
+                    and tried_encodings
+                    and not (tried_encodings - {"plain", "absolute", "none"})
+                ):
+                    encoding_gap = (item, name, info)
+                    break
+            if encoding_gap is not None:
+                break
+        if encoding_gap is not None:
+            item, name, info = encoding_gap
+            hints.append(
+                f"file target class {name} on {item['param']} "
+                f"({item['endpoint']}) was tested only with "
+                f"{sorted(info['encodings'])} encodings and has no "
+                "distinguishing response; try the nested_dot or encoded "
+                "traversal encoding class for the same target class before "
+                "closing. Do not repeat the same encoding."
+            )
         for item in selected_surface:
             if item.get("status") in (401, 403):
                 hints.append(

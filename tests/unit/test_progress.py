@@ -773,3 +773,78 @@ def test_working_state_surfaces_file_target_gaps(board: Blackboard):
     assert any("flag_common" in hint for hint in hints), hints
     # The hint names classes, never a challenge-specific file path.
     assert all("etc/passwd" not in hint for hint in hints)
+
+
+def test_file_encoding_classification_is_generic():
+    assert progress.file_encoding_class("../../../../etc/passwd") == "plain"
+    assert progress.file_encoding_class("/etc/passwd") == "absolute"
+    assert progress.file_encoding_class("....//....//etc/passwd") == "nested_dot"
+    assert progress.file_encoding_class("..%2f..%2fetc/passwd") == "encoded"
+    assert progress.file_encoding_class("en") == "none"
+
+
+def test_file_coverage_tracks_untested_encodings():
+    coverage = progress.file_target_coverage(
+        [
+            _file_action("en", "error"),
+            _file_action("../../../../etc/passwd", "error"),
+            _file_action("/etc/passwd", "error"),
+        ]
+    )
+    top = coverage[0]
+    system = top["classes"]["system_file"]
+    assert set(system["encodings"]) == {"plain", "absolute"}
+    assert "nested_dot" in system["untested_encodings"]
+    assert "encoded" in system["untested_encodings"]
+    assert system["hits"] == 0
+
+
+def test_working_state_surfaces_encoding_gap(board: Blackboard):
+    run = make_run(
+        board,
+        target="http://target.test/",
+        budget=make_budget(max_tool_calls_per_task=20, max_tool_calls=40),
+    )
+    decision = TaskDecision(
+        kind="act",
+        direction="file-read",
+        hypothesis="plain traversal may be filtered",
+        objective="cover encoding classes",
+        expected_observation="a response that differs by encoding class",
+        allowed_capabilities=["http.request"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=20,
+        max_seconds=60,
+    )
+    task = board.create_task(run, decision, "task-encoding-gap")
+    budget = board.budget_state(run.run_id)
+
+    def record(action_id, value):
+        call = ToolCall(
+            action_id=action_id, run_id=run.run_id, task_id=task.task_id,
+            tool_id="http.request", tool_version="1",
+            arguments={"method": "GET", "url": "http://target.test/services.php",
+                       "params": {"lang": value}},
+            idempotency_key=f"idem-{action_id}",
+        )
+        board.reserve_action(task, call, budget)
+        board.start_action(action_id)
+        board.finish_action(
+            action_id,
+            ToolResult(
+                action_id=action_id, tool_id="http.request", tool_version="1",
+                status=ToolResultStatus.OK, preview="error",
+                metadata={"status_code": 200, "body_sha256": "error"},
+                raw_complete=True,
+            ),
+            ActionStatus.OBSERVED, "none",
+        )
+
+    record("act-enc-1", "en")
+    record("act-enc-2", "../../../../etc/passwd")
+    record("act-enc-3", "/etc/passwd")
+
+    state = board.working_state(run.run_id)
+    hints = state["next_candidates"]
+    assert any("nested_dot or encoded" in hint for hint in hints), hints
+    assert all("etc/passwd" not in hint for hint in hints)

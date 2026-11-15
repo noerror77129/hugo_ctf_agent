@@ -699,9 +699,25 @@ class LlmExecutor:
             if isinstance(working_state, dict)
             else []
         )
+        encoding_gaps: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+        if isinstance(working_state, dict):
+            for item in working_state.get("file_target_coverage") or []:
+                if not isinstance(item, dict):
+                    continue
+                for name, info in (item.get("classes") or {}).items():
+                    if not isinstance(info, dict):
+                        continue
+                    tried = set(info.get("encodings") or {})
+                    if (
+                        not info.get("hits")
+                        and tried
+                        and not (tried - {"plain", "absolute", "none"})
+                    ):
+                        encoding_gaps.append((item, str(name), info))
+                        break
         if (
             verdict == "refocus"
-            and (controls or file_gaps)
+            and (controls or file_gaps or encoding_gaps)
             and budget_now.tool_calls_remaining > 0
         ):
             # A confirmed class is not the whole surface.  Do not let the
@@ -726,19 +742,34 @@ class LlmExecutor:
                             "parameter location, and compare full responses"
                         ],
                     )
-                gap = file_gaps[0]
+                if file_gaps:
+                    gap = file_gaps[0]
+                    return (
+                        "continue",
+                        "file-read primitive confirmed "
+                        f"({', '.join(gap.get('confirmed_classes') or [])}) but "
+                        f"target classes {', '.join(gap.get('untested') or [])} "
+                        f"remain untested on {gap.get('param')} ({reason})",
+                        [
+                            "test one representative per untested file target "
+                            f"class ({', '.join(gap.get('untested') or [])}) on "
+                            f"{gap.get('param')} in a batch and compare full "
+                            "responses; do not repeat depth/encoding variants of "
+                            "the confirmed class"
+                        ],
+                    )
+                gap_item, gap_class, gap_info = encoding_gaps[0]
+                tried = sorted((gap_info.get("encodings") or {}).keys())
                 return (
                     "continue",
-                    "file-read primitive confirmed "
-                    f"({', '.join(gap.get('confirmed_classes') or [])}) but "
-                    f"target classes {', '.join(gap.get('untested') or [])} "
-                    f"remain untested on {gap.get('param')} ({reason})",
+                    f"file target class {gap_class} on "
+                    f"{gap_item.get('param')} was tested only with {tried} "
+                    f"encodings and has no distinguishing response ({reason})",
                     [
-                        "test one representative per untested file target "
-                        f"class ({', '.join(gap.get('untested') or [])}) on "
-                        f"{gap.get('param')} in a batch and compare full "
-                        "responses; do not repeat depth/encoding variants of "
-                        "the confirmed class"
+                        f"try nested_dot or encoded traversal encoding classes "
+                        f"for the same target class {gap_class} on "
+                        f"{gap_item.get('param')} before closing; do not repeat "
+                        "the same encoding"
                     ],
                 )
         raw_remaining = payload.get("remaining_work")

@@ -786,6 +786,8 @@ FILE_TARGET_CLASSES = (
     "other",
 )
 
+FILE_ENCODING_CLASSES = ("plain", "absolute", "nested_dot", "encoded", "none")
+
 _FILE_PARAM_KEYS = {
     "file", "filename", "path", "page", "lang", "language", "include",
     "template", "view", "load", "read", "download", "doc", "document",
@@ -820,6 +822,33 @@ def file_target_class(value: str) -> str:
     ):
         return "source_code"
     return "other"
+
+
+def file_encoding_class(value: str) -> str:
+    """Classify traversal/encoding style without naming a payload.
+
+    ``plain`` is a literal ``../``; ``absolute`` is a rooted path;
+    ``nested_dot`` covers nested-dot forms such as ``....//``; ``encoded``
+    covers percent/double-encoded dots or slashes.  These are the generic
+    encoding dimensions a file-inclusion input must cover before the target
+    class is called exhausted.
+    """
+    text = unquote_plus(str(value or "")).lower()
+    raw = str(value or "").lower()
+    if (
+        "%2e" in raw or "%252e" in raw or "%2f" in raw or "%252f" in raw
+        or "..%2f" in raw or "..%5c" in raw
+    ):
+        return "encoded"
+    if "....//" in text or "....\\" in text or "..././" in text or "..;/" in text:
+        return "nested_dot"
+    if text.startswith("/") or text.startswith("\\") or (
+        len(text) > 2 and text[1] == ":" and text[2] in {"/", "\\"}
+    ):
+        return "absolute"
+    if "../" in text or "..\\" in text:
+        return "plain"
+    return "none"
 
 
 def _file_params(arguments: Any) -> list[tuple[str, str]]:
@@ -886,14 +915,23 @@ def file_target_coverage(
                 (endpoint, key),
                 {"endpoint": endpoint, "param": key, "classes": {}},
             )
+            target_class = file_target_class(value)
+            encoding = file_encoding_class(value)
             bucket = group["classes"].setdefault(
-                file_target_class(value),
+                target_class,
                 {"values": set(), "fingerprints": {}, "statuses": set(),
-                 "flag_like": False},
+                 "flag_like": False, "encodings": {}},
             )
             bucket["values"].add(value)
             bucket["fingerprints"][fingerprint] = (
                 bucket["fingerprints"].get(fingerprint, 0) + 1
+            )
+            enc_bucket = bucket["encodings"].setdefault(
+                encoding, {"values": set(), "fingerprints": {}}
+            )
+            enc_bucket["values"].add(value)
+            enc_bucket["fingerprints"][fingerprint] = (
+                enc_bucket["fingerprints"].get(fingerprint, 0) + 1
             )
             if isinstance(status, int):
                 bucket["statuses"].add(status)
@@ -910,7 +948,16 @@ def file_target_coverage(
                 )
         if not total_fingerprints:
             continue
-        dominant = max(total_fingerprints, key=total_fingerprints.get)
+        # Prefer the benign/'other' class as the comparison baseline.  A file
+        # class whose response happens to be the majority (for example, the
+        # only responses collected so far) must not become its own baseline.
+        baseline_bucket = group["classes"].get("other")
+        baseline_fingerprints = (
+            baseline_bucket["fingerprints"]
+            if baseline_bucket and baseline_bucket["fingerprints"]
+            else total_fingerprints
+        )
+        dominant = max(baseline_fingerprints, key=baseline_fingerprints.get)
         classes: dict[str, dict[str, Any]] = {}
         confirmed: list[str] = []
         tried_total = 0
@@ -920,12 +967,27 @@ def file_target_coverage(
                 count for fingerprint, count in bucket["fingerprints"].items()
                 if fingerprint != dominant
             )
+            encodings: dict[str, dict[str, int]] = {}
+            for enc_name, enc_bucket in bucket["encodings"].items():
+                encodings[enc_name] = {
+                    "tried": sum(enc_bucket["fingerprints"].values()),
+                    "hits": sum(
+                        count
+                        for fingerprint, count in enc_bucket["fingerprints"].items()
+                        if fingerprint != dominant
+                    ),
+                }
             classes[name] = {
                 "tried": sum(bucket["fingerprints"].values()),
                 "distinct": len(bucket["values"]),
                 "hits": hits,
                 "statuses": sorted(bucket["statuses"]),
                 "flag_like": bucket["flag_like"],
+                "encodings": encodings,
+                "untested_encodings": [
+                    item for item in FILE_ENCODING_CLASSES
+                    if item not in encodings
+                ],
             }
             if hits or bucket["flag_like"]:
                 confirmed.append(name)

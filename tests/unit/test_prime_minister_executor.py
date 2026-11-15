@@ -779,3 +779,55 @@ def test_progress_audit_refocus_overridden_by_file_targets(board):
     )
     assert "flag_common" in last_prompt
     assert "one representative" in last_prompt
+
+
+def test_progress_audit_refocus_overridden_by_encoding_gap(board):
+    from helpers import make_agent
+
+    run = make_run(board)
+    decision = TaskDecision(
+        kind="act",
+        hypothesis="audit",
+        objective="cover encoding classes",
+        expected_observation="a response that differs by encoding class",
+        allowed_capabilities=["fixture.replay"],
+        target_scope_ref=run.scope.scope_id,
+        max_tool_calls=3,
+        max_seconds=60,
+    )
+    task = board.create_task(run, decision, "task-audit-encodings")
+    script = ScriptedModelGateway()
+    script.roles.add("auditor")
+    script.add("executor", _tool_call())
+    script.add("auditor", _audit_decision("refocus"))
+    script.add("executor", {"kind": "done", "summary": "continued", "claims": []})
+    executor = LlmExecutor(
+        script,
+        build_catalog(profile="test"),
+        make_agent(progress_audit_every_steps=1),
+    )
+    sink = _ExecSink(
+        file_target_coverage=[
+            {
+                "param": "lang",
+                "endpoint": "http://target.test/services.php",
+                "confirmed_classes": [],
+                "untested": ["flag_common"],
+                "classes": {
+                    "system_file": {
+                        "hits": 0,
+                        "encodings": {"plain": {"tried": 1}, "absolute": {"tried": 1}},
+                    }
+                },
+            }
+        ]
+    )
+    outcome = executor.run_task(task, decision, sink, sink.budget_state())
+    assert outcome.stop_reason == "objective_met"
+    last_prompt = "\n".join(
+        str(message.get("content", ""))
+        for message in [
+            item for item in script.prompts if item["purpose"] == "tool_selection"
+        ][-1]["messages"]
+    )
+    assert "nested_dot or encoded" in last_prompt

@@ -43,7 +43,7 @@ PM_SYSTEM = """你是 CTF/靶场单题 run 的唯一全局决策者（丞相）�
 23. 当 frontier 为空、或同一方向连续失败时，先用 `kb.search` 查离线方法论（通用 HTTP/认证/SSRF 等），再决定下一步；KB 只提供通用手法，不能当作本题事实或答案。
 24. 同一主机的多个不同端点/端口连续出现应用层超时或 0 字节回读时，先按“实例可能衰减”处理：把这些观察记为 inconclusive，回收/重开平台实例并用基线端点复测；实例健康未确认前，不要据此关闭方向或耗尽剩余预算。
 25. 当 working_state.input_surface_controls 非空时，下一个 act 必须包含一个改变结果集基数或响应形状的对照实验（优先 `workbench.run` 批量执行）：对同一已确认输入字段，至少比较一次普通多行载荷与加单行收敛子句（如 LIMIT 1/TOP 1）的版本，并确保注释终止合法（`-- -` 或 `#`）；不得在完成该对照前把输入面记为无信息或换方向。
-26. 当 working_state.file_target_coverage 显示文件参数已确认一个目标类（如系统文件）但仍有未测类（flag 文件、源码/配置、日志、进程元数据）时，下一个 act 必须用批量工具每类测一个代表；不得重复已确认类的深度/编码变体。目标类只描述要测的类别，具体路径由你根据当前证据选择。
+26. 当 working_state.file_target_coverage 显示文件参数已确认一个目标类（如系统文件）但仍有未测类（flag 文件、源码/配置、日志、进程元数据）时，下一个 act 必须用批量工具每类测一个代表；不得重复已确认类的深度/编码变体。若某目标类只测过 plain/absolute 编码且未命中，先换 nested_dot/encoded 编码类再换目标类。目标类与编码类只描述维度，具体路径由你根据当前证据选择。
 
 输出格式：只输出一个 JSON 对象，不要 markdown 代码围栏，不要任何解释性文字。
 
@@ -79,7 +79,7 @@ EXECUTOR_SYSTEM = """你是兵部执行器，只执行丞相批准的单个任�
    - 400/401/403 的固定错误体是契约/鉴权信号：400“未知操作/参数错误”表示请求形状不对；401/403 表示需要认证或权限，下一步是复用 working_credentials/session 或做有界 key/凭据枚举，不是继续换路径。
    - 同一主机的多个端点/端口连续应用层超时或 0 字节回读：这是实例健康信号，不是方向否定证据；把这些结果记为 inconclusive，并在交还丞相时说明需要实例复检，不要用超时证明方向不可行。
    - working_state.input_surface_controls 表示多个输入类共享同一错误响应；这是对照组，不是方向否定。继续改变载荷语法层、结果集基数或请求形状；对同一已确认输入字段，至少比较一次普通多行载荷与加单行收敛子句（如 LIMIT 1/TOP 1）的版本，并确保注释终止合法（`-- -` 或 `#`）；优先用 `workbench.run` 批量跑完，不要把它当成重复动作。
-   - working_state.file_target_coverage 表示文件类输入的覆盖账本：已确认一个目标类（如系统文件可读）不代表其他目标类（flag 文件、源码/配置、日志、进程元数据）不存在。按未测类各测一个代表，优先 `workbench.run` 批量执行；不要重复同一类的 `....//` 深度或编码变体。具体路径由你根据当前证据选择。
+   - working_state.file_target_coverage 表示文件类输入的覆盖账本：已确认一个目标类（如系统文件可读）不代表其他目标类（flag 文件、源码/配置、日志、进程元数据）不存在。按未测类各测一个代表，优先 `workbench.run` 批量执行；不要重复同一类的深度或编码变体。若某目标类只测过 plain/absolute 编码且未命中，先换 nested_dot/encoded 编码类再换目标类。具体路径由你根据当前证据选择。
    - `artifact.read` 只在需要补齐 preview 时读关键片段；不要对同一个 artifact 反复整块读取，读完就继续 HTTP 验证。
    - Web 入口：读完整 HTML/JS，用 `js.extract_endpoints` 提取 `fetch`/`axios`/`XMLHttpRequest`、form action、href、script src；批量状态用 `http.probe_paths`；候选端点再用 `http.request` 取完整原文。不要只根据可见导航挑一个路由反复打。JSON 响应或服务清单用 `surface.extract` 提取 endpoint/host/host:port，把跨服务线索变成事实。
    - 路径/参数/用户名/口令/注入/上传/JWT 候选先用 `wordlist.read` 取本地字典，不要手写十几条小表；按 `offset`/`limit` 分批读。
@@ -148,6 +148,7 @@ PROGRESS_AUDIT_SYSTEM = """你是独立的进度审计员。你不执行工具�
 - 相同响应但输入类不同（载荷语法层、Content-Type、参数位置、结果集基数）时，这是对照实验，不是重复；只要计划里还有未测试的输入类，必须判 continue，并在 remaining_work 中列出该输入类。
 - 同一端点多个输入类返回相同 4xx/5xx 正文时，优先要求在 remaining_work 中补“改变结果集基数/响应形状”的对照（收敛子句、body 类型、参数位置），不要判 refocus。
 - 文件类输入已确认某个目标类可读（如系统文件）但其他目标类（flag 文件、源码/配置、日志）未测时，判 continue，并在 remaining_work 列出未测类；不要把同一类的深度/编码变体当新信息。
+- 某文件目标类只测过 plain/absolute 编码且未命中时，先要求在 remaining_work 中换 nested_dot/encoded 编码类；同一目标类的不同编码是区分性维度，不是重复。
 - 403/400/超时本身不证伪方向，但连续重复同样的失败属于 refocus。
 - 只输出 JSON：{"decision":"continue|refocus|completed|blocked","reason":"一句话依据","remaining_work":["..."]}
 """
