@@ -266,3 +266,5 @@
 - 边界：本轮只实现 HTTP relay；没有 SOCKS5/TCP 转发、SSH 客户端、持久命令会话或多跳链路。`target.exec` 一次一个命令；`pivot.http` 要求目标侧已存在可按 URL 模板驱动的 tunnel。更复杂的能力继续留在后续实验路径。
 - 通用性：工具参数由模型从证据中提供；没有 b-01 的 `/backup/tunnel.php`、`172.18.0.4` 或任何凭据。安全上仍是 deny-by-default；启用 `enable_pivot` 但没有 pivot 授权时工具会拒绝目标。
 - 验证：新增 scope/precheck 单测和本地 HTTP 服务器合同测试（命令替换、目标 URL 编码、scope 拒绝、artifact 证据）；全套 294 项通过。b-01 的端到端验证取决于 agent 是否能从证据中发现执行原语/tunnel，这属于发现能力，不在工具里写死。
+
+- 行为观察（b-01 pivot 首轮）：agent 用日志投毒拿到了 `www-data` 命令执行（UA 注入 + include access.log + `id` 返回 uid=33），但整轮没有使用 `target.exec`/`pivot.http`，也没有从 RCE 主机读取路由/hosts/内网服务；30 分钟墙钟在 RCE 后耗尽。补充通用提示：`working_state.pivot_capability`（仅在 scope 显式授权 pivot 且已有 primitive 事实时出现）要求后续命令优先用 `target.exec` 复用同一原语，并先读取目标网络配置、做有界内网发现，再用 `pivot.http` 测试已发现的 tunnel。仍不写入任何 tunnel/内网路径。

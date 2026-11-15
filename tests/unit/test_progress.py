@@ -5,13 +5,18 @@ from ctf_agent import progress
 from ctf_agent.blackboard.store import Blackboard
 from ctf_agent.contracts import (
     ActionStatus,
+    Fact,
+    FactKind,
+    FactStatus,
+    ObservationSource,
     TaskDecision,
     ToolCall,
     ToolResult,
     ToolResultStatus,
 )
+from ctf_agent.jsonutil import sha256_hex
 
-from helpers import make_budget, make_run
+from helpers import make_budget, make_run, make_scope
 
 
 def _action(url: str, body: str, *, params=None, method: str = "GET"):
@@ -848,3 +853,37 @@ def test_working_state_surfaces_encoding_gap(board: Blackboard):
     hints = state["next_candidates"]
     assert any("nested_dot or encoded" in hint for hint in hints), hints
     assert all("etc/passwd" not in hint for hint in hints)
+
+
+def _primitive_fact(run, suffix="rce"):
+    return Fact(
+        fact_id=f"fact-{suffix}",
+        run_id=run.run_id,
+        kind=FactKind.PRIMITIVE,
+        title="synthetic target-side execution",
+        data={},
+        status=FactStatus.VERIFIED,
+        observation_source=ObservationSource.TARGET_DIRECT,
+        fact_hash=sha256_hex(suffix),
+    )
+
+
+def test_working_state_surfaces_pivot_capability(board: Blackboard):
+    scope = make_scope(
+        allowed_hosts=["target.test"],
+        allowed_pivot_cidrs=["10.20.0.0/16"],
+    )
+    run = make_run(board, scope=scope)
+    board.add_fact(_primitive_fact(run))
+    state = board.working_state(run.run_id)
+    assert state["pivot_capability"]["authorized"] is True
+    assert state["pivot_capability"]["primitive_facts"] >= 1
+    assert any("target.exec" in hint for hint in state["next_candidates"])
+
+
+def test_working_state_does_not_surface_pivot_without_authorization(board: Blackboard):
+    run = make_run(board)
+    board.add_fact(_primitive_fact(run))
+    state = board.working_state(run.run_id)
+    assert state["pivot_capability"]["authorized"] is False
+    assert all("target.exec" not in hint for hint in state["next_candidates"])

@@ -2699,6 +2699,27 @@ class Blackboard:
                     f"target class ({first['untested']}) in a batch before "
                     "closing the file surface."
                 )
+        # A confirmed primitive plus an explicit pivot authorization should
+        # make the execution/pivot tools and the post-execution network
+        # discovery step visible.  This is a capability cue, not a target
+        # recipe: no tunnel path or internal host is named.
+        pivot_authorized = bool(
+            run.scope.allowed_pivot_cidrs or run.scope.allowed_pivot_hosts
+        )
+        primitive_facts = [
+            fact for fact in self.list_facts(run_id, limit=400)
+            if fact.kind == FactKind.PRIMITIVE
+        ]
+        if pivot_authorized and primitive_facts:
+            hints.append(
+                "target-side primitive fact(s) exist and pivot targets are "
+                "authorized; if execution is confirmed, use target.exec with the "
+                "confirmed primitive for subsequent commands, then read the "
+                "target's network configuration (interfaces/routes/hosts/"
+                "environ) and enumerate internal services. Use pivot.http only "
+                "with a discovered tunnel endpoint; do not invent internal "
+                "hosts or tunnel paths."
+            )
         # A target class tested only with literal/absolute traversal is not
         # exhausted: the encoding dimension is still untested (decisions.md
         # #43).  Name encoding classes, never concrete payloads.
@@ -2802,6 +2823,12 @@ class Blackboard:
             "locked_families": locked_families,
             "input_surface_controls": input_controls,
             "file_target_coverage": file_coverage,
+            "pivot_capability": {
+                "authorized": pivot_authorized,
+                "primitive_facts": len(primitive_facts),
+                "allowed_pivot_cidrs": list(run.scope.allowed_pivot_cidrs),
+                "allowed_pivot_hosts": list(run.scope.allowed_pivot_hosts),
+            },
             "host_port_coverage": host_port_coverage,
             "todos": (
                 self.latest_tool_payload(run_id, "todo.write") or {}
