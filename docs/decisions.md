@@ -257,3 +257,12 @@
 - 编码维度补强（b-01 第二轮后）：第二轮 205 次调用、2.47M tokens（model_tokens 耗尽），只用了 `../../` 与绝对路径，丢失了首轮的 `....//` 绕过；同时账本把系统文件响应当成多数基线，`hits=0`。修复：基线优先使用 `other`（良性）类；新增通用编码类 `plain`/`absolute`/`nested_dot`/`encoded`/`none`，按目标类记录已测/未测编码；账本、PM 规则 26、执行器规则和审计覆盖都要求“同一目标类只测了 plain/absolute 且未命中时，先换 nested_dot/encoded 编码类”。编码类只描述维度，不写入具体载荷。
 
 - 行为验证（2026-11-15，b-01 第三轮）：`run-8b3c6037d9ef43cd` 用 159 次工具调用、1.89M tokens 在 30 分钟内取得 **1/4 flag（300 分，平台 accepted）**。决定性请求是模型**自行选择**的 `services.php?lang=....//....//....//....//challenge/flag1.txt`；代码没有写入该路径，账本只提示 `flag_common` 未测和 `nested_dot` 编码未测。结束时账本显示 system/log/source/flag 四类均被覆盖。剩余 3 个 flag 需要后续 RCE/pivot 链；本轮是 30 分钟墙钟先耗尽（tokens 未到 2.5M 上限），不是能力缺口。
+
+44. **目标侧执行通道与 HTTP pivot（显式 opt-in）**
+
+- 背景（b-01 1/4）：剩余 flag 需要“日志投毒 → 目标侧执行 → 内网 pivot”；此前 decisions #16 明确不实现 SSH/pivot，单主机 scope 无法到达 172.18.0.0/16，继续加时间不会改变结果。
+- 新工具：`target.exec` 接受已确认的 HTTP 执行原语模板（url/body_template 含 `{cmd}`，命令可 URL/base64 编码），`pivot.http` 接受已发现的 tunnel 端点模板（via_url 含 `{target}` 或 `{target_b64}`）并把内部 URL 交给目标侧转发。两者都只记录原始响应 artifact，不内置任何题目端点、路径或凭据。
+- 授权模型：`AgentConfig.enable_pivot` 默认 false；`Scope.allowed_pivot_cidrs`/`allowed_pivot_hosts` 默认空。`ScopeCheck.PIVOT` 在 precheck 中同时校验 via 直连 host（`check_url`）和内部 target（`check_pivot_url`）；reserved/metadata/deny 列表始终优先，空授权即 fail-closed。内网 CIDR 是显式授权输入，不写进代码或默认配置。
+- 边界：本轮只实现 HTTP relay；没有 SOCKS5/TCP 转发、SSH 客户端、持久命令会话或多跳链路。`target.exec` 一次一个命令；`pivot.http` 要求目标侧已存在可按 URL 模板驱动的 tunnel。更复杂的能力继续留在后续实验路径。
+- 通用性：工具参数由模型从证据中提供；没有 b-01 的 `/backup/tunnel.php`、`172.18.0.4` 或任何凭据。安全上仍是 deny-by-default；启用 `enable_pivot` 但没有 pivot 授权时工具会拒绝目标。
+- 验证：新增 scope/precheck 单测和本地 HTTP 服务器合同测试（命令替换、目标 URL 编码、scope 拒绝、artifact 证据）；全套 294 项通过。b-01 的端到端验证取决于 agent 是否能从证据中发现执行原语/tunnel，这属于发现能力，不在工具里写死。

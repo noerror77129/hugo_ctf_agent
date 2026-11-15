@@ -65,6 +65,7 @@ def build_catalog(
     enable_local_python: bool = False,
     enable_local_analysis: bool = False,
     enable_workbench: bool = False,
+    enable_pivot: bool = False,
     fixture_responses: dict[str, dict[str, Any]] | None = None,
     strict_contracts: bool = True,
 ) -> ToolRegistry:
@@ -89,6 +90,10 @@ def build_catalog(
         tools.append(LocalPythonTool())
     if enable_workbench:
         tools.append(WorkbenchTool())
+    if enable_pivot:
+        from .tools.pivot import PivotHttpTool, TargetExecTool
+
+        tools.extend([TargetExecTool(), PivotHttpTool()])
     if enable_local_analysis:
         tools.extend([LocalAnalysisTool(), ResponseCompareTool()])
     if profile == "test":
@@ -161,6 +166,8 @@ def build_prechecker(
         high_risk.add("local.python")
     if getattr(config, "enable_workbench", False):
         high_risk.add("workbench.run")
+    if getattr(config, "enable_pivot", False):
+        high_risk.update({"target.exec", "pivot.http"})
     return Prechecker(
         scope_checker,
         known_artifact=known_artifact,
@@ -291,6 +298,7 @@ def build_live_runner(
         enable_local_python=loaded.agent.enable_local_python,
         enable_local_analysis=loaded.agent.enable_local_analysis,
         enable_workbench=bool(getattr(loaded.agent, "enable_workbench", False)),
+        enable_pivot=bool(getattr(loaded.agent, "enable_pivot", False)),
         strict_contracts=loaded.agent.strict_contracts,
     )
     models = build_models_from_config(
@@ -355,6 +363,7 @@ def build_offline_runner(
         enable_local_python=enable_local_python,
         enable_local_analysis=bool(getattr(config, "enable_local_analysis", False)),
         enable_workbench=bool(getattr(config, "enable_workbench", False)),
+        enable_pivot=bool(getattr(config, "enable_pivot", False)),
         fixture_responses=fixture_responses,
     )
     # Keep the catalog and prechecker opt-ins identical for this offline

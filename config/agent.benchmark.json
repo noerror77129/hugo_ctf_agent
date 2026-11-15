@@ -45,5 +45,6 @@
   "cleanup_instances": true,
   "log_level": "INFO",
   "log_file": null,
-  "enable_workbench": true
+  "enable_workbench": true,
+  "enable_pivot": false
 }

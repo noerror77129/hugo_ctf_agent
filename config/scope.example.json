@@ -3,10 +3,21 @@
   "scope_id": "scope-local-demo",
   "authorized": true,
   "authorization_note": "Local demo target only. Replace this file with the explicitly authorized scope for your competition or lab.",
-  "allowed_hosts": ["127.0.0.1", "localhost", "fixture.local"],
-  "allowed_cidrs": ["127.0.0.0/32"],
-  "allowed_ports": [8080],
-  "allowed_schemes": ["http", "https"],
+  "allowed_hosts": [
+    "127.0.0.1",
+    "localhost",
+    "fixture.local"
+  ],
+  "allowed_cidrs": [
+    "127.0.0.0/32"
+  ],
+  "allowed_ports": [
+    8080
+  ],
+  "allowed_schemes": [
+    "http",
+    "https"
+  ],
   "deny_hosts": [],
   "deny_cidrs": [
     "169.254.0.0/16",
@@ -16,5 +27,7 @@
   ],
   "allow_insecure_tls": false,
   "allow_broad_cidrs": false,
-  "allow_raw_tcp": false
+  "allow_raw_tcp": false,
+  "allowed_pivot_cidrs": [],
+  "allowed_pivot_hosts": []
 }

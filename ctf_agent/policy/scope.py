@@ -172,6 +172,47 @@ class ScopeChecker:
                 return False, f"resolved address {candidate} is outside allowed CIDRs"
         return True, ""
 
+    def check_pivot_url(self, url: str, scope: Scope) -> tuple[bool, str]:
+        """Authorize an internal URL reached through an authorized tunnel.
+
+        Pivot targets are a separate authorization from direct targets.  A
+        hostname must be explicitly listed in ``allowed_pivot_hosts`` because
+        the local resolver may not know internal names; an IP must fall inside
+        an explicitly configured ``allowed_pivot_cidrs`` entry.  Deny lists and
+        the reserved platform endpoint always win.
+        """
+        try:
+            parsed = urlsplit(url)
+        except ValueError as exc:
+            return False, f"invalid pivot URL: {exc}"
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in scope.allowed_schemes:
+            return False, f"scheme not authorized: {scheme}"
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host:
+            return False, "pivot URL has no host"
+        try:
+            port = parsed.port or DEFAULT_PORTS[scheme]
+        except ValueError:
+            return False, "invalid pivot port"
+        if scope.allowed_ports and port not in scope.allowed_ports:
+            return False, f"port not authorized: {port}"
+        if self.is_reserved_host(host, port):
+            return False, "platform API host is reserved and cannot be a pivot target"
+        if host in scope.deny_hosts:
+            return False, f"host explicitly denied: {host}"
+        address = _ip(host)
+        if address is not None:
+            denied = self._denied(address, scope)
+            if denied:
+                return False, f"pivot address is denied: {denied}"
+            if self._in_cidrs(address, scope.allowed_pivot_cidrs):
+                return True, ""
+            return False, "pivot address is outside allowed_pivot_cidrs"
+        if host in scope.allowed_pivot_hosts:
+            return True, ""
+        return False, "pivot host is not explicitly allowed"
+
     def check_tcp(self, host: str, port: int, scope: Scope) -> tuple[bool, str, list[tuple[int, tuple]]]:
         """Authorize a raw TCP endpoint and return the checked sockaddrs.
 

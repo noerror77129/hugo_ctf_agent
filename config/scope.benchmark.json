@@ -21,5 +21,7 @@
   ],
   "allow_insecure_tls": true,
   "allow_broad_cidrs": false,
-  "allow_raw_tcp": true
+  "allow_raw_tcp": true,
+  "allowed_pivot_cidrs": [],
+  "allowed_pivot_hosts": []
 }

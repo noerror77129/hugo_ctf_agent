@@ -440,3 +440,66 @@ def test_precheck_probe_paths_checks_every_path(board: Blackboard):
     assert not result.allowed
     assert result.reason_code == "scope"
 
+
+
+def test_check_pivot_url_and_precheck(board: Blackboard):
+    checker = ScopeChecker()
+    scope = make_scope(
+        allowed_hosts=["127.0.0.1"],
+        allowed_pivot_cidrs=["10.20.0.0/16"],
+        allowed_pivot_hosts=["internal.test"],
+    )
+    assert checker.check_pivot_url("http://10.20.0.5:8080/login", scope)[0]
+    assert not checker.check_pivot_url("http://10.99.0.5/", scope)[0]
+    assert checker.check_pivot_url("http://internal.test/", scope)[0]
+    assert not checker.check_pivot_url("http://other.test/", scope)[0]
+    assert not checker.check_pivot_url("http://169.254.169.254/latest", scope)[0]
+
+    run = make_run(board, scope=scope)
+    catalog = build_catalog(profile="production", enable_pivot=True)
+    prechecker = Prechecker(
+        checker,
+        allowed_high_risk_tools={"target.exec", "pivot.http"},
+    )
+    budget = board.budget_state(run.run_id)
+    decision = TaskDecision(
+        kind="act",
+        hypothesis="relay through the target",
+        objective="reach the internal panel",
+        expected_observation="a panel response",
+        allowed_capabilities=["pivot.http"],
+        target_scope_ref=scope.scope_id,
+        max_tool_calls=1,
+        max_seconds=10,
+    )
+    task = board.create_task(run, decision, "task-pivot")
+    spec = catalog.get("pivot.http").spec()
+
+    allowed_call = ToolCall(
+        action_id="act-pivot-ok",
+        run_id=run.run_id,
+        task_id=task.task_id,
+        tool_id="pivot.http",
+        tool_version="1",
+        arguments={
+            "via_url": "http://127.0.0.1/tunnel?url={target}",
+            "target_url": "http://10.20.0.5:8080/login",
+        },
+        idempotency_key="idem-pivot-ok",
+    )
+    assert prechecker.precheck_call(allowed_call, spec, task, run, budget).allowed
+
+    denied_call = ToolCall(
+        action_id="act-pivot-deny",
+        run_id=run.run_id,
+        task_id=task.task_id,
+        tool_id="pivot.http",
+        tool_version="1",
+        arguments={
+            "via_url": "http://127.0.0.1/tunnel?url={target}",
+            "target_url": "http://10.99.0.5:8080/login",
+        },
+        idempotency_key="idem-pivot-deny",
+    )
+    denied = prechecker.precheck_call(denied_call, spec, task, run, budget)
+    assert not denied.allowed and denied.reason_code == "scope"

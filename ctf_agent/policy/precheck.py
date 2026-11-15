@@ -98,9 +98,12 @@ class Prechecker:
         except ValidationError as exc:
             return _deny("schema", f"invalid arguments: {exc.message}")
 
-        if spec.scope_check in {ScopeCheck.HTTP_URL, ScopeCheck.TCP, ScopeCheck.TCP_PORTS} and (
-            "authorized_target" not in spec.scope_tags
-        ):
+        if spec.scope_check in {
+            ScopeCheck.HTTP_URL,
+            ScopeCheck.TCP,
+            ScopeCheck.TCP_PORTS,
+            ScopeCheck.PIVOT,
+        } and ("authorized_target" not in spec.scope_tags):
             return _deny("scope", "network tools must declare the authorized_target scope tag")
         if spec.scope_check in {
             ScopeCheck.ARTIFACT_REF,
@@ -166,6 +169,24 @@ class Prechecker:
                 )
                 if not allowed:
                     return _deny("scope", f"port {port}: {reason}")
+        elif spec.scope_check == ScopeCheck.PIVOT:
+            via_url = str(call.arguments.get("via_url") or "")
+            target_url = str(call.arguments.get("target_url") or "")
+            if not via_url or not target_url:
+                return _deny("scope", "pivot tool requires via_url and target_url")
+            if any(char in via_url + target_url for char in "\r\n"):
+                return _deny("scope", "pivot URLs must not contain CR/LF")
+            allowed, reason = self.scope_checker.check_url(via_url, run.scope)
+            if not allowed:
+                return _deny("scope", f"pivot entry is out of scope: {reason}")
+            allowed, reason = self.scope_checker.check_pivot_url(target_url, run.scope)
+            if not allowed:
+                return _deny("scope", f"pivot target is out of scope: {reason}")
+            if (
+                call.arguments.get("verify_tls") is False
+                and not run.scope.allow_insecure_tls
+            ):
+                return _deny("scope", "verify_tls=false is not authorized by the scope")
         elif spec.scope_check == ScopeCheck.ARTIFACT_REF:
             artifact_id = str(call.arguments.get("artifact_id", ""))
             if not self.known_artifact(artifact_id):

@@ -175,6 +175,7 @@ class ScopeCheck(str, Enum):
     ANALYSIS_ARTIFACTS = "analysis_artifacts"
     COMMAND_ARGV = "command_argv"
     LOCAL_PYTHON = "local_python"
+    PIVOT = "pivot"
     NONE = "none"
 
 
@@ -207,11 +208,39 @@ class Scope(_Base):
     # Raw TCP is a separate authorization from HTTP(S).  A web-only scope must
     # not silently authorize telnet/Redis/custom protocols.
     allow_raw_tcp: bool = False
+    # Pivot targets are a separate authorization from direct targets.  The
+    # direct entry host may relay requests into these hosts through a
+    # target-side tunnel; empty means pivoting is disabled.  These are always
+    # explicit CIDRs/hosts, never broad ranges.
+    allowed_pivot_cidrs: list[str] = Field(default_factory=list)
+    allowed_pivot_hosts: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_pivot_hosts")
+    @classmethod
+    def _normalize_pivot_hosts(cls, values: list[str]) -> list[str]:
+        return [
+            str(value).strip().lower().rstrip(".")
+            for value in values if str(value).strip()
+        ]
 
     @field_validator("allowed_hosts", "deny_hosts")
     @classmethod
     def _normalize_hosts(cls, values: list[str]) -> list[str]:
         return [str(value).strip().lower().rstrip(".") for value in values if str(value).strip()]
+
+    @field_validator("allowed_pivot_cidrs")
+    @classmethod
+    def _validate_pivot_cidrs(cls, values: list[str]) -> list[str]:
+        result: list[str] = []
+        for value in values:
+            text = str(value).strip()
+            if not text:
+                continue
+            network = ipaddress.ip_network(text, strict=False)
+            if network.prefixlen == 0:
+                raise ValueError("allowed_pivot_cidrs must not be 0.0.0.0/0")
+            result.append(str(network))
+        return result
 
     @field_validator("allowed_cidrs", "deny_cidrs")
     @classmethod

@@ -314,6 +314,9 @@ class ObservationSinkImpl:
                 "enable_workbench": bool(
                     getattr(self.deps.config, "enable_workbench", False)
                 ),
+                "enable_pivot": bool(
+                    getattr(self.deps.config, "enable_pivot", False)
+                ),
                 "workbench_max_connections": int(
                     getattr(self.deps.config, "workbench_max_connections", 256)
                 ),

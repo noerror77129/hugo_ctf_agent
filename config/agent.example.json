@@ -52,5 +52,6 @@
   "success_criteria": null,
   "cleanup_instances": true,
   "log_level": "INFO",
-  "log_file": null
+  "log_file": null,
+  "enable_pivot": false
 }

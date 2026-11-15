@@ -168,6 +168,10 @@ class AgentConfig(_ConfigBase):
     enable_local_command: bool = False
     enable_local_python: bool = False
     enable_workbench: bool = False
+    # Opt-in target-side execution and HTTP pivot.  The tools are also gated by
+    # explicit allowed_pivot_cidrs/allowed_pivot_hosts in the run scope, so
+    # enabling this flag without a pivot authorization still denies targets.
+    enable_pivot: bool = False
     workbench_max_connections: int = Field(default=256, ge=1, le=4096)
     workbench_max_bytes: int = Field(default=33554432, ge=1024)
     local_command_allowlist: list[str] = Field(

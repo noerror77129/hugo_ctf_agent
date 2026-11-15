@@ -94,7 +94,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        if self.path.startswith("/ok"):
+        if self.path.startswith("/exec"):
+            from urllib.parse import parse_qs, urlsplit
+
+            query = parse_qs(urlsplit(self.path).query)
+            self._send(200, b"cmd=" + query.get("cmd", [""])[0].encode())
+        elif self.path.startswith("/tunnel"):
+            from urllib.parse import parse_qs, urlsplit
+
+            query = parse_qs(urlsplit(self.path).query)
+            self._send(200, b"target=" + query.get("url", [""])[0].encode())
+        elif self.path.startswith("/ok"):
             self._send(200, b"hello world flag{contract-direct-flag}")
         elif self.path.startswith("/big"):
             self._send(200, b"A" * 5000)
@@ -1440,3 +1450,63 @@ def test_local_python_real_sandbox_flags_and_audit_hook(board, run_fixture):
     )
     assert b"1 1 True" in stdout
     assert b"blocked" in stdout
+
+
+def test_pivot_tools_are_opt_in():
+    from ctf_agent.tools.pivot import PivotHttpTool, TargetExecTool
+
+    default = build_catalog(profile="production")
+    assert "target.exec" not in default.tool_ids()
+    assert "pivot.http" not in default.tool_ids()
+    enabled = build_catalog(profile="production", enable_pivot=True)
+    assert {"target.exec", "pivot.http"} <= set(enabled.tool_ids())
+    for tool_id in ("target.exec", "pivot.http"):
+        spec = enabled.get(tool_id).spec()
+        assert spec.requires_authorization
+        assert spec.risk_level.value == "high"
+
+
+def test_target_exec_and_pivot_http(http_target, board: Blackboard, run_fixture):
+    from ctf_agent.tools.pivot import PivotHttpTool, TargetExecTool
+
+    base, _port = http_target
+    scope = run_fixture.scope.model_copy(
+        update={"allowed_pivot_cidrs": ["10.20.0.0/16"]}
+    )
+    ctx = _context(
+        board, run_fixture, scope=scope, options={"enable_pivot": True}
+    )
+
+    exec_result = TargetExecTool().execute(
+        {
+            "url": f"{base}/exec?cmd={{cmd}}",
+            "command": "id; uname -a",
+            "encoding": "url",
+        },
+        ctx,
+    )
+    assert exec_result.status == ToolResultStatus.OK
+    assert "cmd=id" in exec_result.preview
+    assert exec_result.artifact_refs
+    assert exec_result.metadata["target_side_execution"] is True
+
+    pivot_result = PivotHttpTool().execute(
+        {
+            "via_url": f"{base}/tunnel?url={{target}}",
+            "target_url": "http://10.20.0.5:8080/login",
+        },
+        ctx,
+    )
+    assert pivot_result.status == ToolResultStatus.OK
+    assert "target=http://10.20.0.5:8080/login" in pivot_result.preview
+    assert pivot_result.metadata["pivot"] is True
+
+    denied = PivotHttpTool().execute(
+        {
+            "via_url": f"{base}/tunnel?url={{target}}",
+            "target_url": "http://10.99.0.5:8080/login",
+        },
+        ctx,
+    )
+    assert denied.status == ToolResultStatus.TOOL_ERROR
+    assert denied.error_code == "scope_rejected"
