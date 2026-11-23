@@ -1,5 +1,7 @@
 # CTF-agent（M0 + M1）
 
+已加入可选的官方新增 flag 续时、翰林院候选采集／审核发布／条件召回，以及建议拒绝和有界验证。使用方式、恢复语义和评测边界见 [官方进展续时与翰林院](docs/progress-and-memory.md)。30 分钟续时预算示例为 `config/budget.progress30.json`；经验显式启用配置为 `config/agent.hanlin.example.json`。原有配置的预算与默认开关保持兼容。
+
 一个从零实现的小核心 CTF/靶场智能体：单题、单 run、单任务，围绕**可验证假设**和**平台官方验旗**推进。
 
 旧项目 `sec-breachpoint` 只作为行为参考；本仓库不包含其前端、Web 服务、MySQL、Kafka、历史答案、日志或凭据。

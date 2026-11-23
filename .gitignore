@@ -24,3 +24,13 @@ tests/integration/*
 !tests/evaluation/
 tests/evaluation/*
 !tests/evaluation/test_decision_control_comparison.py
+!tests/memory_helpers.py
+!tests/unit/test_flag_window.py
+!tests/unit/test_hanlin_memory.py
+!tests/integration/test_flag_window_replay.py
+!tests/integration/test_hanlin_memory_replay.py
+!tests/evaluation/test_hanlin_progress_comparison.py
+!tests/contracts/
+tests/contracts/*
+!tests/contracts/test_hanlin_contracts.py
+docs/比赛复盘.md
