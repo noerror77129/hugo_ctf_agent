@@ -3336,6 +3336,20 @@ class Blackboard:
     # ------------------------------------------------------------------
     # recovery and queries
     # ------------------------------------------------------------------
+    def count_action_rejections_by_reason(self, run_id: str) -> dict[str, int]:
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT COALESCE(json_extract(payload_json, '$.reason_code'), 'unknown') AS reason,
+                       COUNT(*) AS count
+                FROM events
+                WHERE run_id = ? AND type = 'action_rejected'
+                GROUP BY reason
+                """,
+                (run_id,),
+            ).fetchall()
+        return {row["reason"]: row["count"] for row in rows}
+
     def list_events(self, run_id: str, limit: int = 100) -> list[Event]:
         with self.db.tx() as conn:
             rows = conn.execute(

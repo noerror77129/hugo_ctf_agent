@@ -28,7 +28,9 @@ from .contracts import (
     ChallengeSpec,
     Run,
     RunStatus,
+    SubmissionStatus,
 )
+from .core.state import new_flags_this_run
 from .errors import ConfigError, CtfAgentError, exit_code_for
 from .jsonutil import sha256_hex
 from .logging import configure_logging
@@ -135,6 +137,7 @@ def _status_payload(board: Blackboard, run_id: str) -> dict[str, Any]:
     claims = board.list_claims(run_id, limit=1000)
     submissions = board.list_submissions(run_id)
     actions = board.list_actions(run_id)
+    official_progress_delta = new_flags_this_run(run)
     # North-star economics (decisions.md #38): token cost per executed
     # action.  Reported first-class so every future change is judged by
     # whether iteration got cheaper, not by whether a component test went
@@ -157,8 +160,10 @@ def _status_payload(board: Blackboard, run_id: str) -> dict[str, Any]:
             "correct_flag_count": run.official_correct_flag_count,
             "is_completed": run.official_is_completed,
             "baseline_correct_flag_count": run.baseline_correct_flag_count,
-            "new_flags_this_run": max(
-                0, run.official_correct_flag_count - run.baseline_correct_flag_count
+            "new_flags_this_run": official_progress_delta,
+            "official_progress_delta": official_progress_delta,
+            "accepted_submission_count": sum(
+                row["status"] == SubmissionStatus.ACCEPTED.value for row in submissions
             ),
         },
         "economics": {
@@ -176,6 +181,7 @@ def _status_payload(board: Blackboard, run_id: str) -> dict[str, Any]:
             "claims_hypothesis": sum(1 for item in claims if item.status.value == "hypothesis"),
             "actions": len(actions),
             "submissions": len(submissions),
+            "recorded_action_rejections_by_reason": board.count_action_rejections_by_reason(run_id),
         },
         "created_at": to_iso(run.created_at),
         "updated_at": to_iso(run.updated_at),
