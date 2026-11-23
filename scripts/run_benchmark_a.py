@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from ctf_agent.errors import PlatformError  # noqa: E402
+from ctf_agent.config import load_budget  # noqa: E402
 from ctf_agent.platform.tsec import TsecClient  # noqa: E402
 from ctf_agent.redaction import redact_text  # noqa: E402
 
@@ -29,9 +30,9 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _load_budget_wall(path: Path) -> int:
-    value = json.loads(path.read_text(encoding="utf-8"))
-    return int(value.get("max_wall_seconds") or 900)
+def _load_budget_wall(path: Path) -> int | None:
+    # This is the hard total cap, never the renewable flag-idle window.
+    return load_budget(path).max_wall_seconds
 
 
 def _model_key_available(config_path: Path) -> bool:
@@ -216,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
                 env=os.environ.copy(),
                 capture_output=True,
                 text=True,
-                timeout=budget_wall + args.timeout_margin,
+                timeout=budget_wall + args.timeout_margin if budget_wall is not None else None,
             )
             returncode = proc.returncode
             stdout = proc.stdout

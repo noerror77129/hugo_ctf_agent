@@ -20,7 +20,6 @@ from ..contracts import (
 from ..errors import ConfigError, PlatformError
 from ..ids import new_id
 from ..jsonutil import sha256_hex
-from ..timeutil import utc_now
 from .base import challenge_code_from_run
 
 
@@ -134,11 +133,15 @@ class SubmitterImpl:
             challenge_id=run.challenge_id,
             instance_id=run.instance_id,
             status=response.status,
-            submitted_at=utc_now(),
+            submitted_at=self.board.clock.now(),
             request_id=response.request_id,
             awarded=float(response.awarded or 0.0),
             cumulative_score=response.cumulative_score,
-            correct_flag_count=response.correct_flag_count,
+            correct_flag_count=(
+                response.correct_flag_count
+                if response.correct_flag_count is not None
+                else before + new_flags if response.status == SubmissionStatus.ACCEPTED else None
+            ),
             total_flag_count=response.total_flag_count,
             matched_flag_index=response.matched_flag_index,
             official_correct_before=before,
@@ -150,13 +153,16 @@ class SubmitterImpl:
         )
 
     def _apply_receipt_progress(self, run: Run, receipt: SubmissionReceipt) -> None:
-        if receipt.correct_flag_count is None:
+        if receipt.correct_flag_count is None and receipt.status != SubmissionStatus.ACCEPTED:
             return
         existing = self.board.get_progress(run.platform, run.challenge_id)
         flag_count = receipt.total_flag_count
         if flag_count is None:
             flag_count = existing.flag_count if existing else run.official_flag_count
-        correct = receipt.correct_flag_count
+        correct = (
+            receipt.correct_flag_count if receipt.correct_flag_count is not None
+            else receipt.official_correct_before + receipt.new_flag_count
+        )
         is_completed = bool(existing and existing.is_completed)
         if flag_count and correct is not None:
             is_completed = is_completed or correct >= flag_count
@@ -172,6 +178,7 @@ class SubmitterImpl:
                 container_addr=existing.container_addr if existing else [],
                 raw={},
             ),
+            observed_at=receipt.submitted_at,
         )
 
     def _apply_progress(self, run: Run, response: SubmitResponse,
@@ -207,7 +214,7 @@ class SubmitterImpl:
             container_addr=existing.container_addr if existing else [],
             raw=response.raw,
         )
-        self.board.update_progress(run.run_id, progress)
+        self.board.update_progress(run.run_id, progress, observed_at=receipt.submitted_at)
 
     def _reconcile(self, run: Run, row: dict[str, Any],
                    prior: SubmissionReceipt | None = None) -> SubmissionReceipt:
@@ -242,7 +249,7 @@ class SubmitterImpl:
                     challenge_id=run.challenge_id,
                     instance_id=run.instance_id,
                     status=SubmissionStatus.UNKNOWN,
-                    submitted_at=utc_now(),
+                    submitted_at=self.board.clock.now(),
                     request_id=(prior.request_id if prior else None),
                     correct_flag_count=stored.correct_flag_count,
                     total_flag_count=stored.flag_count,
@@ -265,7 +272,7 @@ class SubmitterImpl:
             challenge_id=run.challenge_id,
             instance_id=run.instance_id,
             status=SubmissionStatus.UNKNOWN,
-            submitted_at=utc_now(),
+            submitted_at=self.board.clock.now(),
             official_correct_before=before,
             error_code=row.get("error_code") or "not_confirmed",
             error_message=row.get("error_message") or "submission outcome remains unknown",

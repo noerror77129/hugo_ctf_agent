@@ -233,6 +233,13 @@ CREATE TABLE IF NOT EXISTS platform_progress (
     PRIMARY KEY(platform, challenge_id)
 );
 
+CREATE TABLE IF NOT EXISTS run_flag_clock (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+    high_water INTEGER NOT NULL,
+    last_progress_at TEXT NOT NULL,
+    last_progress_elapsed REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS usage (
     usage_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,

@@ -1661,16 +1661,18 @@ class Runner:
                 if fact.kind == expected and fact.status == FactStatus.VERIFIED
             ]
         matched = bool(matching_facts)
-        elapsed = max(
-            0.0, (utc_now() - task.created_at).total_seconds()
-        )
-        timebox = int(intent.timebox_seconds or decision.max_seconds or 0)
         if matched:
             status = IntentStatus.DONE
-        elif outcome.stop_reason == "budget_exhausted" or (timebox and elapsed > timebox):
-            status = IntentStatus.EXPIRED
         else:
-            status = IntentStatus.FAILED
+            elapsed = max(
+                0.0, (self.board.clock.now() - task.created_at).total_seconds()
+            )
+            timebox = int(intent.timebox_seconds or decision.max_seconds or 0)
+            status = (
+                IntentStatus.EXPIRED
+                if outcome.stop_reason == "budget_exhausted" or (timebox and elapsed > timebox)
+                else IntentStatus.FAILED
+            )
         self.board.update_intent(
             intent.intent_id,
             status=status,
@@ -1816,7 +1818,7 @@ class Runner:
         )
         return decision_control.continuation_limits(
             checkpoint, self.deps.config, self.board.budget_state(self.run_id),
-            original_wall_seconds=run.budget.max_wall_seconds,
+            original_wall_seconds=run.budget.time_reference_seconds,
             original_tool_calls=run.budget.max_tool_calls,
             unexplored_opportunities=any(
                 item.status == "available" and item.opportunity_id != checkpoint.opportunity_id

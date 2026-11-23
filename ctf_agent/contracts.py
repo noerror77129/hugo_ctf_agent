@@ -293,7 +293,10 @@ class Scope(_Base):
 
 class Budget(_Base):
     schema_version: Literal[1] = SCHEMA_VERSION
-    max_wall_seconds: int
+    # Optional total active-time cap. Rolling runs can use only an idle window.
+    max_wall_seconds: int | None = Field(default=None, gt=0)
+    flag_idle_seconds: int | None = Field(default=None, gt=0)
+    competition_deadline: datetime | None = None
     max_model_tokens: int
     max_model_calls: int = 200
     max_model_cost: float | None = None
@@ -304,7 +307,6 @@ class Budget(_Base):
     max_decisions: int = 50
 
     @field_validator(
-        "max_wall_seconds",
         "max_model_tokens",
         "max_model_calls",
         "max_tool_calls",
@@ -328,10 +330,35 @@ class Budget(_Base):
             raise ValueError("max_model_cost must be positive when set")
         return float(value)
 
+    @field_validator("competition_deadline")
+    @classmethod
+    def _aware_deadline(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.utcoffset() is None:
+            raise ValueError("competition_deadline must include a timezone")
+        return value
+
+    @model_validator(mode="after")
+    def _time_constraint(self) -> "Budget":
+        if self.max_wall_seconds is None and self.flag_idle_seconds is None:
+            raise ValueError("set max_wall_seconds or flag_idle_seconds")
+        return self
+
+    @property
+    def time_reference_seconds(self) -> int:
+        """Finite reference for local reserves, never a rolling run's total cap."""
+        if self.max_wall_seconds is not None:
+            return self.max_wall_seconds
+        assert self.flag_idle_seconds is not None
+        return self.flag_idle_seconds
+
 
 class BudgetState(_Base):
     schema_version: Literal[1] = SCHEMA_VERSION
     wall_seconds_remaining: float
+    hard_wall_seconds_remaining: float | None = None
+    flag_idle_seconds_remaining: float | None = None
+    competition_seconds_remaining: float | None = None
+    last_flag_progress_at: datetime | None = None
     model_tokens_remaining: int
     model_calls_remaining: int
     model_cost_remaining: float | None = None

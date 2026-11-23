@@ -476,10 +476,19 @@ class Blackboard:
                 (platform, challenge_id),
             )
 
-    def update_progress(self, run_id: str, progress: ChallengeProgress) -> ChallengeProgress:
+    def update_progress(
+        self, run_id: str, progress: ChallengeProgress, *,
+        observed_at: datetime | None = None,
+    ) -> ChallengeProgress:
         now = self.clock.now()
         with self.db.tx() as conn:
             run_row = self._require_run(conn, run_id)
+            if (progress.platform != run_row["platform"]
+                    or progress.challenge_id != run_row["challenge_id"]):
+                raise ConfigError("official progress belongs to another run context")
+            # Update the clock in this same transaction. Only the incoming
+            # official count can advance it, never a stale cross-run cache.
+            self._renew_flag_clock(conn, run_row, progress.correct_flag_count, observed_at or now, now)
             existing = conn.execute(
                 "SELECT * FROM platform_progress WHERE platform = ? AND challenge_id = ?",
                 (progress.platform, progress.challenge_id),
@@ -546,14 +555,93 @@ class Blackboard:
     def reconcile_progress(self, run_id: str, progress: ChallengeProgress) -> ChallengeProgress:
         return self.update_progress(run_id, progress)
 
+    def _renew_flag_clock(
+        self, conn: sqlite3.Connection, run_row: sqlite3.Row,
+        correct: int, observed_at: datetime, now: datetime,
+    ) -> None:
+        from ..budget import active_elapsed, historical_active_elapsed
+
+        run = self._run_from_row(run_row)
+        if run.budget.flag_idle_seconds is None:
+            return
+        prior = conn.execute(
+            "SELECT * FROM run_flag_clock WHERE run_id = ?", (run.run_id,)
+        ).fetchone()
+        high_water = max(
+            run.baseline_correct_flag_count, run.official_correct_flag_count,
+            int(prior["high_water"]) if prior else 0,
+        )
+        if int(correct) <= high_water:
+            return
+        observed_at = min(observed_at, now)
+        if observed_at < (run.started_at or run.created_at):
+            return
+        if observed_at == now:
+            elapsed = active_elapsed(run, now)
+        else:
+            transitions = conn.execute(
+                "SELECT created_at, payload_json FROM events "
+                "WHERE run_id = ? AND type = 'run_state' ORDER BY seq",
+                (run.run_id,),
+            ).fetchall()
+            elapsed = historical_active_elapsed(run, observed_at, transitions)
+        anchor = float(prior["last_progress_elapsed"]) if prior else 0.0
+        live_window = elapsed <= anchor + run.budget.flag_idle_seconds
+        live_hard_cap = (
+            run.budget.max_wall_seconds is None or elapsed <= run.budget.max_wall_seconds
+        )
+        live_competition = (
+            run.budget.competition_deadline is None
+            or observed_at <= run.budget.competition_deadline
+        )
+        if (run.status not in {RunStatus.RUNNING, RunStatus.PAUSED, RunStatus.BLOCKED}
+                or not live_window or not live_hard_cap or not live_competition):
+            self._append_event_conn(
+                conn, run.run_id, "flag_window_not_renewed",
+                {"correct_flag_count": int(correct), "reason": "outside_active_budget"}, now,
+            )
+            return
+        conn.execute(
+            "INSERT INTO run_flag_clock VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(run_id) DO UPDATE SET high_water = excluded.high_water, "
+            "last_progress_at = excluded.last_progress_at, "
+            "last_progress_elapsed = excluded.last_progress_elapsed",
+            (run.run_id, int(correct), to_iso(observed_at), elapsed),
+        )
+        self._append_event_conn(
+            conn, run.run_id, "flag_window_renewed",
+            {"correct_flag_count": int(correct), "previous_high_water": high_water,
+             "observed_at": to_iso(observed_at), "active_elapsed": elapsed,
+             "flag_idle_seconds": run.budget.flag_idle_seconds}, now,
+        )
+
     def budget_state(self, run_id: str) -> BudgetState:
+        from ..budget import active_elapsed
+
         run = self.get_run(run_id)
         now = self.clock.now()
-        started = run.started_at or run.created_at
-        elapsed = max(0.0, (now - started).total_seconds()) - float(run.paused_seconds)
-        if run.paused_at is not None:
-            elapsed -= max(0.0, (now - run.paused_at).total_seconds())
-        wall_remaining = max(0.0, float(run.budget.max_wall_seconds) - elapsed)
+        elapsed = active_elapsed(run, now)
+        hard_remaining = (
+            max(0.0, float(run.budget.max_wall_seconds) - elapsed)
+            if run.budget.max_wall_seconds is not None else None
+        )
+        time_limits = [] if hard_remaining is None else [hard_remaining]
+        idle_remaining = None
+        last_progress = None
+        competition_remaining = None
+        with self.db.tx() as conn:
+            anchor = conn.execute(
+                "SELECT * FROM run_flag_clock WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        if run.budget.flag_idle_seconds is not None:
+            anchor_elapsed = float(anchor["last_progress_elapsed"]) if anchor else 0.0
+            last_progress = from_iso(anchor["last_progress_at"]) if anchor else None
+            idle_remaining = max(0.0, run.budget.flag_idle_seconds - max(0.0, elapsed - anchor_elapsed))
+            time_limits.append(idle_remaining)
+        if run.budget.competition_deadline is not None:
+            competition_remaining = max(0.0, (run.budget.competition_deadline - now).total_seconds())
+            time_limits.append(competition_remaining)
+        wall_remaining = min(time_limits)
 
         totals = self.usage_totals(run_id)
         tokens_used = totals.total_tokens
@@ -591,7 +679,9 @@ class Blackboard:
                 cost_remaining = None
 
         reason: str | None = None
-        if wall_remaining <= 0:
+        if competition_remaining is not None and competition_remaining <= 0:
+            reason = "competition_deadline"
+        elif hard_remaining is not None and hard_remaining <= 0:
             reason = "wall_clock"
         elif token_remaining <= 0:
             reason = "model_tokens"
@@ -610,6 +700,10 @@ class Blackboard:
 
         return BudgetState(
             wall_seconds_remaining=round(wall_remaining, 3),
+            hard_wall_seconds_remaining=round(hard_remaining, 3) if hard_remaining is not None else None,
+            flag_idle_seconds_remaining=round(idle_remaining, 3) if idle_remaining is not None else None,
+            competition_seconds_remaining=round(competition_remaining, 3) if competition_remaining is not None else None,
+            last_flag_progress_at=last_progress,
             model_tokens_remaining=token_remaining,
             model_calls_remaining=calls_remaining,
             model_cost_remaining=cost_remaining,
@@ -1926,6 +2020,21 @@ class Blackboard:
             ).fetchone()
             if row is None:
                 raise ConfigError(f"unknown submission: {receipt.submission_id}")
+            run_row = self._require_run(conn, receipt.run_id)
+            # The dedupe reservation is shared by fresh attempts on the same
+            # instance. A later run can reconcile it, but not change its
+            # platform/challenge/instance context or renew the earlier run.
+            if any(
+                row[name] != getattr(receipt, name) or run_row[name] != getattr(receipt, name)
+                for name in ("platform", "challenge_id", "instance_id")
+            ):
+                raise ConfigError("receipt belongs to another submission context")
+            if receipt.status == SubmissionStatus.ACCEPTED:
+                correct = (
+                    receipt.correct_flag_count if receipt.correct_flag_count is not None
+                    else receipt.official_correct_before + receipt.new_flag_count
+                )
+                self._renew_flag_clock(conn, run_row, correct, receipt.submitted_at, now)
             conn.execute(
                 """
                 UPDATE submissions SET status = ?, submitted_at = ?, request_id = ?,

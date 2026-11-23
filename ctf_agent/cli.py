@@ -175,6 +175,13 @@ def _status_payload(board: Blackboard, run_id: str) -> dict[str, Any]:
             ),
         },
         "budget": budget.model_dump(mode="json"),
+        "timing_policy": {
+            "max_wall_seconds": run.budget.max_wall_seconds,
+            "flag_idle_seconds": run.budget.flag_idle_seconds,
+            "competition_deadline": (
+                to_iso(run.budget.competition_deadline) if run.budget.competition_deadline else None
+            ),
+        },
         "counts": {
             "claims_verified": sum(1 for item in claims if item.status.value == "verified"),
             "claims_observed": sum(1 for item in claims if item.status.value == "observed"),
