@@ -1,8 +1,8 @@
-"""Read-only long-term method recall.
+"""Legacy read-only method readers for explicit integrations.
 
-M0/M1 default to an empty reader.  Suggestions are never observations about
-the current target; the planner must treat them as hypotheses with
-preconditions.
+Normal composition uses the reviewed Hanlin service with independent opt-ins.
+These readers never publish methods. Suggestions are not observations about
+the current target; the planner must treat them as hypotheses with premises.
 """
 from __future__ import annotations
 

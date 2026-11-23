@@ -441,6 +441,10 @@ class TaskDecision(_Base):
         "session-state", "protocol", "coverage", "verification", "other",
     ] = "baseline"
     resume_intent_id: str | None = Field(default=None, min_length=1, max_length=100)
+    # Optional advisory attribution. Omitting this never restricts planning.
+    memory_id: str | None = Field(default=None, min_length=1, max_length=100)
+    memory_disposition: Literal["use", "adapt", "defer", "reject"] | None = None
+    memory_reason: str | None = Field(default=None, max_length=500)
 
     # inspect
     artifact_refs: list[str] = Field(default_factory=list)
@@ -597,6 +601,7 @@ class TaskOutcome(_Base):
     deviations: list[dict[str, Any]] = Field(default_factory=list)
     branch_notes: list[BranchNote] = Field(default_factory=list, max_length=10)
     invalid_branch_notes: int = Field(default=0, ge=0)
+    method_proposals: list[dict[str, Any]] = Field(default_factory=list, max_length=3)
 
 
 class ExperimentSlice(_Base):
@@ -1047,6 +1052,19 @@ class MemorySuggestion(_Base):
     source: str = ""
     validated: bool = False
     not_applicable: str = ""
+    memory_id: str | None = None
+    kind: Literal["method_memory"] = "method_memory"
+    tags: list[str] = Field(default_factory=list)
+    tool_ids: list[str] = Field(default_factory=list)
+    verification_steps: list[str] = Field(default_factory=list)
+    counter_evidence: str = ""
+    alternatives: list[str] = Field(default_factory=list)
+    advisory_only: Literal[True] = True
+    is_current_fact: Literal[False] = False
+    revision: int = 1
+    remaining_trial_calls: int | None = None
+    remaining_trial_seconds: float | None = None
+    validation_scope: str = "Untrusted advice; current applicability must be tested."
 
 
 class SuccessCriteria(_Base):

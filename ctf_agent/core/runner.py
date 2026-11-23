@@ -59,9 +59,11 @@ from ..errors import (
     ModelError,
     ModelFormatError,
     ModelIncompatible,
+    MemoryTrialExhausted,
     PlatformError,
 )
 from ..ids import new_id
+from ..interfaces import MemoryReader, MemoryService
 from ..jsonutil import canonical_json, sha256_hex
 from ..redaction import redact_text, redact_url, truncate_for_prompt
 from ..timeutil import utc_now
@@ -91,7 +93,7 @@ class RunnerDeps:
     assessor: Any
     extractor: Any
     submitter: Any | None
-    memory: Any
+    memory: MemoryReader
     config: Any
     clock: Any
     cleanup: Callable[[], None] | None = None
@@ -781,10 +783,36 @@ class Runner:
                     **self.deps.config.snapshot.model_dump(exclude={"schema_version"})
                 )
                 capabilities = self.deps.catalog.summaries(include_schema=False)
-                memory = [
-                    item.model_dump(mode="json")
-                    for item in self.deps.memory.search(run.goal, limit=5)
-                ]
+                if isinstance(self.deps.memory, MemoryService):
+                    current_facts = board.list_facts(self.run_id, limit=20, newest=True)
+                    query = " ".join([
+                        run.goal,
+                        *[f"{fact.kind.value} {fact.title}" for fact in current_facts],
+                    ])
+                    try:
+                        suggestions = self.deps.memory.search(
+                            query, limit=self.deps.config.memory.max_suggestions,
+                            run_id=self.run_id,
+                            tool_ids={item["tool_id"] for item in capabilities},
+                        )
+                    except Exception as exc:
+                        board.append_event(
+                            self.run_id, "memory_recall_error",
+                            {"error_type": type(exc).__name__},
+                        )
+                        suggestions = []
+                else:
+                    suggestions = self.deps.memory.search(run.goal, limit=5)
+                memory = [item.model_dump(mode="json") for item in suggestions]
+                recalled_ids = {item.memory_id for item in suggestions if item.memory_id}
+                if recalled_ids:
+                    board.append_event(
+                        self.run_id, "memory_recalled",
+                        {"methods": [
+                            {"memory_id": item.memory_id, "revision": item.revision}
+                            for item in suggestions if item.memory_id
+                        ]},
+                    )
                 try:
                     memory.extend(
                         board.carryover_primitive_memory(self.run_id, limit=3)
@@ -824,6 +852,23 @@ class Runner:
                         "exploration_reserve_fraction": self.deps.config.exploration_reserve_fraction,
                     }
                 decision = self.deps.pm.decide(snapshot, run, capabilities)
+                if isinstance(self.deps.memory, MemoryService):
+                    try:
+                        decision = self.deps.memory.prepare_decision(
+                            self.run_id, decision, recalled_ids
+                        )
+                    except MemoryTrialExhausted:
+                        board.append_event(
+                            self.run_id, "memory_trial_exhausted",
+                            {"memory_id": decision.memory_id,
+                             "instruction": "Choose a fresh experiment or reject this suggestion; the direction remains available."},
+                        )
+                        stagnation["rejections"] = int(stagnation.get("rejections", 0)) + 1
+                        self._persist_stagnation(stagnation, evidence_signatures)
+                        if stagnation["rejections"] >= self.deps.config.max_consecutive_rejections:
+                            board.transition(self.run_id, RunStatus.STOPPED, "memory_trial_exhausted")
+                            break
+                        continue
                 if self.deps.config.decision_control_enabled and decision.resume_intent_id:
                     decision = self._hydrate_continuation(decision, run)
                 if (getattr(self.deps.config, "evidence_review_enabled", False)
@@ -1070,6 +1115,8 @@ class Runner:
                     board.add_intent(intent)
                 task_id = new_id("task")
                 task = board.create_task(run, decision, task_id)
+                if isinstance(self.deps.memory, MemoryService):
+                    self.deps.memory.reserve_trial(self.run_id, task_id, decision)
                 board.update_intent(
                     intent.intent_id,
                     status=IntentStatus.RUNNING,
@@ -1095,6 +1142,7 @@ class Runner:
                     evidence_signatures,
                     cookie_jar=self.cookie_jar,
                 )
+                task_started = board.clock.monotonic()
                 try:
                     outcome = self.deps.executor.run_task(task, decision, sink, budget)
                     self._alias_executor_session(task, decision, intent)
@@ -1135,6 +1183,22 @@ class Runner:
                     break
                 board.finish_task(task_id, outcome.summary, outcome.stop_reason)
                 self._finish_intent(intent, task, decision, outcome, sink)
+                if isinstance(self.deps.memory, MemoryService):
+                    self.deps.memory.record_trial(
+                        self.run_id, task_id, decision, sink.tool_calls,
+                        board.clock.monotonic() - task_started,
+                        sink.new_information + sink.accepted_new_flags,
+                        outcome.stop_reason,
+                    )
+                    if self.deps.config.memory.capture_enabled:
+                        for proposal in outcome.method_proposals:
+                            try:
+                                self.deps.memory.propose(self.run_id, proposal)
+                            except Exception as exc:
+                                board.append_event(
+                                    self.run_id, "memory_candidate_rejected",
+                                    {"task_id": task_id, "error_type": type(exc).__name__},
+                                )
                 if getattr(self.deps.config, "evidence_review_enabled", False):
                     from ..evidence_review import review_task
 
@@ -1243,6 +1307,18 @@ class Runner:
             )
             board.transition(self.run_id, RunStatus.FAILED, "internal_error")
         finally:
+            if (isinstance(self.deps.memory, MemoryService)
+                    and self.deps.config.memory.capture_enabled):
+                try:
+                    self.deps.memory.capture_run(self.run_id)
+                except Exception as exc:
+                    try:
+                        board.append_event(
+                            self.run_id, "memory_capture_error",
+                            {"error_type": type(exc).__name__},
+                        )
+                    except Exception:
+                        pass
             try:
                 final_status = board.get_run(self.run_id).status
             except Exception:

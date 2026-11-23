@@ -30,6 +30,13 @@ class BudgetExhausted(CtfAgentError):
     exit_code = 2
 
 
+class MemoryTrialExhausted(CtfAgentError):
+    """An explicitly attributed old method has no remaining trial budget."""
+
+    code = "memory_trial_exhausted"
+    exit_code = 2
+
+
 class RunPaused(CtfAgentError):
     code = "run_paused"
     exit_code = 2

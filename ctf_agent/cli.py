@@ -92,6 +92,27 @@ def _parser() -> argparse.ArgumentParser:
     hint = sub.add_parser("hint", help="operator-only platform hint lookup (may reduce score)")
     hint.add_argument("--config", required=True)
     hint.add_argument("--challenge", required=True)
+
+    memory = sub.add_parser("memory", help="review and inspect generic Hanlin methods (offline)")
+    memory_sub = memory.add_subparsers(dest="memory_command", required=True)
+    for name in ("list", "show", "search", "capture", "propose", "publish", "reject", "retire"):
+        command = memory_sub.add_parser(name)
+        command.add_argument("--config")
+        command.add_argument("--state-dir", default="runs")
+        if name in {"show", "publish", "reject", "retire"}:
+            command.add_argument("memory_id")
+        if name in {"capture", "propose"}:
+            command.add_argument("run_id")
+        if name == "list":
+            command.add_argument("--status", choices=["quarantined", "published", "rejected", "retired"])
+        if name == "search":
+            command.add_argument("--query", required=True)
+            command.add_argument("--run-id")
+        if name == "propose":
+            command.add_argument("--file", required=True)
+        if name in {"publish", "reject", "retire"}:
+            command.add_argument("--reviewer", required=True)
+            command.add_argument("--note", required=True)
     return parser
 
 
@@ -457,6 +478,51 @@ def _hint_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _memory_command(args: argparse.Namespace) -> int:
+    from .config import MemoryConfig
+    from .memory.service import HanlinMemory
+
+    board, loaded = _board_from_args(args)
+    try:
+        config = loaded.agent.memory if loaded else MemoryConfig()
+        service = HanlinMemory(board, config.model_copy(update={"enabled": True}))
+        command = args.memory_command
+        if command == "list":
+            _print(service.store.entries(args.status))
+        elif command == "show":
+            entry = service.store.get(args.memory_id)
+            entry["sources"] = [
+                {key: value for key, value in source.items() if key != "provenance_json"}
+                for source in service.store.sources(args.memory_id)
+            ]
+            _print(entry)
+        elif command == "search":
+            _print([
+                item.model_dump(mode="json")
+                for item in service.search(args.query, run_id=args.run_id)
+            ])
+        elif command == "capture":
+            _print({"memory_ids": service.capture_run(args.run_id), "status": "quarantined"})
+        elif command == "propose":
+            try:
+                path = Path(args.file)
+                if path.stat().st_size > 65536:
+                    raise ConfigError("method proposal exceeds 64 KiB")
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ConfigError("cannot read method proposal JSON") from exc
+            memory_id = service.propose(args.run_id, value)
+            _print(service.store.get(memory_id))
+        else:
+            status = {"publish": "published", "reject": "rejected", "retire": "retired"}[command]
+            _print(service.review(
+                args.memory_id, status, reviewer=args.reviewer, note=args.note,
+            ))
+        return 0
+    finally:
+        board.close()
+
+
 def _exit_for_status(status: str) -> int:
     if status == "completed":
         return 0
@@ -469,6 +535,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "memory":
+            return _memory_command(args)
         if args.command == "run":
             return _run_command(args)
         if args.command == "status":

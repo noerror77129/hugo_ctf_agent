@@ -285,6 +285,12 @@ class Blackboard:
             row = self._require_run(conn, run_id)
         return self._run_from_row(row)
 
+    @property
+    def memory(self):
+        from .memory import MemoryStore
+
+        return MemoryStore(self)
+
     def create_run(self, run: Run) -> Run:
         now = self.clock.now()
         with self.db.tx() as conn:
@@ -683,6 +689,8 @@ class Blackboard:
             reason = "competition_deadline"
         elif hard_remaining is not None and hard_remaining <= 0:
             reason = "wall_clock"
+        elif idle_remaining is not None and idle_remaining <= 0:
+            reason = "flag_idle"
         elif token_remaining <= 0:
             reason = "model_tokens"
         elif calls_remaining <= 0:

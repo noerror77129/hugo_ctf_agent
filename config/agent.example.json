@@ -50,6 +50,14 @@
     "max_chars": 24000
   },
   "success_criteria": null,
+  "memory": {
+    "enabled": false,
+    "capture_enabled": false,
+    "max_suggestions": 3,
+    "max_trial_calls": 4,
+    "max_trial_seconds": 60,
+    "trial_budget_fraction": 0.15
+  },
   "cleanup_instances": true,
   "log_level": "INFO",
   "log_file": null,

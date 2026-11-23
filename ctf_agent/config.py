@@ -158,6 +158,16 @@ class PlatformConfig(_ConfigBase):
         return text
 
 
+class MemoryConfig(_ConfigBase):
+    # Independent opt-ins until paired held-out evaluation justifies defaults.
+    enabled: bool = False
+    capture_enabled: bool = False
+    max_suggestions: int = Field(default=3, ge=1, le=5)
+    max_trial_calls: int = Field(default=4, ge=1, le=40)
+    max_trial_seconds: int = Field(default=60, ge=1, le=600)
+    trial_budget_fraction: float = Field(default=0.15, gt=0, le=0.5, allow_inf_nan=False)
+
+
 class AgentConfig(_ConfigBase):
     schema_version: Literal[1] = 1
     state_dir: str = "runs"
@@ -224,6 +234,7 @@ class AgentConfig(_ConfigBase):
     require_fact_grounding: bool = False
     snapshot: SnapshotLimits = Field(default_factory=SnapshotLimits)
     success_criteria: SuccessCriteria | None = None
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
     cleanup_instances: bool = True
     log_level: str = "INFO"
     log_file: str | None = None

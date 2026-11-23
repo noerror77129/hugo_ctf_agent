@@ -6,7 +6,7 @@ any secret.
 """
 from __future__ import annotations
 
-from typing import Any, Iterable, Protocol
+from typing import Any, Iterable, Protocol, runtime_checkable
 
 from .contracts import (
     Assessment,
@@ -297,3 +297,19 @@ class Submitter(Protocol):
 
 class MemoryReader(Protocol):
     def search(self, query: str, limit: int = 5) -> list[Any]: ...
+
+
+@runtime_checkable
+class MemoryService(MemoryReader, Protocol):
+    """Optional runtime service; publication is never exposed to the model."""
+
+    def search(self, query: str, limit: int = 5, *, run_id: str | None = None,
+               tool_ids: set[str] | None = None) -> list[Any]: ...
+    def prepare_decision(self, run_id: str, decision: TaskDecision,
+                         recalled_ids: set[str]) -> TaskDecision: ...
+    def reserve_trial(self, run_id: str, task_id: str, decision: TaskDecision) -> None: ...
+    def record_trial(self, run_id: str, task_id: str, decision: TaskDecision,
+                     calls: int, seconds: float, new_information: int,
+                     stop_reason: str) -> None: ...
+    def propose(self, run_id: str, value: dict[str, Any]) -> str: ...
+    def capture_run(self, run_id: str) -> list[str]: ...

@@ -102,6 +102,16 @@ class LlmExecutor:
             if getattr(self.config, "evidence_review_enabled", False)
             else ""
         )
+        if getattr(getattr(self.config, "memory", None), "capture_enabled", False):
+            system_extra += (
+                "\n若本任务验证了可迁移的方法，done 中可增加 method_proposals 数组，最多三项。"
+                "每项为 {method:{schema_version:1,summary,preconditions,verification_steps:[自然语言步骤],"
+                "counter_evidence,not_applicable,alternatives:[替代方向],tags:[通用英文标签],tool_ids:[实际工具]},"
+                "evidence_ids:[本次运行可见的 action_id 或 artifact_id，或已验证的 fact_id 或 claim_id]}。"
+                "动作与产物必须能由代码关联到已验证事实，不能仅靠模型陈述。"
+                "仅描述通用机制、适用前提及反证；不要端点、参数名、题目名、实例信息、代码、凭据或 flag。"
+                "这些内容只会成为隔离候选，不能证明当前事实；无可靠来源时省略。"
+            )
         budget_now = sink.budget_state()
         brief = executor_brief(
             decision,
@@ -381,6 +391,10 @@ class LlmExecutor:
                     ][:10],
                     branch_notes=branch_notes,
                     invalid_branch_notes=invalid_branch_notes,
+                    method_proposals=[
+                        item for item in (action.get("method_proposals") or [])
+                        if isinstance(item, dict)
+                    ][:3] if isinstance(action.get("method_proposals", []), list) else [],
                 )
 
             if kind == "tool_calls":

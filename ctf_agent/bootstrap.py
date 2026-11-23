@@ -23,7 +23,7 @@ from .core.runner import Runner, RunnerDeps
 from .errors import ConfigError
 from .executor.executor import LlmExecutor
 from .ids import new_id
-from .memory.retriever import NullMemoryReader
+from .memory.service import HanlinMemory
 from .models.fake import ScriptedModelGateway
 from .models.router import ModelRouter
 from .platform.base import platform_host_port
@@ -342,7 +342,7 @@ def build_live_runner(
         assessor=assessor,
         extractor=extractor,
         submitter=submitter,
-        memory=memory or NullMemoryReader(),
+        memory=memory if memory is not None else HanlinMemory(board, loaded.agent.memory),
         config=loaded.agent,
         clock=board.clock,
         cleanup=cleanup,
@@ -406,7 +406,7 @@ def build_offline_runner(
         assessor=assessor,
         extractor=RegexFlagExtractor(),
         submitter=submitter,
-        memory=NullMemoryReader(),
+        memory=HanlinMemory(board, effective_config.memory),
         config=effective_config,
         clock=board.clock,
         cleanup=cleanup,

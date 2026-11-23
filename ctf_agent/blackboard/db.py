@@ -240,6 +240,44 @@ CREATE TABLE IF NOT EXISTS run_flag_clock (
     last_progress_elapsed REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS memory_entries (
+    memory_id TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL CHECK(status IN ('quarantined', 'published', 'rejected', 'retired')),
+    revision INTEGER NOT NULL DEFAULT 1,
+    method_json TEXT NOT NULL,
+    validation_errors_json TEXT NOT NULL DEFAULT '[]',
+    reviewed_by TEXT,
+    review_note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_sources (
+    memory_id TEXT NOT NULL REFERENCES memory_entries(memory_id),
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    evidence_id TEXT NOT NULL,
+    provenance_json TEXT NOT NULL,
+    PRIMARY KEY(memory_id, run_id, evidence_id)
+);
+CREATE TABLE IF NOT EXISTS memory_decisions (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    decision_id TEXT NOT NULL,
+    memory_id TEXT NOT NULL REFERENCES memory_entries(memory_id),
+    disposition TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(run_id, decision_id)
+);
+CREATE TABLE IF NOT EXISTS memory_trials (
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    memory_id TEXT NOT NULL REFERENCES memory_entries(memory_id),
+    tool_calls INTEGER NOT NULL,
+    elapsed_seconds REAL NOT NULL,
+    outcome TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(run_id, task_id)
+);
+
 CREATE TABLE IF NOT EXISTS usage (
     usage_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
