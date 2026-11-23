@@ -2743,6 +2743,18 @@ class Blackboard:
             break
 
         task_information: dict[str, int] = {}
+        # An official new flag is progress even when a plugin has no
+        # information_signature implementation. Duplicate receipts are not.
+        with self.db.tx() as conn:
+            flag_tasks = conn.execute(
+                "SELECT a.task_id, SUM(s.new_flag_count) AS n FROM submissions s "
+                "JOIN flag_candidates c ON c.candidate_id = s.candidate_id "
+                "JOIN actions a ON a.action_id = c.action_id "
+                "WHERE s.run_id = ? AND s.status = 'accepted' AND s.new_flag_count > 0 "
+                "GROUP BY a.task_id", (run_id,),
+            ).fetchall()
+        for row in flag_tasks:
+            task_information[row["task_id"]] = int(row["n"])
         seen_information: set[str] = set()
         for action_row, _args, result, _metadata in actions:
             signature = progress.information_signature(action_row["tool_id"], result)

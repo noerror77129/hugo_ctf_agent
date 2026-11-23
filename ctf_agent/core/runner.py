@@ -477,7 +477,7 @@ class ObservationSinkImpl:
                         SubmissionStatus.DUPLICATE,
                     }:
                         self.accepted_new_flags += max(0, int(receipt.new_flag_count))
-                        self.board.add_fact(
+                        accepted_fact, created = self.board.add_fact(
                             fact_ingest.flag_fact(
                                 self.run,
                                 value_sha256=stored.value_sha256,
@@ -488,6 +488,8 @@ class ObservationSinkImpl:
                                 accepted=True,
                             )
                         )
+                        if created:
+                            self.new_facts.append(accepted_fact.fact_id)
                         self.stop = True
                         updated = self.board.get_run(self.run.run_id)
                         if updated.official_is_completed or (
