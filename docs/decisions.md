@@ -432,3 +432,14 @@
   - **Batch 4（冗余微工具与旧测试）**：删除 `tools/` 下 30 个私有微工具文件，核心生产工具面收敛为 **≤ 6 个正交原语**（`workbench.run`、`http.request`、`artifact.read`、`notes.update`、`wordlist.read` + 可选 `ssh.exec`；测试环境保留 `fixture.replay`）；清理 47 个仅绑定已删模块的旧测试文件。
 - 体量收敛：`ctf_agent/` 生产代码从 **38,513 行 / 104+ 文件** 精简至 **15,000 行 / 54 个 Python 文件**（净减 **−23,513 行 / −61%**）；完整保留 5 条信任底盘（`ScopeChecker`、`NetBroker`、`RegexFlagExtractor`、`SubmitterImpl` 含跨 session 隔离、`OUTCOME_UNKNOWN` 断点恢复）与全部历史库只读兼容能力。
 - 验证：全量非嵌套回归 **149 passed / 0 failed**（主套件 143 passed + `test_workbench.py` 非嵌套 broker/disabled 6 passed；含全部 5 条 Stage 3 工程合同测试、`m0_suite` 6/6 离线评测、CLI 全栈回环测试与架构依赖方向测试）；`scripts/run_summary.py` 只读校验与 `config/agent.multistage.json` 加载正常。下一步进入 **Stage 4-1（未参与开发的新题集盲测）**。
+
+59. **Stage 4-1：物理瘦身后未见新题盲测与多跳回归验收完成（2026-11-28）**
+
+- 盲测与回归结果（统一 `agent.multistage.json`，全部 `baseline=0`，平台官方 API 100% 一致）：
+  - `c-01`（未参与开发，`run-f2ae684ef46c4148`）：**1/1 `official_completed`**，687s（11m27s），86 次调用，1.85M token；`model_wall=0.5972`、`target_int/call=3.302`、`calls/flag=86.0`、`task_abort=0.0`、`fmt_err=0.0`。
+  - `d-01`（未参与开发，`run-4099bf3e99494e51`）：**1/1 `official_completed`**，26s，5 次调用，22K token；`model_wall=0.2495`、`target_int/call=9.0`、`calls/flag=5.0`、`task_abort=0.0`、`fmt_err=0.0`。
+  - `e1-01`（未参与开发，`run-d6face91fbbd4cfc`）：**1/1 `official_completed`**，41s，6 次调用，34K token；`model_wall=0.3380`、`target_int/call=7.5`、`calls/flag=6.0`、`task_abort=0.0`、`fmt_err=0.0`。
+  - `b-01`（多跳干净回归，`run-18a3ad57d18843c2`）：**4/4 `official_completed`**，1,133s（18m53s），107 次调用，2.41M token；`model_wall=0.4834`、`target_int/call=27.776`、`calls/flag=26.75`（较旧 `agent.multistage` 分组基线 `398.86` 下降 **−93.3%**）、`surface_gravity=0.0448`（旧基线 `0.8935`）、`task_abort=0.0`、`fmt_err=0.0`。
+- 合并合计：本轮 **4/4 题、7/7 flag（100% 官方完成）**；连同瘦身前同架构干净 `b-03`（`run-eac9c75844284193` 4/4）共 **5/5 题、11/11 flag**，零格式错误、零合同误杀、零越界、零模型纯文本交旗，全部指标显著优于 `runs/baseline-2026-11-27.json` 旧基线。
+- 宿主机全量复核：`ctf_agent/` 维持 **15,000 行 / 54 文件**、严格 **6 个核心原语**（`workbench.run`、`ssh.exec`、`http.request`、`artifact.read`、`wordlist.read`、`notes.update`）；宿主机全量测试 **154 passed**（`tests/contracts/test_workbench.py` 11/11 含真实 `unshare` 沙箱）；HEAD 无凭据/token/VPN 泄露。
+- 阶段收尾：全 5 阶段重构（Stage 0 → Stage 4-1）正式结项；2026-11-27 主实施方案及三方诊断稿按用户要求保留归档，不再删除；后续进入反屎山红线守护与 M2 非 LLM 比赛级并发调度演进。

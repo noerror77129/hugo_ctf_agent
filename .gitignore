@@ -43,3 +43,5 @@ tests/contracts/*
 docs/比赛复盘.md
 tests/*
 scripts/run_summary.py
+docs/*.md
+docs/最终诊断与架构精简实施方案-2026-11-27.md
