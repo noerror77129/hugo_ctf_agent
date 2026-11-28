@@ -35,8 +35,8 @@ from ..contracts import (
 )
 from ..timeutil import utc_now
 from .base import BaseTool, ToolContext
-from .local_command import SETUP_SCRIPT, _probe_sandbox
 from .net_broker import NetBroker
+from .sandbox_setup import SETUP_SCRIPT, _probe_sandbox
 
 
 _MAX_SCRIPT_BYTES = 262_144

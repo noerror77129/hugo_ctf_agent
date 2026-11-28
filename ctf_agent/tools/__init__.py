@@ -1,35 +1,22 @@
 from .artifact_read import ArtifactReadTool
 from .base import BaseTool, ToolContext
 from .fixture_replay import FixtureReplayTool
-from .http_download import HttpDownloadTool
-from .http_probe import HttpProbeTool
 from .http_request import HttpRequestTool
-from .js_endpoints import JsEndpointTool
-from .kb import KbReadTool, KbSearchTool
-from .local_command import LocalCommandTool
-from .redis_command import RedisCommandTool
-from .surface_extract import SurfaceExtractTool
-from .tcp_exchange import TcpExchangeTool
-from .todo_write import TodoWriteTool
-from .wordlists import WordlistTool
+from .notes import NotesUpdateTool
 from .registry import ToolRegistry
+from .ssh_exec import SshExecTool
+from .workbench import WorkbenchTool
+from .wordlists import WordlistTool
 
 __all__ = [
     "ArtifactReadTool",
     "BaseTool",
     "FixtureReplayTool",
-    "HttpDownloadTool",
-    "HttpProbeTool",
     "HttpRequestTool",
-    "JsEndpointTool",
-    "KbReadTool",
-    "KbSearchTool",
-    "LocalCommandTool",
-    "RedisCommandTool",
-    "SurfaceExtractTool",
-    "TcpExchangeTool",
-    "TodoWriteTool",
-    "WordlistTool",
+    "NotesUpdateTool",
+    "SshExecTool",
     "ToolContext",
     "ToolRegistry",
+    "WorkbenchTool",
+    "WordlistTool",
 ]
