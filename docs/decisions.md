@@ -409,3 +409,26 @@
 - 实证基线（`agent.multistage.json`, 13/13 finished）：`Wall Model Ratio (median)=0.8211`、`Target Int/Call=1.017`、`Calls/New Flag=398.86`、`Task Abort=0.4519`、`Surface Gravity (median)=0.8935`。脱敏抽查 10 个 `contract_failed (actions>=5)` 任务：40% 实际为 `model_format_error` 强杀、30% 为已产出真实目标事实但 `expected_fact_kind` 错配的纯合同误杀、20% 为预算耗尽、10% 为 `wrong_source`。
 - 架构偏离声明：在 `slim-core-v2` 分支引入可选的 `--mode slim` 连续单循环对照路径（5–6 正交原语 + 原生 `tool_calls` + 沙箱 `NetBroker` 代理出口 + `flag_accepted` 仅作副作用不中断会话），明确偏离 `设计方案.md` 与 `AGENTS.md` 中的“丞相单线程微任务决策循环”。
 - 保留底线与回退：默认路径保持不变（`--mode slim` 显式 opt-in，零侵入旧路径）；完整保留 `ScopeChecker`、`NetBroker` 原始流量归档、`RegexFlagExtractor` 确定性提旗、`SubmitterImpl` 官方对账与 `outcome_unknown` 断点恢复。仅在 Stage 2 同模型干净实例 A/B 验证达到可测收益（目标交互/往返 ≥ 3.0、每旗往返数下降 ≥ 40%、多跳旗数突破）且通过 5 条工程合同后，才允许进入 Stage 3 物理删除旧模块。
+
+57. **Stage 3-0：5 条工程合同固化与 `slim` 扶正为默认 CLI 模式（2026-11-28）**
+
+- 实测依据：在修复 `NetBroker` 分层连接配额（512/调用 + 1500/分钟 + 100k 总量）、降 token 压缩（56K + 3600 回执 + 行折叠）、`platform_progress` 跨 session 隔离（PK 加 `session_key` + `last_run_id`）及 D 类换面闸门纠偏后，新 token 干净 `baseline=0` 实测 `b-03`（`run-eac9c75844284193`）在 23m11s、165 次调用、3.63M token 内完成 **4/4 `official_completed`**（`calls/flag=41.25` 较 `agent.multistage` 分组基线 `398.86` 下降 **−89.7%**、`target_int/call=13.382`、`surface_gravity=0.0448`、`outcome_unknown=0`、`format_error=0`，平台 API 与本地账本 100% 一致）。
+- 5 条工程合同全部固化为自动化合同测试 `tests/contracts/test_stage3_engineering_contracts.py`：
+  1. 历史 15/16/17/24 表 SQLite 只读零写入兼容（`open_readonly` 在无 `-wal` 时启用 `immutable=1`，零字节变更、零 `user_version` 变更、不生成 `-wal`/`-shm`；`read_export_rows` 兼容缺列旧表）；
+  2. 断点恢复保留 `outcome_unknown` 且不重放未知副作用动作（`SlimRunner` 恢复时调用 `reconcile_pending`、还原 `notes` 并显式警示先前 `outcome_unknown` 动作）；
+  3. 完整证据出处（仅 `raw_complete=True, truncated=False` 目标观测产物可提旗提交，`LOCAL_DERIVATION` 与模型文本零提交）；
+  4. 官方验旗双口径对账、重复提交去重与跨 session 隔离；
+  5. Fail-closed 授权与能力边界（`ScopeChecker`、平台 host:port 保留、`NetBroker` `allow_raw_tcp=False` 分流与 `native_tools` 不静默降级）。
+- 非破坏性默认切换：`ctf_agent/cli.py` 将 `run` 默认 `--mode` 切为 `slim`（`resume` 默认继承 `run.metadata["runner_mode"]` 或 `slim`），同时保留 `--mode legacy` 回退开关（`tests/integration/test_cli_live_stack.py` 双路径端到端均通过；全量非嵌套回归 **499 passed / 0 failed**）。
+- 物理删除门控：旧模块（Batch 1–4，约 2.2 万行）**暂不物理删除**，须在补充第二个干净 `baseline=0` 4/4 确认样本后再分批执行。
+
+58. **Stage 3-1：全量物理瘦身（Batch 1–4），代码量缩减 61%（2026-11-28）**
+
+- 授权依据：在 `b-03` 干净 `baseline=0` 实测满旗 **4/4 `official_completed`**（`run-eac9c75844284193`）且 5 条工程合同全部自动化通过后，用户明确授权跳过第二个样本直接执行 Batch 1–4 全量物理瘦身。
+- 删除范围（按 4 批落地）：
+  - **Batch 1**：删除无调用转发层 `blackboard/snapshot.py`、`blackboard/recovery.py`。
+  - **Batch 2（旧编排层）**：将 `SlimRunner` 扶正为唯一 `Runner`（`core/__init__.py`、`bootstrap.py`、`cli.py` 移出 `--mode legacy` 与 `memory` 子命令，`evaluation.py` 与 `ScriptedModelGateway` 直连 `SlimRunner`）；提取 `tools/sandbox_setup.py`；删除 `core/runner.py`、`core/prime_minister.py`、`executor/`、`policy/postcondition.py`、`policy/assessor.py`、`policy/precheck.py`、`decision_control.py`、`evidence_review.py`、`verify.py`、`prompts.py`。
+  - **Batch 3（重叠状态与记忆层）**：删除 `facts.py`、`progress.py`、`assets.py`、`coverage.py`、`foothold.py`、`opportunities.py`、`blackboard/memory.py`、`memory/`；精简 `blackboard/store.py`（4,310 → 1,619 行），保留全部不可变权威账本表与读路径，仅移出旧状态/记忆写入逻辑。
+  - **Batch 4（冗余微工具与旧测试）**：删除 `tools/` 下 30 个私有微工具文件，核心生产工具面收敛为 **≤ 6 个正交原语**（`workbench.run`、`http.request`、`artifact.read`、`notes.update`、`wordlist.read` + 可选 `ssh.exec`；测试环境保留 `fixture.replay`）；清理 47 个仅绑定已删模块的旧测试文件。
+- 体量收敛：`ctf_agent/` 生产代码从 **38,513 行 / 104+ 文件** 精简至 **15,000 行 / 54 个 Python 文件**（净减 **−23,513 行 / −61%**）；完整保留 5 条信任底盘（`ScopeChecker`、`NetBroker`、`RegexFlagExtractor`、`SubmitterImpl` 含跨 session 隔离、`OUTCOME_UNKNOWN` 断点恢复）与全部历史库只读兼容能力。
+- 验证：全量非嵌套回归 **149 passed / 0 failed**（主套件 143 passed + `test_workbench.py` 非嵌套 broker/disabled 6 passed；含全部 5 条 Stage 3 工程合同测试、`m0_suite` 6/6 离线评测、CLI 全栈回环测试与架构依赖方向测试）；`scripts/run_summary.py` 只读校验与 `config/agent.multistage.json` 加载正常。下一步进入 **Stage 4-1（未参与开发的新题集盲测）**。

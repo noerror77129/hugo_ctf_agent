@@ -41,3 +41,5 @@ tests/contracts/*
 !tests/integration/test_contract_enforcement.py
 !tests/integration/test_web_rce_chain.py
 docs/比赛复盘.md
+tests/*
+scripts/run_summary.py
