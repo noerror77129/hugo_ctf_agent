@@ -15,16 +15,20 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
+from .blackboard.db import open_readonly
+from .blackboard.reporting import project_status_readonly, read_export_rows
 from .blackboard.store import Blackboard
 from .bootstrap import (
     build_live_runner,
     build_platform_from_config,
     build_scope_checker,
+    build_slim_runner,
     create_run,
 )
 from .config import LoadedConfig, load_budget, load_config, load_scope
 from .contracts import (
     BudgetState,
+    ChallengeProgress,
     ChallengeSpec,
     Run,
     RunStatus,
@@ -34,7 +38,7 @@ from .core.state import new_flags_this_run
 from .errors import ConfigError, CtfAgentError, exit_code_for
 from .jsonutil import sha256_hex
 from .logging import configure_logging
-from .platform.base import platform_host_port
+from .platform.base import platform_host_port, platform_session_key
 from .redaction import redact_obj, redact_text, redact_url
 from .timeutil import to_iso
 
@@ -58,6 +62,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--carryover-run")
     run.add_argument("--carryover-ref", action="append", default=[])
     run.add_argument("--carryover-cross-instance", action="store_true")
+    run.add_argument("--mode", choices=["default", "slim"], default="default")
 
     status = sub.add_parser("status", help="show a run summary")
     status.add_argument("run_id")
@@ -78,6 +83,7 @@ def _parser() -> argparse.ArgumentParser:
     resume.add_argument("run_id")
     resume.add_argument("--config")
     resume.add_argument("--state-dir", default="runs")
+    resume.add_argument("--mode", choices=["default", "slim"], default="default")
 
     export = sub.add_parser("export", help="export redacted run records")
     export.add_argument("run_id")
@@ -114,6 +120,13 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--reviewer", required=True)
             command.add_argument("--note", required=True)
     return parser
+
+
+def _db_path_from_args(args: argparse.Namespace) -> Path:
+    if getattr(args, "config", None):
+        loaded = load_config(args.config)
+        return Path(loaded.state_dir) / "blackboard.sqlite3"
+    return Path(getattr(args, "state_dir", "runs")) / "blackboard.sqlite3"
 
 
 def _board_from_args(args: argparse.Namespace) -> tuple[Blackboard, LoadedConfig | None]:
@@ -153,67 +166,7 @@ def _print(value: Any) -> None:
 
 
 def _status_payload(board: Blackboard, run_id: str) -> dict[str, Any]:
-    run = board.get_run(run_id)
-    budget = board.budget_state(run_id)
-    claims = board.list_claims(run_id, limit=1000)
-    submissions = board.list_submissions(run_id)
-    actions = board.list_actions(run_id)
-    official_progress_delta = new_flags_this_run(run)
-    # North-star economics (decisions.md #38): token cost per executed
-    # action.  Reported first-class so every future change is judged by
-    # whether iteration got cheaper, not by whether a component test went
-    # green.
-    usage_rows = board.list_usage(run_id) if hasattr(board, "list_usage") else []
-    model_tokens = sum(
-        int(row.get("total_tokens") or 0) for row in usage_rows
-    )
-    model_calls = len(usage_rows)
-    return {
-        "run_id": run.run_id,
-        "challenge_id": run.challenge_id,
-        "instance_id": run.instance_id,
-        "platform": run.platform,
-        "status": run.status.value,
-        "stop_reason": run.stop_reason,
-        "target": redact_url(run.target or ""),
-        "official": {
-            "flag_count": run.official_flag_count,
-            "correct_flag_count": run.official_correct_flag_count,
-            "is_completed": run.official_is_completed,
-            "baseline_correct_flag_count": run.baseline_correct_flag_count,
-            "new_flags_this_run": official_progress_delta,
-            "official_progress_delta": official_progress_delta,
-            "accepted_submission_count": sum(
-                row["status"] == SubmissionStatus.ACCEPTED.value for row in submissions
-            ),
-        },
-        "economics": {
-            "actions": len(actions),
-            "model_calls": model_calls,
-            "model_tokens": model_tokens,
-            "tokens_per_action": (
-                round(model_tokens / len(actions), 1) if actions else None
-            ),
-        },
-        "budget": budget.model_dump(mode="json"),
-        "timing_policy": {
-            "max_wall_seconds": run.budget.max_wall_seconds,
-            "flag_idle_seconds": run.budget.flag_idle_seconds,
-            "competition_deadline": (
-                to_iso(run.budget.competition_deadline) if run.budget.competition_deadline else None
-            ),
-        },
-        "counts": {
-            "claims_verified": sum(1 for item in claims if item.status.value == "verified"),
-            "claims_observed": sum(1 for item in claims if item.status.value == "observed"),
-            "claims_hypothesis": sum(1 for item in claims if item.status.value == "hypothesis"),
-            "actions": len(actions),
-            "submissions": len(submissions),
-            "recorded_action_rejections_by_reason": board.count_action_rejections_by_reason(run_id),
-        },
-        "created_at": to_iso(run.created_at),
-        "updated_at": to_iso(run.updated_at),
-    }
+    return project_status_readonly(board.db.conn, run_id)
 
 
 def _run_command(args: argparse.Namespace) -> int:
@@ -224,6 +177,7 @@ def _run_command(args: argparse.Namespace) -> int:
     platform = build_platform_from_config(loaded.platform)
     challenge_code = args.challenge
     platform_name = platform.name if platform is not None else ""
+    session_key = platform_session_key(platform)
     target = args.target
     instance_id = args.instance_id
     flag_count = args.flag_count or 0
@@ -232,6 +186,7 @@ def _run_command(args: argparse.Namespace) -> int:
     baseline = 0
     official_correct = 0
     official_completed = False
+    found_challenge = None
     started_instance = False
     cleanup = None
 
@@ -240,6 +195,7 @@ def _run_command(args: argparse.Namespace) -> int:
         found = next((item for item in challenges if item.challenge_id == challenge_code), None)
         if found is None:
             raise ConfigError(f"challenge not found on platform: {challenge_code}")
+        found_challenge = found
         description = description or found.description
         flag_count = flag_count or found.flag_count
         total_score = total_score or found.total_score
@@ -298,18 +254,46 @@ def _run_command(args: argparse.Namespace) -> int:
             official_flag_count=flag_count,
             official_correct_flag_count=official_correct,
             official_is_completed=official_completed,
-            metadata={"config_path": str(loaded.agent_path)},
+            metadata={
+                "config_path": str(loaded.agent_path),
+                "platform_session": session_key,
+            },
         )
+        if platform is not None and found_challenge is not None:
+            board.update_progress(
+                run.run_id,
+                ChallengeProgress(
+                    platform=platform_name,
+                    session_key=session_key,
+                    challenge_id=challenge_code,
+                    flag_count=flag_count,
+                    correct_flag_count=found_challenge.correct_flag_count,
+                    is_completed=found_challenge.is_completed,
+                    container_status=found_challenge.container_status,
+                    container_addr=found_challenge.container_addr,
+                    raw=found_challenge.raw,
+                ),
+                authoritative=True,
+            )
         with _run_lease(board.state_dir, run.run_id):
             print(json.dumps({"run_id": run.run_id, "state_dir": str(board.state_dir)}), flush=True)
-            runner = build_live_runner(
-                loaded=loaded,
-                board=board,
-                run=run,
-                platform=platform,
-                cleanup=cleanup,
-                success_criteria=loaded.agent.success_criteria,
-            )
+            if getattr(args, "mode", "default") == "slim":
+                runner = build_slim_runner(
+                    loaded=loaded,
+                    board=board,
+                    run=run,
+                    platform=platform,
+                    cleanup=cleanup,
+                )
+            else:
+                runner = build_live_runner(
+                    loaded=loaded,
+                    board=board,
+                    run=run,
+                    platform=platform,
+                    cleanup=cleanup,
+                    success_criteria=loaded.agent.success_criteria,
+                )
             outcome = runner.run()
             _print(outcome.__dict__)
             return _exit_for_status(outcome.status)
@@ -382,7 +366,12 @@ def _resume_locked(args: argparse.Namespace, board: Blackboard,
     if platform is not None and getattr(loaded.platform, "manage_instances", False):
         code = run.challenge_id
         cleanup = lambda: platform.close(code)
-    runner = build_live_runner(
+    builder = (
+        build_slim_runner
+        if getattr(args, "mode", "default") == "slim"
+        else build_live_runner
+    )
+    runner = builder(
         loaded=loaded,
         board=board,
         run=board.get_run(run.run_id),
@@ -395,63 +384,31 @@ def _resume_locked(args: argparse.Namespace, board: Blackboard,
 
 
 def _export_command(args: argparse.Namespace) -> int:
-    board, _ = _board_from_args(args)
+    db_path = _db_path_from_args(args)
     try:
-        run = board.get_run(args.run_id)
+        conn = open_readonly(db_path)
+    except FileNotFoundError as exc:
+        raise ConfigError(str(exc)) from exc
+    try:
+        summary = project_status_readonly(conn, args.run_id)
+        rows = read_export_rows(conn, args.run_id)
         out = Path(args.out).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         with (out / "events.jsonl").open("w", encoding="utf-8") as handle:
-            for event in board.list_events(args.run_id, limit=100000):
-                payload = redact_obj(
-                    {
-                        "event_id": event.event_id,
-                        "seq": event.seq,
-                        "type": event.type,
-                        "payload": event.payload,
-                        "created_at": to_iso(event.created_at),
-                    }
-                )
-                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        _write_json(out / "summary.json", _status_payload(board, args.run_id))
+            for event in rows["events"]:
+                handle.write(json.dumps(redact_obj(event), ensure_ascii=False) + "\n")
+        _write_json(out / "summary.json", summary)
         with (out / "claims.jsonl").open("w", encoding="utf-8") as handle:
-            for claim in board.list_claims(args.run_id, limit=100000):
-                item = claim.model_dump(mode="json")
-                item["text"] = redact_text(item.get("text", ""))
-                item["quoted_value"] = "<redacted>" if item.get("quoted_value") else None
+            for item in rows["claims"]:
                 handle.write(json.dumps(item, ensure_ascii=False) + "\n")
         with (out / "submissions.jsonl").open("w", encoding="utf-8") as handle:
-            for row in board.list_submissions(args.run_id):
-                item = {
-                    "submission_id": row["submission_id"],
-                    "candidate_id": row["candidate_id"],
-                    "status": row["status"],
-                    "new_flag_count": row["new_flag_count"],
-                    "request_id": row["request_id"],
-                    "raw_status_code": row["raw_status_code"],
-                    "error_code": row["error_code"],
-                    "created_at": str(row.get("created_at")),
-                }
+            for item in rows["submissions"]:
                 handle.write(json.dumps(item, ensure_ascii=False) + "\n")
-        _write_json(
-            out / "artifacts.json",
-            [
-                {
-                    "artifact_id": row["artifact_id"],
-                    "source_tool": row["source_tool"],
-                    "observation_source": row["observation_source"],
-                    "media_type": row["media_type"],
-                    "size_bytes": row["size_bytes"],
-                    "sha256": row["sha256"],
-                    "raw_complete": bool(row["raw_complete"]),
-                    "truncated": bool(row["truncated"]),
-                }
-                for row in board.list_artifacts(args.run_id, limit=100000)
-            ],
-        )
-        _print({"exported": str(out), "run_id": run.run_id})
+        _write_json(out / "artifacts.json", rows["artifacts"])
+        _print({"exported": str(out), "run_id": summary["run_id"]})
         return 0
     finally:
-        board.close()
+        conn.close()
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -540,12 +497,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             return _run_command(args)
         if args.command == "status":
-            board, _ = _board_from_args(args)
+            db_path = _db_path_from_args(args)
             try:
-                _print(_status_payload(board, args.run_id))
+                conn = open_readonly(db_path)
+            except FileNotFoundError as exc:
+                raise ConfigError(str(exc)) from exc
+            try:
+                _print(project_status_readonly(conn, args.run_id))
                 return 0
             finally:
-                board.close()
+                conn.close()
         if args.command == "pause":
             board, _ = _board_from_args(args)
             try:
