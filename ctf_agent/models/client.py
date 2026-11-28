@@ -18,6 +18,8 @@ from ..redaction import redact_text
 @dataclass
 class ClientResponse:
     text: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    finish_reason: str | None = None
     request_id: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
@@ -62,10 +64,12 @@ class OpenAICompatibleClient:
         self,
         *,
         api_key: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         json_mode: bool,
         max_output_tokens: int | None,
         timeout_seconds: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any | None = None,
     ) -> ClientResponse:
         started = time.monotonic()
         url = f"{self.spec.base_url}/chat/completions"
@@ -76,7 +80,11 @@ class OpenAICompatibleClient:
             "max_tokens": int(max_output_tokens or self.spec.max_output_tokens),
             "stream": False,
         }
-        if json_mode and self.spec.supports_structured_output:
+        if tools:
+            body["tools"] = tools
+            if tool_choice is not None:
+                body["tool_choice"] = tool_choice
+        elif json_mode and self.spec.supports_structured_output:
             body["response_format"] = {"type": "json_object"}
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -133,8 +141,13 @@ class OpenAICompatibleClient:
             )
         choices = payload.get("choices") if isinstance(payload, dict) else None
         text = ""
+        parsed_tool_calls: list[dict[str, Any]] = []
+        finish_reason: str | None = None
         if isinstance(choices, list) and choices:
-            message = choices[0].get("message") or {}
+            first_choice = choices[0] if isinstance(choices[0], dict) else {}
+            if first_choice.get("finish_reason") is not None:
+                finish_reason = str(first_choice.get("finish_reason"))
+            message = first_choice.get("message") or {}
             content = message.get("content")
             if isinstance(content, str):
                 text = content
@@ -144,6 +157,29 @@ class OpenAICompatibleClient:
                     for block in content
                     if isinstance(block, dict) and block.get("type") in {"text", "output_text"}
                 )
+            raw_calls = message.get("tool_calls")
+            if isinstance(raw_calls, list):
+                for idx, item in enumerate(raw_calls):
+                    if not isinstance(item, dict):
+                        continue
+                    fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+                    name = str(fn.get("name") or item.get("name") or "").strip()
+                    if not name:
+                        continue
+                    raw_args = fn.get("arguments")
+                    if raw_args is None:
+                        raw_args = "{}"
+                    elif not isinstance(raw_args, str):
+                        import json as _json
+                        raw_args = _json.dumps(raw_args, ensure_ascii=False)
+                    call_id = str(item.get("id") or f"call_{idx + 1}")
+                    parsed_tool_calls.append(
+                        {
+                            "id": call_id,
+                            "name": name,
+                            "arguments_raw": raw_args,
+                        }
+                    )
         usage = payload.get("usage") if isinstance(payload, dict) else None
         prompt_tokens = _int_or_none(usage.get("prompt_tokens")) if isinstance(usage, dict) else None
         completion_tokens = (
@@ -154,7 +190,7 @@ class OpenAICompatibleClient:
             request_id = payload.get("id")
         if request_id is None:
             request_id = response.headers.get("x-request-id")
-        if not text:
+        if not text and not parsed_tool_calls:
             return ClientResponse(
                 status_code=response.status_code,
                 error_code="empty_response",
@@ -165,6 +201,8 @@ class OpenAICompatibleClient:
             )
         return ClientResponse(
             text=text,
+            tool_calls=parsed_tool_calls,
+            finish_reason=finish_reason,
             request_id=str(request_id) if request_id else None,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -183,15 +221,17 @@ class AnthropicMessagesClient:
         self,
         *,
         api_key: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         json_mode: bool,
         max_output_tokens: int | None,
         timeout_seconds: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any | None = None,
     ) -> ClientResponse:
         started = time.monotonic()
         base = self.spec.base_url.rstrip("/")
         url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
-        system_parts = [item.get("content", "") for item in messages if item.get("role") == "system"]
+        system_parts = [str(item.get("content", "")) for item in messages if item.get("role") == "system"]
         conversation = [item for item in messages if item.get("role") != "system"]
         body: dict[str, Any] = {
             "model": self.spec.model_name,
@@ -201,6 +241,22 @@ class AnthropicMessagesClient:
         }
         if system_parts:
             body["system"] = "\n\n".join(system_parts)
+        if tools:
+            anthropic_tools = []
+            for item in tools:
+                if not isinstance(item, dict):
+                    continue
+                fn = item.get("function") if item.get("type") == "function" else item
+                if isinstance(fn, dict) and fn.get("name"):
+                    anthropic_tools.append(
+                        {
+                            "name": fn["name"],
+                            "description": str(fn.get("description") or ""),
+                            "input_schema": fn.get("parameters") or fn.get("input_schema") or {"type": "object", "properties": {}},
+                        }
+                    )
+            if anthropic_tools:
+                body["tools"] = anthropic_tools
         headers = {
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
@@ -257,17 +313,32 @@ class AnthropicMessagesClient:
             )
         blocks = payload.get("content") if isinstance(payload, dict) else None
         text = ""
+        parsed_tool_calls: list[dict[str, Any]] = []
         if isinstance(blocks, list):
+            import json as _json
             text = "".join(
                 block.get("text", "")
                 for block in blocks
                 if isinstance(block, dict) and block.get("type") == "text"
             )
+            for idx, block in enumerate(blocks):
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    name = str(block.get("name") or "").strip()
+                    if not name:
+                        continue
+                    parsed_tool_calls.append(
+                        {
+                            "id": str(block.get("id") or f"toolu_{idx + 1}"),
+                            "name": name,
+                            "arguments_raw": _json.dumps(block.get("input") or {}, ensure_ascii=False),
+                        }
+                    )
         usage = payload.get("usage") if isinstance(payload, dict) else None
         prompt_tokens = _int_or_none(usage.get("input_tokens")) if isinstance(usage, dict) else None
         completion_tokens = _int_or_none(usage.get("output_tokens")) if isinstance(usage, dict) else None
         request_id = payload.get("id") if isinstance(payload, dict) else None
-        if not text:
+        finish_reason = str(payload.get("stop_reason")) if isinstance(payload, dict) and payload.get("stop_reason") else None
+        if not text and not parsed_tool_calls:
             return ClientResponse(
                 status_code=response.status_code,
                 error_code="empty_response",
@@ -278,6 +349,8 @@ class AnthropicMessagesClient:
             )
         return ClientResponse(
             text=text,
+            tool_calls=parsed_tool_calls,
+            finish_reason=finish_reason,
             request_id=str(request_id) if request_id else response.headers.get("request-id"),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,

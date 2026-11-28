@@ -31,6 +31,7 @@ class ModelSpecConfig(_ConfigBase):
     context_window: int
     max_output_tokens: int
     supports_structured_output: bool = False
+    supports_native_tools: bool = False
     input_cost_per_1m: float | None = None
     output_cost_per_1m: float | None = None
     timeout_seconds: int = 120
@@ -98,7 +99,7 @@ class RoleChainConfig(_ConfigBase):
     @field_validator("required_capabilities")
     @classmethod
     def _capabilities(cls, values: list[str]) -> list[str]:
-        allowed = {"structured_output"}
+        allowed = {"structured_output", "native_tools"}
         unknown = set(values) - allowed
         if unknown:
             raise ValueError(f"unknown required capabilities: {sorted(unknown)}")
@@ -182,6 +183,28 @@ class AgentConfig(_ConfigBase):
     # explicit allowed_pivot_cidrs/allowed_pivot_hosts in the run scope, so
     # enabling this flag without a pivot authorization still denies targets.
     enable_pivot: bool = False
+    # Opt-in web exploitation helper that writes a quote-free PHP payload into
+    # target logs and verifies command execution through a confirmed LFI.
+    # It is gated by explicit scope authorization and is disabled by default.
+    enable_web_rce: bool = False
+    # Opt-in SSH execution against an authorized pivot/direct TCP host.
+    # Requires the optional paramiko dependency and an explicit scope.
+    enable_ssh: bool = False
+    # Opt-in bounded credential validation against SSH/HTTP services.
+    # Passwords are read from artifacts only, never from tool arguments.
+    enable_credential_test: bool = False
+    # Opt-in target-side privilege-escalation checklist.
+    enable_privesc: bool = False
+    # Opt-in target-side network/host discovery.
+    enable_net_discover: bool = False
+    # Opt-in target-side command session (cwd/output file/background jobs).
+    enable_session: bool = False
+    # Opt-in bounded MySQL/PostgreSQL query tool.
+    enable_db: bool = False
+    # Executor transcript compression threshold in characters.  The effective
+    # value is min(configured, context_window_chars * 0.35); the old 160K
+    # fallback almost never triggered on 1M-context models.
+    executor_compress_chars: int = Field(default=28000, ge=4000)
     workbench_max_connections: int = Field(default=256, ge=1, le=4096)
     workbench_max_bytes: int = Field(default=33554432, ge=1024)
     workbench_max_connection_bytes: int = Field(default=4194304, ge=1024)
@@ -223,6 +246,23 @@ class AgentConfig(_ConfigBase):
     # Single-threaded experiment/recovery policy. Opt-in pending independent
     # model evaluation; no additional model roles or implicit budget increases.
     decision_control_enabled: bool = False
+    # Round-based branch fanout.  When enabled, the PM emits a RoundPlan with
+    # 1..max_branches_per_round independent directives; each directive becomes
+    # a normal task with its own executor session and action budget.  Branches
+    # are executed sequentially by the single-threaded runner; the gain is
+    # independent search directions plus a shared blackboard, not OS threads.
+    branch_mode_enabled: bool = False
+    # Enforce machine-checkable task postconditions.  When enabled, an
+    # executor ``done`` without the declared fact/marker is recorded as
+    # contract_failed instead of a completed task.  Default false for
+    # backward-compatible legacy runs; benchmark/multistage enable it.
+    enforce_task_contracts: bool = False
+    max_branches_per_round: int = Field(default=3, ge=1, le=3)
+    branch_tool_calls: int = Field(default=100, ge=1, le=500)
+    branch_seconds: int = Field(default=900, ge=1, le=7200)
+    # Coverage branches are bounded more tightly than exploit branches so a
+    # sequential round always leaves room for the primitive/exploit branch.
+    coverage_branch_tool_calls: int = Field(default=20, ge=1, le=200)
     max_control_recoveries: int = Field(default=2, ge=0, le=20)
     max_experiment_slices: int = Field(default=3, ge=1, le=20)
     max_experiment_tool_calls: int = Field(default=40, ge=1)
@@ -232,6 +272,15 @@ class AgentConfig(_ConfigBase):
     # When true, an act must cite existing facts and declare the expected
     # fact kind once the run has any facts.  Benchmark configs enable it.
     require_fact_grounding: bool = False
+    slim_compress_chars: int = Field(default=56000, ge=4000, le=400000)
+    slim_max_tool_result_chars: int = Field(default=3600, ge=1000, le=20000)
+    slim_workbench_max_connections: int = Field(default=100_000, ge=64, le=500_000)
+    slim_workbench_max_connections_per_call: int = Field(default=512, ge=16, le=10_000)
+    slim_workbench_max_connections_per_minute: int = Field(default=1500, ge=32, le=50_000)
+    slim_workbench_max_bytes: int = Field(default=134_217_728, ge=1_048_576, le=536_870_912)
+    slim_surface_gravity_threshold: int = Field(default=12, ge=3, le=100)
+    slim_workbench_surface_gravity_threshold: int = Field(default=12, ge=2, le=50)
+    slim_surface_gravity_enforce: bool = True
     snapshot: SnapshotLimits = Field(default_factory=SnapshotLimits)
     success_criteria: SuccessCriteria | None = None
     memory: MemoryConfig = Field(default_factory=MemoryConfig)

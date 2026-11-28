@@ -54,7 +54,7 @@ class ModelRouter:
         self,
         *,
         role: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         purpose: str,
         run_id: str,
         task_id: str | None = None,
@@ -62,11 +62,20 @@ class ModelRouter:
         cost_budget_active: bool = False,
         max_output_tokens: int | None = None,
         timeout_seconds: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any | None = None,
     ) -> ModelResponse:
         role_config = self.models.roles.get(role)
         if role_config is None:
             raise ModelIncompatible(f"no model chain configured for role: {role}")
-        prompt_text = "\n".join(str(item.get("content", "")) for item in messages)
+        import json as _json
+        prompt_parts = [str(item.get("content") or "") for item in messages]
+        for item in messages:
+            if item.get("tool_calls"):
+                prompt_parts.append(_json.dumps(item["tool_calls"], ensure_ascii=False))
+        if tools:
+            prompt_parts.append(_json.dumps(tools, ensure_ascii=False))
+        prompt_text = "\n".join(prompt_parts)
         prompt_estimate = max(1, estimate_tokens(prompt_text))
         attempts: list[dict[str, Any]] = []
         first_attempted: str | None = None
@@ -82,6 +91,7 @@ class ModelRouter:
             incompat = self._incompatible(
                 spec, role_config.required_capabilities, prompt_estimate,
                 output_cap, cost_budget_active,
+                tools_requested=bool(tools),
             )
             if incompat:
                 attempts.append({"alias": alias, "status": "incompatible", "reason": incompat})
@@ -121,6 +131,8 @@ class ModelRouter:
                     run_id=run_id,
                     task_id=task_id,
                     role=role,
+                    tools=tools,
+                    tool_choice=tool_choice,
                 )
                 if success is not None:
                     response = success
@@ -171,11 +183,15 @@ class ModelRouter:
         prompt_estimate: int,
         output_cap: int,
         cost_budget_active: bool,
+        *,
+        tools_requested: bool = False,
     ) -> str | None:
         if prompt_estimate + output_cap > spec.context_window:
             return "context_window"
         if "structured_output" in required and not spec.supports_structured_output:
             return "structured_output_unsupported"
+        if ("native_tools" in required or tools_requested) and not spec.supports_native_tools:
+            return "native_tools_unsupported"
         if cost_budget_active and not spec.cost_known:
             return "cost_unknown"
         return None
@@ -212,7 +228,7 @@ class ModelRouter:
         spec: ModelSpecConfig,
         key: str,
         key_id: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         json_mode: bool,
         output_cap: int,
         prompt_estimate: int,
@@ -221,6 +237,8 @@ class ModelRouter:
         run_id: str = "",
         task_id: str | None = None,
         role: str = "",
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any | None = None,
     ) -> ModelResponse | None:
         client = self._client(alias)
         for attempt in range(spec.max_retries + 1):
@@ -262,6 +280,8 @@ class ModelRouter:
                 json_mode=json_mode,
                 max_output_tokens=output_cap,
                 timeout_seconds=attempt_timeout,
+                tools=tools,
+                tool_choice=tool_choice,
             )
             attempts.append(
                 {
@@ -317,6 +337,8 @@ class ModelRouter:
                 )
                 return ModelResponse(
                     text=response.text,
+                    tool_calls=response.tool_calls,
+                    finish_reason=response.finish_reason,
                     model_alias=alias,
                     provider=spec.provider,
                     request_id=response.request_id,

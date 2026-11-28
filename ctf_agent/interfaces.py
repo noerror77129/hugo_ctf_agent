@@ -40,7 +40,7 @@ class ModelGateway(Protocol):
         self,
         *,
         role: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         purpose: str,
         run_id: str,
         task_id: str | None = None,
@@ -48,6 +48,8 @@ class ModelGateway(Protocol):
         cost_budget_active: bool = False,
         max_output_tokens: int | None = None,
         timeout_seconds: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any | None = None,
     ) -> ModelResponse: ...
 
 
