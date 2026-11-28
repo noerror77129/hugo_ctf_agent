@@ -32,5 +32,12 @@ tests/evaluation/*
 !tests/evaluation/test_hanlin_progress_comparison.py
 !tests/contracts/
 tests/contracts/*
-!tests/contracts/test_hanlin_contracts.py
+!tests/contracts/*.py
+!tests/unit/test_coverage.py
+!tests/unit/test_branch_plan.py
+!tests/unit/test_postcondition.py
+!tests/unit/test_prompt_authority.py
+!tests/integration/test_branch_mode_replay.py
+!tests/integration/test_contract_enforcement.py
+!tests/integration/test_web_rce_chain.py
 docs/比赛复盘.md

@@ -279,3 +279,133 @@
 - 验证：新增 scope/precheck 单测和本地 HTTP 服务器合同测试（命令替换、目标 URL 编码、scope 拒绝、artifact 证据）；全套 294 项通过。b-01 的端到端验证取决于 agent 是否能从证据中发现执行原语/tunnel，这属于发现能力，不在工具里写死。
 
 - 行为观察（b-01 pivot 首轮）：agent 用日志投毒拿到了 `www-data` 命令执行（UA 注入 + include access.log + `id` 返回 uid=33），但整轮没有使用 `target.exec`/`pivot.http`，也没有从 RCE 主机读取路由/hosts/内网服务；30 分钟墙钟在 RCE 后耗尽。补充通用提示：`working_state.pivot_capability`（仅在 scope 显式授权 pivot 且已有 primitive 事实时出现）要求后续命令优先用 `target.exec` 复用同一原语，并先读取目标网络配置、做有界内网发现，再用 `pivot.http` 测试已发现的 tunnel。仍不写入任何 tunnel/内网路径。
+
+45. **通用 Web 多阶段能力补齐：LFI 探测、日志投毒、内容发现、SSH 与 primitive 续接**
+
+- 背景（b-01 0/4）：同一 deepseek-flash 在旧项目/CyberStrikeAI 的 4/4 运行中，round-1 target-memory 为空，45m37s、221 次模型调用、289 次工具调用、9.91M tokens；本项目 60m、148 次模型调用、125 次工具调用、2.13M tokens，自行发现 `....//` LFI 和日志投毒方向，但被 40 calls/task 与 1h `flag_idle` 截断。差距在工具面、跨 task 连续性和预算，不在模型。
+- `http.lfi_probe`：输入端点/参数/候选路径/编码，先取首页与随机缺失值基线，再按 `plain`/`nest_dot`/`absolute`/编码/wrapper 变体请求；只把调用方 marker 命中的完整原始响应记为 `primitive`，保存 exact request/artifact。避免把反射、catch-all、wrapper 拦截当成文件读取。
+- `web.log_poison`：opt-in（`enable_web_rce`）；在已确认 LFI 上把无引号 payload 写入请求行/UA/header，优先 error.log，可选 `%00`，用 `uid=`/`gid=` 确认命令执行；失败按 no_write/not_includable/parse_error/inconclusive 分类，不关闭方向。
+- `http.discover`：首页 + 随机缺失路径双基线；只有 body sha 与两个基线都不同的候选才落 artifact/endpoint 事实，明确标注 catch-all/403 目录/404。
+- `ssh.exec`：opt-in（`enable_ssh` + `pip install -e '.[ssh]'`）；paramiko 可选，密码只从环境变量/artifact 读取，默认拒绝未知 host key；新增 `ScopeCheck.PIVOT_TCP`，显式 `allowed_pivot_cidrs`/`allowed_pivot_hosts` 或 `allow_raw_tcp` 的直接 CIDR 二选一，deny/metadata 优先。
+- primitive 续接：`decision_control.has_verified_primitive`/`task_continuation_eligible` 让 task 在 `time_slice_exhausted` 且仍有 verified primitive 时保持 `continuation_eligible`；runner 记录 `task_budget_exhausted_with_primitive`，PM 提示要求先用 exact request 复测/续接，不因一批变体失败把方向判死。
+- 多阶段预算：新增 `config/agent.multistage.json` 与 `config/budget.multistage.json`（4h flag_idle、50M tokens、80 calls/task、600 decisions），并启用 decision control 的有界切片；现有默认配置不变。
+- 知识库/提示词：新增 `kb/lfi-to-rce.md`、`kb/web-pivot.md`；PM/executor 增加 exact primitive、error.log/无引号/`%00`、catch-all 基线、注释/robots 诱饵、优先结构化工具等通用规则。
+- 通用性：工具参数由调用方/通用字典提供；没有 b-01 的端点、凭据、内网 IP、flag 或答案。默认字典不写入本次实测路径；默认配置保持 opt-in/deny-by-default。
+- 验证：新增 `tests/contracts/test_lfi_tool.py`、`test_log_poison.py`、`test_discovery.py`、`test_ssh_tool.py`，`tests/integration/test_web_rce_chain.py`，以及 `tests/unit/test_decision_control.py`/`test_scope_policy.py`/`test_facts.py` 补充；全套 368 项通过。真实模型 A/B（固定模型/预算/新题集）与 `pivot.tunnel`/`pivot.port_scan`、实例回收仍待下一轮。
+
+46. **轮次/分支调度、确定性覆盖账本与目标暴露内网 scope（架构级补齐）**
+
+- 背景：上一轮 b-01 只拿到 1/4，单线程 PM/executor 在一次选错方向后把预算耗在诱饵/本机回环；旧项目 4/4 运行是 10 轮、18 个分支状态、289 次工具调用，靠 `round × up to 3 branches`、共享黑板和覆盖清单完成，而不是靠一个上下文想全所有方向。
+- 分支调度：新增 `BranchDirective`/`RoundPlan` 合同和 `PrimeMinister.plan`；`Runner` 维护 `pending_decisions`，每轮计划 1–3 个分支并顺序执行；每个分支是一个普通 task（独立 executor session、最多 `branch_tool_calls` 次工具调用），共享同一黑板。默认 1 个分支，3 个是上限；`branch_mode_enabled` 默认 false，multistage 配置显式开启。
+- 覆盖账本：新增 `ctf_agent/coverage.py`，确定性判定输入/服务/文件/认证/运行时/回显六类“碰过/没碰过”；`working_state.coverage` 暴露给 PM/executor；如果计划没有覆盖任何未碰过的面，`PrimeMinister.plan` 机械注入一个 coverage 分支。这是对旧项目 `exploration_checklist.py` 最小可用版本的移植：覆盖由代码保证，而不是靠模型记忆。
+- 目标暴露内网 scope：`Scope.allow_private_pivots` 默认 false；开启后 `check_pivot_url`/`check_pivot_tcp` 允许 RFC1918 私有地址（目标自身暴露的内网段），deny list、metadata/link-local、平台 API 仍然优先。multistage/benchmark scope 显式开启。这样多跳题不必在侦察前预声明未知的内网 CIDR，同时不把编排/平台面纳入攻击范围。
+- 规划状态：`branch_plan_user_prompt` 把 `working_state.coverage`、当前事实图、next_candidates 等一起给 planner；`PM_BRANCH_SYSTEM` 要求每分支一个可证伪问题、默认 1 个分支、优先 verified primitive、覆盖未碰过的面、目标暴露内网用 pivot/SSH 工具。
+- 边界：分支目前顺序执行，不是 OS 线程并行；`pending_decisions` 未持久化到黑板，进程中断会丢失本轮剩余分支；没有实现旧项目的 `branch_merge/reducer/mainline/settled` 全套确定性合并。这些是下一轮工作，不把当前版本称为“并行多 agent”。
+- 通用性：覆盖面和 private pivot 规则都是通用方法论，不含题目端点、凭据、IP 角色或 flag；分支计划由当前事实/覆盖状态驱动。
+- 验证：新增 `tests/unit/test_coverage.py`、`tests/unit/test_branch_plan.py`、`tests/integration/test_branch_mode_replay.py`，补充 `tests/unit/test_scope_policy.py`；全套 378 项通过。真实模型 A/B 与新靶场运行结果另行记录。
+
+47. **证据驱动的任务闭环：TaskContract、postcondition verifier、authoritative_state**
+
+- 背景：b-01 多次运行出现同一类失败——executor 已经确认 LFI/RCE，但 PM 下一轮被分支 summary/叙述说服，丢失 verified fact；或者 executor `done` 时没有 postcondition 证据，task 仍被当成完成。问题不是工具不足，而是“这轮证明了什么、任务是否完成、下一轮依赖什么”由模型读 summary 推断。
+- 合同：`TaskDecision`/`BranchDirective` 新增 `required_markers`；`TaskContractResult` 记录 `complete/weak_contract/failure_class/proven/missing/next_basis/observed`。后置条件由 `policy/postcondition.py` 从当前 task 产生的 target_direct/target_script/artifact facts 与完整 artifact marker 确定性判定；model text、local_derivation、summary 不能满足声明式后置条件。
+- 落库/集成：新增 `task_contracts` 表；`Runner._finish_intent` 保存并发布 `task_contract_result`。`AgentConfig.enforce_task_contracts` 默认 false，benchmark/multistage 显式 true；启用时 `done` 但后置条件不满足会把 task 覆盖为 `contract_failed`，intent 记为 failed/expired，并发布 `task_contract_failed`。已接受官方 flag 的 task 不被 contract_failed 覆盖。
+- 权威状态：`working_state.authoritative_state` 暴露 verified facts、refuted facts、open/failed intents、last_contract；`last_task.summary` 标 `advisory_only`。summary 可读、可引用 fact id，但没有写入权威状态的权限。`verified_primitives` 继续提供 exact_request/replay。
+- 边界：没有实现完整 AttackTransition 图；先验证“证据能否可靠改变后续决策、done 是否被程序判定、上一轮结论能否被下一轮使用”。弱合同（无 expected kind/marker）保持兼容，不强制失败。verifier 异常记录 `task_contract_verifier_error` 并降级为 weak contract，不崩溃、不当成完成。
+- 验证：新增 `tests/unit/test_postcondition.py`（fact/marker/local source/weak contract/authoritative state）、`tests/integration/test_contract_enforcement.py`（无证据 done → contract_failed）；全套 398 项通过。离线回放覆盖 summary 与证据冲突、缺少后置条件、上一轮 verified fact 可见；盲测需要新的 benchmark task token（原 task 已 `invalid_state`）。
+
+48. **验收与派发一致性修复（审计后）**
+
+- 背景：对闭环实现做离线审计时发现，证据库/验收结果与执行器看到的条件、下一轮派发使用的状态仍可能不一致；这与工具能力无关，属于验收/派发断点。
+- 执行器契约：`executor_brief` 现在显式传入 `expected_fact_kind` 和 `required_markers`，不再只给自由文本 `expected_observation`；executor 能在同一任务内按后置条件收敛。
+- 验收耦合：`policy/postcondition.py` 的 marker 搜索只使用“可接受 fact 的 evidence_refs”所指向的完整 target artifact；同一 task 内另一个无关 artifact 的 marker 不能补足合同。`explicit_artifact_ids` 不再参与成功判定，只记录在 observed。
+- 异常路径：verifier 异常不再写 `complete=True`，而是 `complete=False, weak_contract=True, failure_class=insufficient_evidence`，并记录 `task_contract_verifier_error`；有声明后置条件时仍可按 `contract_failed` 处理。
+- PM 输入：`pm_user_prompt`/`branch_plan_user_prompt` 统一走 `_pm_payload`，去掉 `last_task.summary`，标注 `summary_omitted=advisory_only; use authoritative_state and last_contract`；summary 仍可供人阅读，但不能在 PM 输入中与 fact 竞争。
+- 分支续接/陈旧计划：`BranchDirective` 新增 `resume_intent_id` 并传入 `TaskDecision`；`Runner` 记录 `pending_plan_signature`，当 verified primitive/host/service 或官方 flag 数变化时清空已排队分支、重新规划，避免“新事实入库、旧计划照跑”。
+- 提取器交付：`RegexFlagExtractor` 优先 UTF-8 解码（二进制回退 Latin-1），`offset_bytes` 按 UTF-8 字节计算；花括号 inner 检查只作用于 brace-style 候选，显式配置的无花括号格式不再被误过滤。
+- 停滞计数：`Runner` 在 task 完成后使用 `TaskContractResult.proven`（可接受 fact 数）+ 官方新增 flag 作为 progress；仅 body hash 变化不再重置 no-progress。
+- 可复现性：`.gitignore` 不再隐藏 `tests/contracts/*.py` 及新增的 unit/integration 测试；这些文件需要随代码提交，否则严格工具注册在干净 checkout 会因 contract_test_ref 缺失而失败。
+- 验证：新增/更新 `tests/unit/test_prompt_authority.py`、`test_postcondition.py`、`test_extractor_assessor.py`、`tests/integration/test_contract_enforcement.py`；全套 **403 项通过**。盲测仍需新的 benchmark task token（旧 task 已 `invalid_state`）。
+
+49. **能力维度补齐第一批：资产账本、同据点续接、负结论审计**
+
+- 背景：b-01 多次运行证明，发现内网服务后系统没有“已知资产/未测资产”状态，拿到第一个 flag 后也没有同据点续接；合同失败（`wrong_source`/`missing_fact`）还可能被下一轮当成方向不可行。对照 Strix/ARTEX 与 breachpoint 分支后，优先补这三类通用机制，而不是继续加单题 HTTP 特判。
+- 资产账本（工具/状态维度）：新增 `assets` 表与 `AssetRecord`，从 `tcp.port_scan`、`tcp.exchange`、`http.*`、`target.exec`/`workbench.run` 的完整 artifact 中确定性提取 host/service；`working_state.assets`/`untested_assets` 暴露已知与未测资产，`next_candidates` 在存在未测资产时提示先测它们。模型文字不会创建资产。新增 `tests/unit/test_assets.py`。
+- 同据点续接（harness/架构维度）：`working_state.post_flag_continuation` 在仍有剩余 flag 且存在 verified primitive 时，给出接受过的 flag、剩余数量、foothold/exact request；PM/executor 提示要求优先在同一 foothold 上继续，不得重新做入口枚举。任务仍由平台回执和合同判定，不把“拿到一个 flag”当完成。
+- 负结论审计（harness/证据维度）：`working_state.negative_audit` 对最近一次 `contract_failed` 的 `missing_fact`/`marker_not_found`/`wrong_source`/`insufficient_evidence` 分类为 `pending_review`/`needs_rederivation`/`no_basis`，并给出 `next_basis`/候选事实/证据引用；PM/executor 提示要求先从完整 artifact 重新取证或 exact replay，不得仅凭合同失败关闭方向。`task_contracts` 仍是验收权威，审计只是把“证据不足”与“方向不可行”分开。
+- 通用性：提取器使用通用 RFC1918/JSON scan 形状与工具元数据，不含任何 b-01 端点、IP、凭据或 flag；测试使用合成地址（10.0.0.5、172.16.0.10）。提示词只描述状态与纪律，不写题目答案。
+- 验证：新增 `tests/unit/test_assets.py`（6 项，含结构化 scan artifact、去重、未测可见、credential/session、post-flag 续接、negative audit）；全套 **410 项通过**（122.03 秒）。真实模型/新题 A/B 尚未执行，按项目规则不宣称解题率提升。
+- 边界：本轮没有实现沙箱 shell/浏览器/凭据验证/提权工具，也没有 worker 池；`target.exec` 仍要求执行器显式提供已确认 primitive 和 scope。这些属于下一批动作空间与调度改造。
+
+50. **目标侧输出溯源与格式错误止损修复（b-01 复盘后）**
+
+- 背景：b-01 新 run 在 3.5 分钟拿到 flag1，17 秒后同据点续接，并在 4 分钟内访问到 `172.18.0.2:8080` 运维面板；但合同连续 4 次 `missing_fact=service` 失败，随后连续 3 次 executor 格式错误把 run 置为 `blocked`，剩余 2.86M tokens 未使用。
+- 目标侧输出溯源：执行器常用 `http.request` 的 `c=` 命令/`target.exec` 把内网响应写入目标文件（如 `/var/www/html/nets4.txt`），再由后续 `http.request` 读回；内网地址只出现在前一条命令里。新增 `extract_internal_endpoints`/`extract_output_paths`/`ingest_proxy_output_facts`，在任务内维护“输出文件 → 内网 host:port”映射；后续读回完整 artifact 时生成 `service` 事实（`target_script` 来源、证据指向读回 artifact、`reachability=responded/file_read`）。没有该映射时，命令中的内网地址只作为 `commanded` 候选，不冒充可达性。
+- 合同接受性：`postcondition` 的 `TARGET_SOURCES` 已包含 `target_script`，`SERVICE` 属于 `DIRECT_KINDS`；因此这类有完整读回 artifact 的 service 事实可满足 `expected_fact_kind=service`，但仍保持 `unverified`，后续利用前需复核。
+- 格式错误止损：原先 `format_errors` 在 `decision_control_enabled=true` 时永不重置，三次不连续格式错误（中间有成功任务）会终止整场 run。现改为只要任务产生新证据就重置计数；格式错误仍是任务级失败，连续三次无进展才 block。
+- 离线回放：用本次真实 run 的 `act-d11efa6f2e71435e` 命令与 `art-050c3241e2a64da3` 读回 artifact 回放，成功生成 `172.18.0.2:8080` service 事实，原失败任务 `task-d3400e3cde984a1d` 的合同由 `missing_fact` 变为 `complete=true`、`failure_class=none`。没有重新访问目标。
+- 第二次回放补充：验证 run 使用 `/dev/tcp/172.18.0.2/8080` 原始 TCP 形式，原解析器只认 `http(s)://`，仍会漏掉。已扩展 `extract_internal_endpoints` 支持 `/dev/tcp|udp/host/port` 和私有 IP `host:port`；`extract_output_paths` 过滤 `/dev/`、`/proc/`、`/sys/` 噪声。用 `act-516dd1e1cfc14239` + `art-8a364d1895134d69` 回放，生成 `172.18.0.2:8080` service 事实，失败任务 `task-1fd9afe6913642ba` 的合同变为 `complete=true`。同时修正 `09:46` 这类时间戳被误识别为 host:port 的资产假阳性。
+- 验证：`tests/unit/test_assets.py` 9 项通过；新增 target 命令无响应、proxy 输出溯源、service 合同接受、negative audit、post-flag 续接等用例。全套回归结果见本轮记录。
+- 边界：`proxy_targets` 是任务内内存映射，跨 task 需重新建立；没有实现完整的跨任务目标侧文件血缘表。动作空间（沙箱 shell/浏览器/凭据/提权）和 worker 池仍未完成。
+
+51. **动作空间第一批：凭据验证、提权检查、内网发现、目标会话**
+
+- 背景：b-01 的剩余链路已经不是“发现内网”，而是“进面板/SSH、提权、保持执行状态”。对照 414/`dsh执行器` 的 `execute_command`/`remote_session`/artifact 工具，补四类通用工具；它们不含任何题目地址、账号、口令或答案。
+- `credential.test`：对授权 SSH/`http_form`/`http_basic` 服务做有界候选验证。候选只从 artifact 读取（`user:pass` 行/JSON、usernames+password artifact），不接受参数中的明文口令；SSH 用 `id` 复核，HTTP 用 `success_url`+marker 或 `success_marker` 复核，单独 2xx/3xx 不算成功。成功口令写入独立 secret artifact；尝试记录只保存 `password_sha256`；成功生成 verified `credential` 事实。
+- `privesc.check`：通过已确认的目标侧执行原语运行固定枚举脚本（id/uname/sudo -l/SUID/capabilities/cron/可写文件/env），输出结构化 findings；env 不自动转成 findings，避免把 secret 写入事实；生成 `loot` 事实。
+- `net.discover`：读取目标 interfaces/routes/hosts/DNS/ARP，解析私有主机；可选对发现的主机做有界 `/dev/tcp` 可达性探测，生成 host/service 事实。需要 `allow_private_pivots` 或 pivot CIDR 授权，否则拒绝。
+- `target.session`：通过同一执行原语维护 start/exec/read/stop 会话，保存 cwd 和输出文件，支持 background；不是目标上的真正交互 shell，状态仅本进程内保留。
+- 注册与配置：`enable_credential_test`/`enable_privesc`/`enable_net_discover`/`enable_session` 默认 false，multistage 显式开启；工具只在显式启用时注册。prompt 增加使用顺序：net.discover → credential.test → privesc.check → target.session。
+- 通用性：地址/口令来自 scope、artifact 和字典；测试使用 127.0.0.1 合成服务与 10.0.0.0/8、172.16.0.0/12 合成地址，不含 b-01 的 IP/账号/flag。
+- 验证：新增 `tests/contracts/test_credential_test.py`、`tests/contracts/test_privesc_net.py`、`tests/contracts/test_session_tool.py`、`tests/unit/test_new_tool_facts.py`；全套回归结果见本轮记录。
+- 边界：`credential.test` 尚未支持私钥/HTTP JSON/token 认证；`target.session` 不做跨进程恢复；`net.discover` 的扫描仍依赖目标 shell 的 `/dev/tcp` 和 `bash` 可用性。真实新题 A/B 尚未执行。
+- 离线真实输出回放（2026-11-25，未访问目标）：从 ARTEX 的 b-01 实跑 activity 中取出真实 `sudo -l` 输出，`parse_privesc_output` 得到 `(root) NOPASSWD: /usr/bin/vim`；真实 `ip addr`/`/etc/hosts` 输出得到 `172.18.0.3` 和 `192.168.20.30`（internal-ops）；真实端口探测行得到 `172.18.0.2:8080` / `172.18.0.3:80`。`credential.test` 从 ARTEX 证据中读取真实候选，针对复用真实面板字段（POST、`username`/`password`）的本地 mock 面板完成验证，生成 verified credential + secret artifact。该回放只验证工具对真实输出形状的适配，不代表目标已可登录或 flag 已取得。
+- 预检接线：新工具即使注册并注入分支，`build_prechecker` 的 high-risk 白名单也必须按 `enable_credential_test`/`enable_privesc`/`enable_net_discover`/`enable_session` 同步加入对应工具；否则分支决策会被 `high_risk: not enabled` 拒绝。已补 `tests/unit/test_scope_policy.py::test_new_high_risk_tools_require_explicit_enablement`，同时验证禁用时仍拒绝。
+- 第二轮能力补齐（2026-11-26）：新增 `credential.candidates`，把用户名列表/artifact 与口令字典/artifact 合成有界 credential artifact，解决 `credential.test` 只能读 artifact、但 `wordlist.read` 不落 artifact 的断点；`privesc.check` 增加 `mode=ssh`（paramiko 执行同一检查脚本，密码从 secret artifact 读取）；`net.discover` 的扫描脚本增加 PHP `fsockopen` 兜底（目标 Web 容器通常有 PHP），并过滤 route CIDR 的 network/broadcast 地址；资产账本拒绝纯数字 host（如 `16:22`）。新增测试覆盖 credential 候选、SSH 提权、网络/广播过滤和扫描兜底。
+- 认证分支注入：当资产账本存在私有 SSH/HTTP service、且没有 verified credential 时，`PrimeMinister._with_auth` 会注入一个 `role=auth` 分支，允许 `credential.candidates`/`credential.test`/`privesc.check`/`ssh.exec` 等；objective 明确要求从 artifact/字典构建候选、验证 SSH/面板，成功后用 `privesc.check(mode=ssh)`。分支优先级在 pivot 之后、普通 exploit 之前；`_branch_priority` 对 auth 返回 0。新增 `tests/unit/test_branch_plan.py::test_internal_service_without_credential_gets_auth_branch`。
+
+52. **内网通路工具：pivot.forward、target.file、target.process**
+
+- 背景：b-01 的 auth 分支已能执行 `credential.test`，但它从攻击端直接连 `10.0.182.112:22`，无法到达目标内网 `172.18.x`；ARTEX 用目标侧 PHP TCP 中继解决，breachpoint 用 chisel 反向 SOCKS，Strix 用 WebShell 目标侧命令。结合我们的拓扑（目标不一定能回连攻击端），先实现 ARTEX 式目标侧监听中继。
+- `pivot.forward`：通过已确认的执行原语在目标上启动 PHP TCP relay（`stream_socket_server` → 内网 `host:port`），返回 `connect_host:connect_port`、PID、脚本路径和清理命令；支持 start/status/stop；forward host/port 走 pivot scope 检查；监听端口 1024–65535。后续 `ssh.exec`/`credential.test`/`http.request` 连中继端口即可。
+- `target.file`：通过执行原语 read/write/stat/remove 目标文件，内容 base64 传输并校验 size/sha256；用于 relay/webshell/payload 投递和文件回读。
+- `target.process`：通过执行原语 list 进程/监听端口，按显式 PID 清理 relay/listener/后台任务；不做宽泛 pattern kill。
+- 接线：三者均在 `enable_pivot` 下注册并加入 precheck high-risk 白名单；pivot/auth 分支的 allowed_capabilities 和 prompt 已同步。
+- 通用性：中继脚本/文件内容/进程列表均由参数和当前 run 证据生成，不含题目地址或答案；测试用 127.0.0.1 fake transport 和 10.0.0.x 合成地址。
+- 验证：新增 `tests/contracts/test_pivot_forward.py`、`tests/contracts/test_target_file_process.py`；全套回归结果见本轮记录。
+- 边界：`pivot.forward` 的 relay 状态仅在当前进程内保存，跨分支/重启需重新建立；未实现 chisel SOCKS、SSH 持久会话/SFTP、DB 客户端和 Windows/AD 工具。
+
+53. **多跳 P0 实现：子网发现、中继升级、SSH 会话、DB 查询**
+
+- `pivot.forward`：PHP relay 改为 `stream_select` 多连接；新增 python3 多线程 relay 回退；PID 解析改为 `re.search("RELAY:(\\d+)")`；cleanup 同时删除 PHP/Python 脚本。
+- `net.discover`：新增 `extract_interface_subnets` / `candidate_subnet_hosts`；从 addr/route 推导接口子网，/24 枚举、宽网段围绕当前 /24 生成最多 32–64 个候选；扫描前逐 host/port 过 `check_pivot_tcp`/`check_tcp`；扫描脚本按 host 并发 `probe & ... wait`，保留 php fsockopen / bash /dev/tcp / nc 降级链；开放服务新主机回填 discovered_hosts。
+- `ssh.session`：持久 paramiko 交互会话 start/exec/read/close + SFTP upload/download；密码/密钥只从 env/artifact 读取；默认拒绝未知 host key；SFTP 上传后校验远端大小。
+- `db.query`：MySQL/PostgreSQL 有界只读查询（默认 SELECT/SHOW/DESC/EXPLAIN/WITH；写操作需 allow_write），凭据只从 env/artifact 读取，结果落 artifact。
+- `credential.test` 增加 mysql/postgres 模式，使用同一驱动执行 `SELECT 1` 验证；成功写 verified credential + secret artifact。
+- 接线：`enable_db` 新开关；`db.query`/`ssh.session` 进入 precheck high-risk 白名单、auth/runtime 分支能力与提示词；auth objective 改为先用 `pivot.forward`，不再引用未实现的 `credential.test via_url`。
+- 验证：新增 `tests/contracts/test_ssh_session.py`、`test_db_query.py`，扩展 `test_credential_test.py`、`test_privesc_net.py`、`test_branch_plan.py`；全套回归见本轮记录。
+- 边界：`db.query`/SSH 驱动为可选依赖，未安装时 fail-closed；`pivot.forward` 状态仍只在进程内；`net.discover` 的并发探活依赖目标 shell 的后台任务支持。
+
+54. **Step 5：资产拓扑、探索型负向观察与离线多容器回放**
+
+- 资产拓扑：`AssetRecord` 新增可选 `container_id`/`reachable_via`/`harvest_state`（unexplored/in_progress/exhausted）；`assets` 表新增列，`Database` 对已有黑板做 additive `ALTER TABLE` 迁移；`upsert_asset`/`list_assets`/`working_state.assets` 暴露这些字段；新增 `set_asset_harvest_state`。
+- 探索型负向观察：`TaskDecision`/`BranchDirective` 新增 `allow_negative_observation`，coverage fallback 置 true；`verify_task_contract` 在“有计划、工具实际执行、无 marker、无目标事实”时返回 `complete=true`、`failure_class=valid_negative`、`negative_observation=true`，不判 `contract_failed`；runner 写入 `CONTRACT`/`refuted` 负向事实、`task_negative_observation` 事件，并把 intent 记为 DONE；模型 summary 仍不能替代证据。
+- 离线多容器回放：新增 `tests/evaluation/test_multicontainer_replay.py`：合成入口 Web → `net.discover` 接口/路由 → 兄弟主机/服务 → relay asset（reachable_via）→ verified credential → privesc loot → scoped negative；对比 baseline（仅入口）与 multi-hop 的 transition 覆盖数，0 模型调用。该测试验证状态/工具链的可组合性，不等同真实模型 A/B。
+- 验证：新增 `tests/unit/test_postcondition.py` 负向用例、`tests/integration/test_contract_enforcement.py` 端到端负向用例、`tests/unit/test_assets.py` 拓扑持久化、`tests/evaluation/test_multicontainer_replay.py`；全套 **469 passed**。
+- 边界：多容器回放是数据级合成 fixture，不是新题盲测；`harvest_state` 目前由代码/工具显式设置，未自动从任务轨迹推导；负向判断只对无 marker 的探索型任务生效。
+
+55. **多跳推进与上下文瘦身（2026-11-27 方案）**
+
+- Step 1 事实去重：`target.exec` primitive `hash_data` 改为 `transport+origin+path`；`http.request`/`http.lfi_probe`/`http.discover`/`target.exec` endpoint `hash_data` 去掉动态 `body_sha256`，改用 `origin/path/method/status(+param_keys)`；`log-poison` primitive 去掉 command/url。动态页/重复命令不再线性膨胀事实。
+- Step 1 上下文：`AgentConfig.executor_compress_chars` 默认 28000，executor 阈值取 `min(configured, window_chars*0.35)`；multistage `snapshot.max_chars` 降到 30000。
+- Step 2 负向观察：分支模式中 `role in {recon,service,files,coverage}` 或 `direction in {recon,file-read}` 且无 `required_markers` 时自动 `allow_negative_observation=True`；单决策路径仍需显式声明（避免旧控制流被静默改变）。
+- Step 3 阶段机：新增 `ctf_agent/foothold.py`，`working_state.foothold` 输出 `entry_explore`/`discover_internal`/`advance_internal_service`/`escalate_or_pivot_next`、`next_targets`、`hint`；`refresh_harvest_states` 自动把内部服务资产标为 `in_progress`/`exhausted`；`_pivot_branch` 瘦身为 `net.discover/target.exec/artifact.read/target.file/target.process`；`_with_primitive`/`_with_pivot` 在 advance/escalate 阶段不再重注入口发现；`_with_auth`/`_with_privesc` 注入专职认证/提权分支；分支优先级按阶段调整。
+- Step 4 工具鲁棒性：`net.discover` 按 ARP 列解析并过滤 `Flags=0x0`/全零 MAC；扫描失败显式写 `scan_status/scan_error/scan_error_code/scan_errors` 并在 preview 标 `scan_failed`；扫描按 8 主机分批；`net.discover`/`target.file`/`target.process`/`privesc.check` 默认 `frame_output=True`，利用定界抽取剥离前置日志/HTML。
+- Step 5 配置与回放：multistage 配置写入 `executor_compress_chars=28000`、`snapshot.max_chars=30000`；`tests/evaluation/test_multicontainer_replay.py` 增加 50KB 噪声 + ARP `0x0` + 120 个动态页 + 30K snapshot 预算用例；新增 `tests/unit/test_foothold.py`、Step 1/2/4 测试。
+- 验证：全套 **478 passed**。未做真实新题 A/B（无新 token）；临时方案文档暂未删除，待真实对照后清理。
+
+56. **Stage 0 测量校准与 `--mode slim` 架构偏离留痕（2026-11-27）**
+
+- 测量口径修复：新增 `ctf_agent/blackboard/reporting.py` 与 `db.open_readonly()`；统一 `scripts/run_summary.py` 与 `ctf_agent/cli.py`（`status`/`export`）走只读查询，将 `state="reported"` 纳入成功调用，严格拆分 `known_total_tokens`、`reserved_estimated_tokens`、`missing_usage_rows`，并集成按 `(config, schema)` 分组的 8 项同量纲健康比率（固化基线 `runs/baseline-2026-11-27.json`）。
+- 实证基线（`agent.multistage.json`, 13/13 finished）：`Wall Model Ratio (median)=0.8211`、`Target Int/Call=1.017`、`Calls/New Flag=398.86`、`Task Abort=0.4519`、`Surface Gravity (median)=0.8935`。脱敏抽查 10 个 `contract_failed (actions>=5)` 任务：40% 实际为 `model_format_error` 强杀、30% 为已产出真实目标事实但 `expected_fact_kind` 错配的纯合同误杀、20% 为预算耗尽、10% 为 `wrong_source`。
+- 架构偏离声明：在 `slim-core-v2` 分支引入可选的 `--mode slim` 连续单循环对照路径（5–6 正交原语 + 原生 `tool_calls` + 沙箱 `NetBroker` 代理出口 + `flag_accepted` 仅作副作用不中断会话），明确偏离 `设计方案.md` 与 `AGENTS.md` 中的“丞相单线程微任务决策循环”。
+- 保留底线与回退：默认路径保持不变（`--mode slim` 显式 opt-in，零侵入旧路径）；完整保留 `ScopeChecker`、`NetBroker` 原始流量归档、`RegexFlagExtractor` 确定性提旗、`SubmitterImpl` 官方对账与 `outcome_unknown` 断点恢复。仅在 Stage 2 同模型干净实例 A/B 验证达到可测收益（目标交互/往返 ≥ 3.0、每旗往返数下降 ≥ 40%、多跳旗数突破）且通过 5 条工程合同后，才允许进入 Stage 3 物理删除旧模块。

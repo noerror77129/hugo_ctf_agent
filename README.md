@@ -12,6 +12,41 @@
 - **M1**：受控 HTTP 工具（`http.request`、`http.download`、`http.probe_paths`、`js.extract_endpoints`）、按引用读取产物、字典读取、原始 TCP/Redis 工具（需 `scope.allow_raw_tcp`）、有界 TCP 端口发现 `tcp.port_scan`（同授权）、隔离本地命令与本地 Python（opt-in）、OpenAI-compatible/Anthropic 模型客户端与显式模型链、TSecBench 平台适配器、暂停/恢复、重启恢复与提交对账。
 - **未实现**：M2 比赛级并行调度器、实例槽位租约、Docker/平台托管打包、UI、Web 服务、MySQL。
 
+### 2026-11-24 新增通用能力
+
+- `http.lfi_probe`：对单个参数做通用 LFI/路径穿越探测；首页/随机缺失值基线对照，区分真实读取、反射、catch-all、wrapper 拦截；命中后保存 exact request 与 `primitive` 事实。
+- `web.log_poison`：opt-in（`enable_web_rce: true`）；在已确认 LFI 上尝试日志投毒，优先 error.log、无引号 payload、可选 `%00`，用 `uid=`/`gid=` 确认 RCE。
+- `http.discover`：catch-all 基线感知的内容发现；支持内置通用 wordlist，只把与首页/缺失路径不同的候选落 artifact。
+- `ssh.exec`：opt-in（`enable_ssh: true`，`pip install -e '.[ssh]'`）；对授权 pivot/direct TCP 主机执行一条命令，密码只从环境变量/artifact 读取；默认拒绝未知 host key。
+- `decision_control`：verified primitive 在 task 时间片耗尽时保持 `continuation_eligible`，避免把仍有效的 LFI/RCE 原语误判为方向失败。
+- **证据驱动任务闭环**（`enforce_task_contracts`）：每个 task 有 `expected_fact_kind`/`required_markers` 后置条件；程序用 `policy/postcondition.py` 从完整 target artifact/verified fact 判定 `proven/complete/next_basis`。executor `done` 没有后置条件证据时 task 记为 `contract_failed`，不把 summary 当完成。`working_state.authoritative_state`/`last_contract` 是权威状态，`last_task.summary` 标为 advisory。
+- **轮次/分支模式**（`branch_mode_enabled`）：PM 每轮输出 1–3 个独立 `BranchDirective`，每个分支转成一个普通 task，拥有独立 executor 会话和最多 `branch_tool_calls` 次工具调用；分支顺序执行（单线程），共享同一黑板。默认 1 个分支，3 个是上限，不是配额。
+- **确定性覆盖账本**（`working_state.coverage`）：输入/服务/文件/认证/运行时/回显六类通用面；代码根据真实动作判定“碰过/没碰过”。若计划里没有任何分支覆盖未碰过的面，会自动注入一个 coverage 分支。
+- **目标暴露内网 scope**（`Scope.allow_private_pivots`）：允许 pivot 工具访问目标自身响应/配置/路由暴露的 RFC1918 私有网段（10/8、172.16/12、192.168/16），仍然拒绝 metadata/link-local/平台 API；这是多跳题不预先声明未知 CIDR 的通用做法。默认关闭，benchmark/multistage 配置显式开启。
+- 新增配置：`config/agent.multistage.json`、`config/budget.multistage.json`（4 小时无 flag 窗口、50M token、120 calls/task，启用 branch mode、private pivots、decision control）。示例：
+
+```bash
+ctf-agent run \
+  --config config/agent.multistage.json \
+  --challenge "$CHALLENGE_ID" \
+  --scope config/scope.benchmark.json \
+  --budget config/budget.multistage.json
+```
+
+- 新增 KB：`kb/lfi-to-rce.md`、`kb/web-pivot.md`。
+- 新增测试：`tests/contracts/test_lfi_tool.py`、`test_log_poison.py`、`test_discovery.py`、`test_ssh_tool.py`；`tests/integration/test_web_rce_chain.py`。
+
+实现清单和逐项验收标准见 [`docs/能力补齐功能点-2026-11-24.md`](docs/能力补齐功能点-2026-11-24.md)。
+
+### 2026-11-25 能力维度补齐（第一批）
+
+- **资产账本**：新增 `assets` 表与确定性提取；从端口扫描、TCP 交换、HTTP 和完整 target artifact 中生成 host/service 资产，`working_state.assets`/`untested_assets` 让 PM 看到“已知什么、还没测什么”。模型文字不会创建资产。
+- **同据点续接**：`working_state.post_flag_continuation` 在仍有剩余 flag 且存在 verified primitive 时，给出剩余数量、最近接受的回执和可复用 foothold/exact request；PM/executor 提示优先在同一据点上继续，不重新做入口枚举。
+- **负结论审计**：最近一次合同失败若为 `wrong_source`/`missing_fact`/`marker_not_found`/`insufficient_evidence`，`working_state.negative_audit` 会区分 `pending_review`/`needs_rederivation`/`no_basis` 并给出 `next_basis`/证据引用；合同失败不再等同于“方向不可行”。
+- **动作空间工具（opt-in）**：`credential.test`（SSH/HTTP 凭据验证，候选只从 artifact 读取，成功写 verified credential）、`privesc.check`（通用提权枚举，生成 loot findings）、`net.discover`（目标 side 接口/路由/hosts/DNS/ARP + 有界 `/dev/tcp` 探测，生成 host/service）、`target.session`（cwd/输出文件/后台命令的会话）。配置开关 `enable_credential_test`/`enable_privesc`/`enable_net_discover`/`enable_session` 默认 false，multistage 显式开启。
+- 验证：新增 `tests/unit/test_assets.py`、`tests/contracts/test_credential_test.py`、`test_privesc_net.py`、`test_session_tool.py`、`tests/unit/test_new_tool_facts.py`；全套回归结果见本轮记录。真实模型/新题 A/B 尚未执行。
+- 未完成：浏览器、worker 池与比赛级调度；`target.session` 不做跨进程恢复。
+
 ## 架构
 
 ```text
