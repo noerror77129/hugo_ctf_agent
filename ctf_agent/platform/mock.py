@@ -28,8 +28,10 @@ class MockPlatform:
         start_addresses: list[str] | None = None,
         submit_idempotent: bool = True,
         list_error: str | None = None,
+        session_key: str = "",
     ):
         self.submit_idempotent = submit_idempotent
+        self.session_key = str(session_key or "").strip()
         self.challenges: dict[str, ChallengeInfo] = {
             item.challenge_id: item for item in (challenges or [])
         }

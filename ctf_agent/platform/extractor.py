@@ -81,7 +81,14 @@ class RegexFlagExtractor:
             return []
         if not artifact.raw_complete or artifact.truncated:
             return []
-        text = raw_bytes.decode("latin-1", errors="replace")
+        # Prefer UTF-8 so non-ASCII candidate values are preserved.  Binary
+        # target bodies fall back to the 1:1 Latin-1 mapping.
+        try:
+            text = raw_bytes.decode("utf-8")
+            encoding = "utf-8"
+        except UnicodeDecodeError:
+            text = raw_bytes.decode("latin-1", errors="replace")
+            encoding = "latin-1"
         seen: set[str] = set()
         results: list[FlagCandidate] = []
         for pattern in self.patterns:
@@ -94,15 +101,17 @@ class RegexFlagExtractor:
                     continue
                 if value in self.deny_values:
                     continue
-                inner = (
-                    value.split("{", 1)[1][:-1].strip()
-                    if "{" in value and value.endswith("}")
-                    else ""
-                )
-                if len(inner) < self.min_inner_chars:
-                    continue
-                if inner.lower() in self.deny_inner_values:
-                    continue
+                # Brace-style candidates get the inner-value checks.  A
+                # caller-supplied no-brace pattern is a valid configured
+                # format and must not be rejected by a brace-only rule.
+                if "{" in value:
+                    if not value.endswith("}"):
+                        continue
+                    inner = value.split("{", 1)[1][:-1].strip()
+                    if len(inner) < self.min_inner_chars:
+                        continue
+                    if inner.lower() in self.deny_inner_values:
+                        continue
                 value_hash = sha256_hex(value)
                 echoed = value_hash in tainted_hashes
                 strong = (
@@ -113,6 +122,11 @@ class RegexFlagExtractor:
                         or (source == ObservationSource.ARTIFACT and strong_origin)
                     )
                 )
+                offset = (
+                    len(text[:match.start()].encode("utf-8"))
+                    if encoding == "utf-8"
+                    else match.start()
+                )
                 results.append(
                     FlagCandidate(
                         candidate_id=new_id("candidate"),
@@ -122,7 +136,7 @@ class RegexFlagExtractor:
                         normalized_value=value,
                         value_sha256=value_hash,
                         raw_ref=artifact.artifact_id,
-                        offset_bytes=match.start(),
+                        offset_bytes=offset,
                         length=len(value),
                         source_class=source,
                         strong=strong,

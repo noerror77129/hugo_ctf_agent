@@ -20,7 +20,7 @@ from ..contracts import (
 from ..errors import ConfigError, PlatformError
 from ..ids import new_id
 from ..jsonutil import sha256_hex
-from .base import challenge_code_from_run
+from .base import challenge_code_from_run, platform_session_key
 
 
 FATAL_PLATFORM_CODES = {"challenge_not_found", "task_not_found", "invalid_state"}
@@ -30,6 +30,12 @@ class SubmitterImpl:
     def __init__(self, board: Any, platform: Any):
         self.board = board
         self.platform = platform
+
+    def _session_key(self, run: Run) -> str:
+        meta_key = str((run.metadata or {}).get("platform_session") or "").strip()
+        if meta_key:
+            return meta_key
+        return platform_session_key(self.platform)
 
     def submit(self, run: Run, candidate: FlagCandidate,
                progress: ChallengeProgress | None) -> SubmissionReceipt:
@@ -155,27 +161,39 @@ class SubmitterImpl:
     def _apply_receipt_progress(self, run: Run, receipt: SubmissionReceipt) -> None:
         if receipt.correct_flag_count is None and receipt.status != SubmissionStatus.ACCEPTED:
             return
-        existing = self.board.get_progress(run.platform, run.challenge_id)
+        current_run = self.board.get_run(run.run_id)
+        session_key = self._session_key(current_run)
+        existing = self.board.get_progress(
+            current_run.platform, current_run.challenge_id, session_key=session_key
+        )
+        same_run_existing = (
+            existing if existing is not None and existing.last_run_id == current_run.run_id else None
+        )
         flag_count = receipt.total_flag_count
         if flag_count is None:
-            flag_count = existing.flag_count if existing else run.official_flag_count
+            flag_count = (
+                same_run_existing.flag_count
+                if same_run_existing
+                else current_run.official_flag_count
+            )
         correct = (
             receipt.correct_flag_count if receipt.correct_flag_count is not None
             else receipt.official_correct_before + receipt.new_flag_count
         )
-        is_completed = bool(existing and existing.is_completed)
+        is_completed = bool(current_run.official_is_completed)
         if flag_count and correct is not None:
-            is_completed = is_completed or correct >= flag_count
+            is_completed = is_completed or int(correct) >= int(flag_count)
         self.board.update_progress(
-            run.run_id,
+            current_run.run_id,
             ChallengeProgress(
-                platform=run.platform,
-                challenge_id=run.challenge_id,
+                platform=current_run.platform,
+                session_key=session_key,
+                challenge_id=current_run.challenge_id,
                 flag_count=int(flag_count or 0),
                 correct_flag_count=int(correct or 0),
                 is_completed=is_completed,
-                container_status=existing.container_status if existing else "",
-                container_addr=existing.container_addr if existing else [],
+                container_status=same_run_existing.container_status if same_run_existing else "",
+                container_addr=same_run_existing.container_addr if same_run_existing else [],
                 raw={},
             ),
             observed_at=receipt.submitted_at,
@@ -189,48 +207,69 @@ class SubmitterImpl:
             SubmissionStatus.REJECTED,
         }:
             return
-        existing = self.board.get_progress(run.platform, run.challenge_id)
+        current_run = self.board.get_run(run.run_id)
+        session_key = self._session_key(current_run)
+        existing = self.board.get_progress(
+            current_run.platform, current_run.challenge_id, session_key=session_key
+        )
+        same_run_existing = (
+            existing if existing is not None and existing.last_run_id == current_run.run_id else None
+        )
         flag_count = response.total_flag_count
         correct = response.correct_flag_count
         if flag_count is None:
-            flag_count = existing.flag_count if existing else run.official_flag_count
+            flag_count = (
+                same_run_existing.flag_count
+                if same_run_existing
+                else current_run.official_flag_count
+            )
         if correct is None:
             if response.status == SubmissionStatus.ACCEPTED:
                 correct = receipt.official_correct_before + 1
-            elif existing is not None:
-                correct = existing.correct_flag_count
+            elif same_run_existing is not None:
+                correct = same_run_existing.correct_flag_count
             else:
-                correct = run.official_correct_flag_count
-        is_completed = bool(existing and existing.is_completed)
+                correct = current_run.official_correct_flag_count
+        # Completion is determined ONLY by this session's response or this run's
+        # own already-verified state — never by a stale cross-session cache row.
+        raw_completed = bool(
+            isinstance(response.raw, dict) and response.raw.get("is_completed")
+        )
+        is_completed = bool(current_run.official_is_completed) or raw_completed
         if flag_count and correct is not None:
-            is_completed = is_completed or correct >= flag_count
+            is_completed = is_completed or int(correct) >= int(flag_count)
         progress = ChallengeProgress(
-            platform=run.platform,
-            challenge_id=run.challenge_id,
+            platform=current_run.platform,
+            session_key=session_key,
+            challenge_id=current_run.challenge_id,
             flag_count=int(flag_count or 0),
             correct_flag_count=int(correct or 0),
             is_completed=is_completed,
-            container_status=existing.container_status if existing else "",
-            container_addr=existing.container_addr if existing else [],
+            container_status=same_run_existing.container_status if same_run_existing else "",
+            container_addr=same_run_existing.container_addr if same_run_existing else [],
             raw=response.raw,
         )
-        self.board.update_progress(run.run_id, progress, observed_at=receipt.submitted_at)
+        self.board.update_progress(
+            current_run.run_id, progress, observed_at=receipt.submitted_at
+        )
 
     def _reconcile(self, run: Run, row: dict[str, Any],
                    prior: SubmissionReceipt | None = None) -> SubmissionReceipt:
-        existing = self.board.get_progress(run.platform, run.challenge_id)
+        current_run = self.board.get_run(run.run_id)
+        session_key = self._session_key(current_run)
         try:
             challenges = self.platform.list_challenges()
         except PlatformError:
             challenges = []
         found = next(
-            (item for item in challenges if item.challenge_id == run.challenge_id), None
+            (item for item in challenges if item.challenge_id == current_run.challenge_id), None
         )
         before = int(row.get("official_correct_before") or 0)
         if found is not None:
             progress = ChallengeProgress(
-                platform=run.platform,
-                challenge_id=run.challenge_id,
+                platform=current_run.platform,
+                session_key=session_key,
+                challenge_id=current_run.challenge_id,
                 flag_count=found.flag_count,
                 correct_flag_count=found.correct_flag_count,
                 is_completed=found.is_completed,
@@ -238,7 +277,9 @@ class SubmitterImpl:
                 container_addr=found.container_addr,
                 raw=found.raw,
             )
-            stored = self.board.update_progress(run.run_id, progress)
+            stored = self.board.update_progress(
+                current_run.run_id, progress, authoritative=True
+            )
             delta = max(0, int(stored.correct_flag_count) - before)
             if delta > 0:
                 receipt = SubmissionReceipt(

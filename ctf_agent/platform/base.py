@@ -27,3 +27,11 @@ def platform_host_port(base_url: str) -> set[str]:
     # Reserve the exact platform endpoint (host:port), not the whole host:
     # a target may legitimately share a loopback host on a different port.
     return {f"{host}:{port}"}
+
+
+def platform_session_key(platform: object | None) -> str:
+    """Return a non-secret fingerprint identifying the platform account/session."""
+    if platform is None:
+        return ""
+    value = getattr(platform, "session_key", "")
+    return str(value or "").strip()

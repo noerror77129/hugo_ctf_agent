@@ -41,6 +41,11 @@ class TsecClient:
         self.timeout = timeout
         self.transport = transport
 
+    @property
+    def session_key(self) -> str:
+        """Non-secret fingerprint of (base_url, token) to isolate per-account progress."""
+        return "tsec-" + sha256_hex(f"tsec|{self.base_url}|{self.token}")[:24]
+
     def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None,
                  json_body: dict[str, Any] | None = None) -> tuple[int, Any, httpx.Headers]:
         headers = {
