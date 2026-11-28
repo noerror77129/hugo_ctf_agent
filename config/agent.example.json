@@ -61,5 +61,7 @@
   "cleanup_instances": true,
   "log_level": "INFO",
   "log_file": null,
-  "enable_pivot": false
+  "enable_pivot": false,
+  "enable_web_rce": false,
+  "enable_ssh": false
 }

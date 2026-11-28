@@ -23,5 +23,6 @@
   "allow_broad_cidrs": false,
   "allow_raw_tcp": true,
   "allowed_pivot_cidrs": [],
-  "allowed_pivot_hosts": []
+  "allowed_pivot_hosts": [],
+  "allow_private_pivots": true
 }

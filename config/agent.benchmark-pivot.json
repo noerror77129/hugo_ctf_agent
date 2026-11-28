@@ -46,5 +46,7 @@
   "log_level": "INFO",
   "log_file": null,
   "enable_workbench": true,
-  "enable_pivot": true
+  "enable_pivot": true,
+  "enable_web_rce": true,
+  "enforce_task_contracts": true
 }
