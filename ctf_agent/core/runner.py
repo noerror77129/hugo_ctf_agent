@@ -12,12 +12,14 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from ..redaction import decode_preview
 from ..blackboard.store import Blackboard
 from ..contracts import (
     ActionStatus,
     Assessment,
+    BranchDirective,
     BudgetState,
     CandidateStatus,
     ChallengeProgress,
@@ -34,11 +36,13 @@ from ..contracts import (
     IntentStatus,
     ObservationOutcome,
     ObservationSource,
+    RoundPlan,
     Run,
     RunStatus,
     SnapshotLimits,
     SubmissionReceipt,
     SubmissionStatus,
+    TaskContractResult,
     TaskDecision,
     TaskOutcome,
     TaskRecord,
@@ -47,10 +51,12 @@ from ..contracts import (
     ToolResultStatus,
     ToolSpec,
 )
+from .. import assets as asset_ingest
 from .. import facts as fact_ingest
 from .. import progress as progress_signals
 from .. import verify as fact_verify
 from .. import decision_control
+from ..policy.postcondition import verify_task_contract
 from ..errors import (
     ArtifactAccessError,
     BudgetExhausted,
@@ -164,7 +170,12 @@ class ObservationSinkImpl:
         self.recent_signatures: dict[str, tuple[int, int]] = {}
         self.evidence_signatures = evidence_signatures
         self.new_facts: list[str] = []
+        self.contract_result: TaskContractResult | None = None
         self.cookie_jar = cookie_jar or OriginCookieJar()
+        # Target-side commands may write internal responses to a file that a
+        # later request reads back.  The internal host appears only in the
+        # command, so carry path -> endpoints across actions within this task.
+        self.proxy_targets: dict[str, set[tuple[str, int]]] = {}
         self.started = time.monotonic()
 
     def budget_state(self) -> BudgetState:
@@ -192,6 +203,56 @@ class ObservationSinkImpl:
                 self.run.run_id, self.decision.resume_intent_id
             )
         return state
+
+    def _result_artifact_texts(self, result: ToolResult) -> list[str]:
+        texts: list[str] = []
+        for ref in result.artifact_refs or []:
+            if not ref.raw_complete or ref.truncated:
+                continue
+            try:
+                raw = self.board.read_artifact(
+                    ref.artifact_id,
+                    run_id=self.run.run_id,
+                    limit_bytes=min(int(ref.size_bytes or 262144), 262144),
+                    allowed_external_ids=set(self.run.carryover_refs),
+                )
+            except Exception:
+                continue
+            texts.append(raw.decode("utf-8", "replace"))
+        return texts
+
+    def _note_proxy_outputs(self, call: ToolCall) -> None:
+        text = json.dumps(call.arguments, ensure_ascii=False)
+        target_host = str(urlsplit(self.run.target or "").hostname or "").lower()
+        endpoints = fact_ingest.extract_internal_endpoints(text, target_host)
+        if not endpoints:
+            return
+        for path in fact_ingest.extract_output_paths(text):
+            key = path.rsplit("/", 1)[-1]
+            if key:
+                self.proxy_targets.setdefault(key, set()).update(endpoints)
+
+    def _proxy_output_facts(
+        self, call: ToolCall, result: ToolResult
+    ) -> list[Fact]:
+        if call.tool_id not in {"http.request", "http.download"}:
+            return []
+        url = str(call.arguments.get("url") or "")
+        try:
+            path = urlsplit(url).path
+        except ValueError:
+            return []
+        key = path.rsplit("/", 1)[-1]
+        targets = self.proxy_targets.get(key)
+        if not targets:
+            return []
+        return fact_ingest.ingest_proxy_output_facts(
+            self.run,
+            call,
+            set(targets),
+            result,
+            self._result_artifact_texts(result),
+        )
 
     def should_stop(self) -> bool:
         if self.stop:
@@ -319,6 +380,27 @@ class ObservationSinkImpl:
                 "enable_pivot": bool(
                     getattr(self.deps.config, "enable_pivot", False)
                 ),
+                "enable_web_rce": bool(
+                    getattr(self.deps.config, "enable_web_rce", False)
+                ),
+                "enable_ssh": bool(
+                    getattr(self.deps.config, "enable_ssh", False)
+                ),
+                "enable_credential_test": bool(
+                    getattr(self.deps.config, "enable_credential_test", False)
+                ),
+                "enable_privesc": bool(
+                    getattr(self.deps.config, "enable_privesc", False)
+                ),
+                "enable_net_discover": bool(
+                    getattr(self.deps.config, "enable_net_discover", False)
+                ),
+                "enable_session": bool(
+                    getattr(self.deps.config, "enable_session", False)
+                ),
+                "enable_db": bool(
+                    getattr(self.deps.config, "enable_db", False)
+                ),
                 "workbench_max_connections": int(
                     getattr(self.deps.config, "workbench_max_connections", 256)
                 ),
@@ -372,6 +454,7 @@ class ObservationSinkImpl:
             self.new_information += 1
         # Deterministic engagement facts.  These do not depend on model text
         # and are what the frontier is computed from.
+        observed_facts = []
         for fact in fact_ingest.ingest_observation(
             self.run,
             call,
@@ -380,8 +463,46 @@ class ObservationSinkImpl:
             raw_complete=assessment.raw_complete,
         ):
             stored, created = self.board.add_fact(fact)
+            observed_facts.append(stored)
             if created:
                 self.new_facts.append(stored.fact_id)
+        # Target-side commands/proxies often reach an internal host and write
+        # the response to a file/artifact, so the outer tool URL is the entry
+        # host.  Derive SERVICE facts from the command's explicit internal
+        # targets plus a complete response artifact; prose is never used.
+        try:
+            self._note_proxy_outputs(call)
+            network_facts: list[Fact] = []
+            if call.tool_id in {"target.exec", "workbench.run", "ssh.exec"}:
+                network_facts.extend(
+                    fact_ingest.ingest_network_observation(
+                        self.run, call, result, self._result_artifact_texts(result)
+                    )
+                )
+            network_facts.extend(self._proxy_output_facts(call, result))
+            for fact in network_facts:
+                stored, created = self.board.add_fact(fact)
+                observed_facts.append(stored)
+                if created:
+                    self.new_facts.append(stored.fact_id)
+        except Exception:
+            pass
+        # The asset ledger is deterministic state, not model prose: derive it
+        # from the same observation that produced the typed facts and from
+        # complete target artifacts containing structured scan results.
+        try:
+            asset_ingest.ingest_facts(self.board, self.run, observed_facts)
+            asset_ingest.ingest_action(
+                self.board,
+                self.run,
+                call,
+                result,
+                observation_source=assessment.observation_source,
+                raw_complete=assessment.raw_complete,
+            )
+        except Exception:
+            # Asset derivation must never break the action pipeline.
+            pass
         failure = assessment.failure_class.value
         if result.status in {
             ToolResultStatus.TIMEOUT,
@@ -471,7 +592,14 @@ class ObservationSinkImpl:
                     if self.budget_state().submissions_remaining <= 0:
                         self.stop = True
                         break
-                    progress = self.board.get_progress(self.run.platform, self.run.challenge_id)
+                    sess_key = str(
+                        (self.run.metadata or {}).get("platform_session")
+                        or getattr(self.deps.platform, "session_key", "")
+                        or ""
+                    ).strip()
+                    progress = self.board.get_progress(
+                        self.run.platform, self.run.challenge_id, session_key=sess_key
+                    )
                     receipt = self.deps.submitter.submit(self.run, stored, progress)
                     receipts.append(receipt)
                     if receipt.status in {
@@ -492,12 +620,22 @@ class ObservationSinkImpl:
                         )
                         if created:
                             self.new_facts.append(accepted_fact.fact_id)
-                        self.stop = True
                         updated = self.board.get_run(self.run.run_id)
-                        if updated.official_is_completed or (
+                        completed = updated.official_is_completed or (
                             updated.official_flag_count > 0
                             and updated.official_correct_flag_count >= updated.official_flag_count
+                        )
+                        # Only interrupt the active task when this submission
+                        # actually achieved a new flag or completed the challenge.
+                        # A DUPLICATE receipt with 0 new flags should not abort
+                        # an active multi-container lateral task.
+                        if (
+                            receipt.status == SubmissionStatus.ACCEPTED
+                            or int(receipt.new_flag_count) > 0
+                            or completed
                         ):
+                            self.stop = True
+                        if completed:
                             break
                     elif (
                         receipt.error_code == "progress_reconciled"
@@ -706,6 +844,12 @@ class Runner:
         self.board = deps.blackboard
         self.tool_calls = 0
         self.cookie_jar = OriginCookieJar()
+        # Round-based branch mode: directives planned for the current round,
+        # executed sequentially by the single-threaded runner.  The blackboard
+        # and executor sessions are shared exactly as in the normal path.
+        self.pending_decisions: list[TaskDecision] = []
+        self.pending_plan_signature: tuple[int, int, int, int] | None = None
+        self.branch_round = 0
 
     def run(self) -> RunOutcome:
         board = self.board
@@ -762,6 +906,10 @@ class Runner:
 
             while True:
                 run = board.get_run(self.run_id)
+                try:
+                    board.refresh_harvest_states(self.run_id)
+                except Exception:
+                    pass
                 if run.status == RunStatus.PAUSED:
                     return self._outcome(run, "paused", "run is paused")
                 if board.stop_requested(self.run_id):
@@ -851,7 +999,61 @@ class Runner:
                         "max_experiment_seconds": self.deps.config.max_experiment_seconds,
                         "exploration_reserve_fraction": self.deps.config.exploration_reserve_fraction,
                     }
-                decision = self.deps.pm.decide(snapshot, run, capabilities)
+                if (
+                    self.pending_decisions
+                    and self.pending_plan_signature != self._plan_signature()
+                ):
+                    # New chain-relevant evidence arrived after the round was
+                    # queued; do not silently consume a stale plan.
+                    board.append_event(
+                        self.run_id,
+                        "round_plan_invalidated",
+                        {
+                            "round": self.branch_round,
+                            "reason": "new verified chain evidence since plan",
+                        },
+                    )
+                    self.pending_decisions.clear()
+                    self.pending_plan_signature = None
+                if self.pending_decisions:
+                    decision = self.pending_decisions.pop(0)
+                elif getattr(self.deps.config, "branch_mode_enabled", False):
+                    self.branch_round += 1
+                    plan = self.deps.pm.plan(snapshot, run, capabilities)
+                    board.append_event(
+                        self.run_id,
+                        "round_plan",
+                        {
+                            "round": self.branch_round,
+                            "notes": list(plan.notes),
+                            "branches": [
+                                {
+                                    "branch_id": item.branch_id,
+                                    "role": item.role,
+                                    "direction": item.direction,
+                                    "coverage_face": item.coverage_face,
+                                    "objective": item.objective[:500],
+                                    "allowed_capabilities": list(item.allowed_capabilities),
+                                    "max_tool_calls": item.max_tool_calls,
+                                    "max_seconds": item.max_seconds,
+                                }
+                                for item in plan.branches
+                            ],
+                        },
+                    )
+                    self.pending_decisions = self._decisions_from_plan(
+                        plan, run, capabilities
+                    )
+                    self.pending_plan_signature = self._plan_signature()
+                    if self.pending_decisions:
+                        decision = self.pending_decisions.pop(0)
+                    else:
+                        # The fallback should always produce at least one
+                        # branch; if the catalog is empty, keep the normal
+                        # single-decision path rather than silently stalling.
+                        decision = self.deps.pm.decide(snapshot, run, capabilities)
+                else:
+                    decision = self.deps.pm.decide(snapshot, run, capabilities)
                 if isinstance(self.deps.memory, MemoryService):
                     try:
                         decision = self.deps.memory.prepare_decision(
@@ -891,11 +1093,15 @@ class Runner:
                             "no_information_streak", 0
                         )
                     )
-                    if _direction_is_stalled(
-                        direction_state,
-                        direction,
-                        int(self.deps.config.max_direction_stalled_tasks),
-                    ) and not self._has_new_experiment_condition(decision):
+                    if (
+                        not getattr(self.deps.config, "branch_mode_enabled", False)
+                        and _direction_is_stalled(
+                            direction_state,
+                            direction,
+                            int(self.deps.config.max_direction_stalled_tasks),
+                        )
+                        and not self._has_new_experiment_condition(decision)
+                    ):
                         board.append_event(
                             self.run_id,
                             "decision_direction_stalled",
@@ -1214,19 +1420,37 @@ class Runner:
                     except Exception as exc:
                         board.append_event(
                             self.run_id, "task_evidence_review_error",
-                            {"task_id": task.task_id, "error_type": type(exc).__name__},
+                            {
+                        "task_id": task.task_id,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc)[:500],
+                    },
                         )
                 self.tool_calls += sink.tool_calls
-                new_evidence = (
-                    sink.new_information if self.deps.config.decision_control_enabled
-                    else sink.new_evidence
-                ) + sink.accepted_new_flags
+                task_contract = getattr(sink, "contract_result", None)
+                if task_contract is not None:
+                    # A response body hash change alone is not task progress;
+                    # only facts proven by the program or official flags are.
+                    new_evidence = (
+                        len(task_contract.proven)
+                        + int(sink.accepted_new_flags or 0)
+                        + (1 if task_contract.negative_observation else 0)
+                    )
+                else:
+                    new_evidence = (
+                        sink.new_information if self.deps.config.decision_control_enabled
+                        else sink.new_evidence
+                    ) + sink.accepted_new_flags
                 if new_evidence > 0:
                     stagnation["no_progress"] = 0
                     stagnation["hypothesis_hash"] = None
                     stagnation["hypothesis_count"] = 0
-                    if not self.deps.config.decision_control_enabled and not outcome.model_format_error:
-                        stagnation["format_errors"] = 0
+                    # A task that produced new evidence proves the executor can
+                    # still emit a valid action.  Reset the run-level format
+                    # counter even when decision control is enabled; otherwise
+                    # three unrelated malformed outputs spread across a long
+                    # run block an otherwise healthy run.
+                    stagnation["format_errors"] = 0
                 elif not (
                     self.deps.config.decision_control_enabled
                     and outcome.stop_reason == "model_format_error"
@@ -1263,7 +1487,11 @@ class Runner:
                         break
                     continue
                 self._persist_stagnation(stagnation, evidence_signatures)
-                if int(stagnation["no_progress"]) >= self.deps.config.max_no_progress_tasks:
+                if (
+                    not self.pending_decisions
+                    and int(stagnation["no_progress"])
+                    >= self.deps.config.max_no_progress_tasks
+                ):
                     if self._try_control_recovery(
                         "no_progress", stagnation, evidence_signatures
                     ):
@@ -1360,7 +1588,14 @@ class Runner:
         # across independent tasks.  A fresh run (zero baseline, no
         # submissions) must not inherit a previous task's completed row and
         # stop with zero actions; the platform's current sample wins.
-        stored = self.board.get_progress(run.platform, run.challenge_id)
+        session_key = str(
+            (run.metadata or {}).get("platform_session")
+            or getattr(platform, "session_key", "")
+            or ""
+        ).strip()
+        stored = self.board.get_progress(
+            run.platform, run.challenge_id, session_key=session_key
+        )
         if decision_control.reset_stale_task_progress(
             baseline_correct_flag_count=int(run.baseline_correct_flag_count),
             has_submissions=bool(self.board.list_submissions(run.run_id)),
@@ -1372,15 +1607,19 @@ class Runner:
                 "stale_progress_reset",
                 {
                     "challenge_id": run.challenge_id,
+                    "session_key": session_key,
                     "stored_correct": stored.correct_flag_count if stored else None,
                     "platform_correct": found.correct_flag_count,
                 },
             )
-            self.board.reset_progress(run.platform, run.challenge_id)
+            self.board.reset_progress(
+                run.platform, run.challenge_id, session_key=session_key
+            )
         self.board.update_progress(
             self.run_id,
             ChallengeProgress(
                 platform=run.platform,
+                session_key=session_key,
                 challenge_id=run.challenge_id,
                 flag_count=found.flag_count,
                 correct_flag_count=found.correct_flag_count,
@@ -1389,6 +1628,7 @@ class Runner:
                 container_addr=found.container_addr,
                 raw=found.raw,
             ),
+            authoritative=True,
         )
 
     def _recover_unprocessed_artifacts(self, run: Run) -> None:
@@ -1469,7 +1709,14 @@ class Runner:
                 continue
             if self.board.budget_state(run.run_id).submissions_remaining <= 0:
                 break
-            progress = self.board.get_progress(run.platform, run.challenge_id)
+            sess_key = str(
+                (run.metadata or {}).get("platform_session")
+                or getattr(self.deps.platform, "session_key", "")
+                or ""
+            ).strip()
+            progress = self.board.get_progress(
+                run.platform, run.challenge_id, session_key=sess_key
+            )
             receipt = self.deps.submitter.submit(run, candidate, progress)
             self.board.append_event(
                 self.run_id,
@@ -1486,6 +1733,162 @@ class Runner:
                 and updated.official_correct_flag_count >= updated.official_flag_count
             ):
                 break
+
+    def _plan_signature(self) -> tuple[int, int, int, int]:
+        """Chain-relevant state that invalidates a queued round plan.
+
+        Endpoint churn and repeated commands on the same confirmed primitive
+        must not invalidate a queued plan, but a new verified primitive *class*
+        (e.g. LFI -> RCE -> SSH), a new distinct host/service, or a new
+        official flag does: those are the transitions that should trigger
+        re-planning.
+        """
+        run = self.board.get_run(self.run_id)
+        facts = self.board.list_facts(
+            self.run_id, statuses=[FactStatus.VERIFIED], limit=1000
+        )
+        primitive_classes: set[str] = set()
+        hosts: set[str] = set()
+        services: set[tuple[str, int]] = set()
+        for fact in facts:
+            data = fact.data if isinstance(fact.data, dict) else {}
+            if fact.kind == FactKind.PRIMITIVE:
+                ptype = str(
+                    data.get("primitive_type") or data.get("transport") or fact.title
+                ).strip().lower()
+                primitive_classes.add(ptype)
+            elif fact.kind == FactKind.HOST:
+                host = str(data.get("host") or data.get("address") or "").strip().lower()
+                if host:
+                    hosts.add(host)
+            elif fact.kind == FactKind.SERVICE:
+                host = str(data.get("host") or data.get("address") or "").strip().lower()
+                try:
+                    port = int(data.get("port") or 0)
+                except (TypeError, ValueError):
+                    port = 0
+                if host:
+                    services.add((host, port))
+        return (
+            len(primitive_classes),
+            len(hosts),
+            len(services),
+            int(run.official_correct_flag_count or 0),
+        )
+
+    def _decisions_from_plan(
+        self,
+        plan: RoundPlan,
+        run: Run,
+        capabilities: list[dict[str, Any]],
+    ) -> list[TaskDecision]:
+        """Convert a RoundPlan into normal task decisions under current limits."""
+        budget = self.board.budget_state(self.run_id)
+        available = {
+            str(item.get("tool_id") or "") for item in capabilities
+            if item.get("tool_id")
+        }
+        max_branches = int(getattr(self.deps.config, "max_branches_per_round", 3) or 3)
+        branch_calls = int(getattr(self.deps.config, "branch_tool_calls", 100) or 100)
+        branch_seconds = int(getattr(self.deps.config, "branch_seconds", 900) or 900)
+        coverage_calls = int(
+            getattr(self.deps.config, "coverage_branch_tool_calls", 20) or 20
+        )
+        # Sequential branch execution makes order a budget decision: a
+        # primitive/exploit branch must run before broad coverage branches,
+        # otherwise a 40-call file-read branch can consume the whole round.
+        ordered = sorted(
+            plan.branches[:max_branches], key=self._branch_priority
+        )
+        decisions: list[TaskDecision] = []
+        for branch in ordered:
+            caps = [item for item in branch.allowed_capabilities if item in available]
+            if not caps:
+                continue
+            calls = min(
+                int(branch.max_tool_calls),
+                branch_calls,
+                int(run.budget.max_tool_calls_per_task),
+                int(budget.tool_calls_remaining),
+            )
+            if branch.coverage_face:
+                calls = min(calls, coverage_calls)
+            seconds = min(
+                int(branch.max_seconds),
+                branch_seconds,
+                int(budget.wall_seconds_remaining),
+            )
+            if calls <= 0 or seconds <= 1:
+                continue
+            decision = TaskDecision(
+                kind="act",
+                direction=branch.direction,
+                hypothesis=branch.hypothesis,
+                objective=branch.objective,
+                expected_observation=branch.expected_observation,
+                allowed_capabilities=caps,
+                target_scope_ref=run.scope.scope_id,
+                max_tool_calls=calls,
+                max_seconds=seconds,
+                stop_on=list(branch.stop_on),
+                from_fact_ids=list(branch.from_fact_ids),
+                expected_fact_kind=branch.expected_fact_kind,
+                required_markers=list(branch.required_markers),
+                allow_negative_observation=(
+                    branch.allow_negative_observation
+                    or (
+                        not branch.required_markers
+                        and (
+                            branch.role in {"recon", "service", "files", "coverage"}
+                            or branch.direction in {"recon", "file-read"}
+                        )
+                    )
+                ),
+                resume_intent_id=branch.resume_intent_id,
+                experiment_dimension=(
+                    "coverage" if branch.coverage_face else "other"
+                ),
+                timebox_seconds=seconds,
+                doc=(
+                    f"round={self.branch_round} branch={branch.branch_id} "
+                    f"coverage_face={branch.coverage_face or '-'} "
+                    + (branch.doc or "")
+                )[:3000],
+            )
+            decisions.append(decision)
+            self.board.append_event(
+                self.run_id,
+                "branch_scheduled",
+                {
+                    "round": self.branch_round,
+                    "branch_id": branch.branch_id,
+                    "role": branch.role,
+                    "direction": branch.direction,
+                    "coverage_face": branch.coverage_face,
+                    "max_tool_calls": calls,
+                    "max_seconds": seconds,
+                },
+            )
+        return decisions
+
+    @staticmethod
+    def _branch_priority(branch: BranchDirective) -> tuple[int, str]:
+        caps = set(branch.allowed_capabilities)
+        if branch.role == "pivot":
+            return -1, branch.branch_id
+        if branch.role in {"auth", "privesc"}:
+            return 0, branch.branch_id
+        if caps & {"pivot.http", "pivot.forward", "ssh.exec"} and branch.role != "auth":
+            return 1, branch.branch_id
+        if caps & {"web.log_poison", "target.exec", "net.discover"}:
+            return 1, branch.branch_id
+        if "http.lfi_probe" in caps:
+            return 2, branch.branch_id
+        if branch.role == "auth":
+            return 3, branch.branch_id
+        if branch.coverage_face:
+            return 4, branch.branch_id
+        return 3, branch.branch_id
 
     def _maybe_complete(self, run: Run, criteria: Any) -> bool:
         claims = self.board.list_claims(
@@ -1557,8 +1960,24 @@ class Runner:
         else:
             stagnation["inspect_no_new"] = int(stagnation.get("inspect_no_new", 0)) + 1
 
+    @staticmethod
+    def _is_injected_decision(decision: TaskDecision) -> bool:
+        """Mechanical coverage/primitive/pivot branches are code-generated.
+
+        They intentionally start from a general objective rather than a
+        specific source fact.  Treating them like a model act and rejecting
+        empty ``from_fact_ids`` would silently drop the forced pivot branch.
+        """
+        doc = str(decision.doc or "")
+        return (
+            "mechanical" in doc
+            or "deterministic coverage fallback" in doc
+            or "injected deterministic" in doc
+        )
+
     def _intent_rejection(self, decision: TaskDecision) -> str | None:
         """Validate an act's grounding before a task is created."""
+        injected = self._is_injected_decision(decision)
         if not self.deps.config.decision_control_enabled:
             if decision.resume_intent_id or decision.opportunity_id:
                 return "experiment control requires decision_control_enabled"
@@ -1606,7 +2025,10 @@ class Runner:
                         or candidate.expected_fact_kind != decision.expected_fact_kind
                         or not set(candidate.capability_ids) & set(decision.allowed_capabilities)):
                     return "decision does not match the opportunity contract"
-        if bool(getattr(self.deps.config, "require_fact_grounding", False)):
+        if (
+            bool(getattr(self.deps.config, "require_fact_grounding", False))
+            and not injected
+        ):
             existing = self.board.list_facts(
                 self.run_id, statuses=[FactStatus.VERIFIED, FactStatus.UNVERIFIED], limit=1
             )
@@ -1634,7 +2056,7 @@ class Runner:
             return f"unknown fact ids: {missing}"
         if wrong_run:
             return f"facts belong to another run: {wrong_run}"
-        if decision.expected_fact_kind is not None:
+        if decision.expected_fact_kind is not None and not injected:
             duplicate = self.board.duplicate_intent(
                 self.run_id,
                 from_facts,
@@ -1721,6 +2143,125 @@ class Runner:
             fact = self.board.get_fact(fact_id)
             if fact is not None:
                 produced.append(fact)
+        run = self.board.get_run(self.run_id)
+        verifier_error: str | None = None
+        try:
+            contract = verify_task_contract(
+                board=self.board,
+                run=run,
+                task=task,
+                decision=decision,
+                outcome=outcome,
+                produced_facts=produced,
+                intent_id=intent.intent_id,
+            )
+        except Exception as exc:
+            # A legacy/mocked execution path without a real task/board shape
+            # must not crash the run.  A verifier failure is itself not proof
+            # of completion; record a weak contract and an explicit event.
+            verifier_error = f"{type(exc).__name__}: {exc}"
+            contract = TaskContractResult(
+                run_id=self.run_id,
+                task_id=str(getattr(task, "task_id", "") or ""),
+                intent_id=intent.intent_id,
+                complete=False,
+                weak_contract=True,
+                failure_class="insufficient_evidence",
+                missing=["verifier_error"],
+                observed={"verifier_error": verifier_error[:500]},
+            )
+        try:
+            sink.contract_result = contract
+        except Exception:
+            pass
+        self.board.save_task_contract(contract) if getattr(
+            task, "task_id", None
+        ) else None
+        self.board.append_event(
+            self.run_id,
+            "task_contract_result",
+            contract.model_dump(mode="json"),
+        )
+        negative_fact = None
+        if contract.negative_observation:
+            evidence_refs: list[str] = []
+            try:
+                for row in self.board.list_actions(self.run_id):
+                    if row.get("task_id") != task.task_id:
+                        continue
+                    evidence_refs.extend(
+                        self.board.artifact_ids_for_action(str(row["action_id"]))
+                    )
+            except Exception:
+                pass
+            try:
+                negative_fact, created = self.board.add_fact(
+                    fact_ingest.negative_observation_fact(
+                        run, decision, outcome,
+                        evidence_refs=list(dict.fromkeys(evidence_refs)),
+                    )
+                )
+                if created:
+                    try:
+                        sink.new_facts.append(negative_fact.fact_id)
+                    except Exception:
+                        pass
+                contract = contract.model_copy(update={
+                    "observed": {
+                        **contract.observed,
+                        "negative_fact_id": negative_fact.fact_id,
+                    }
+                })
+                try:
+                    sink.contract_result = contract
+                except Exception:
+                    pass
+                self.board.save_task_contract(contract)
+                self.board.append_event(
+                    self.run_id,
+                    "task_negative_observation",
+                    {
+                        "task_id": task.task_id,
+                        "intent_id": intent.intent_id,
+                        "fact_id": negative_fact.fact_id,
+                        "direction": decision.direction,
+                        "stop_reason": outcome.stop_reason,
+                    },
+                )
+            except Exception as exc:
+                self.board.append_event(
+                    self.run_id,
+                    "task_negative_observation_error",
+                    {
+                        "task_id": task.task_id,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc)[:500],
+                    },
+                )
+        if verifier_error:
+            self.board.append_event(
+                self.run_id,
+                "task_contract_verifier_error",
+                {"task_id": getattr(task, "task_id", None), "error": verifier_error[:1000]},
+            )
+        config = getattr(getattr(self, "deps", None), "config", None)
+        enforce = bool(
+            getattr(config, "enforce_task_contracts", False)
+        )
+        declared_expected = getattr(decision, "expected_fact_kind", None)
+        declared_markers = getattr(decision, "required_markers", None) or []
+        declared = (
+            declared_expected not in {None, FactKind.OTHER}
+            or bool(declared_markers)
+        )
+        contract_failed = bool(
+            enforce
+            and declared
+            and not contract.complete
+            and (not contract.weak_contract or verifier_error is not None)
+            and int(outcome.accepted_new_flags or 0) <= 0
+        )
+
         expected = intent.expected_fact_kind
         direct_kinds = {
             FactKind.ENDPOINT,
@@ -1739,7 +2280,14 @@ class Runner:
                 if fact.kind == expected and fact.status == FactStatus.VERIFIED
             ]
         matched = bool(matching_facts)
-        if matched:
+        if contract_failed:
+            matched = False
+            matching_facts = []
+        if contract.negative_observation and negative_fact is not None:
+            matched = True
+            matching_facts = [negative_fact]
+            status = IntentStatus.DONE
+        elif matched:
             status = IntentStatus.DONE
         else:
             elapsed = max(
@@ -1751,17 +2299,51 @@ class Runner:
                 if outcome.stop_reason == "budget_exhausted" or (timebox and elapsed > timebox)
                 else IntentStatus.FAILED
             )
+        failure_reason = (
+            (
+                f"contract_failed: {contract.failure_class}; "
+                f"missing={contract.missing}"
+            )
+            if contract_failed
+            else (
+                None
+                if matched
+                else (outcome.summary or outcome.stop_reason)[:1000]
+            )
+        )
         self.board.update_intent(
             intent.intent_id,
             status=status,
             produced_fact_id=matching_facts[0].fact_id if matching_facts else None,
-            failure_reason=(
-                None
-                if matched
-                else (outcome.summary or outcome.stop_reason)[:1000]
-            ),
+            failure_reason=failure_reason,
             deviations=outcome.deviations,
         )
+        if contract_failed:
+            # The executor said done, but the program could not verify the
+            # postcondition.  Replace the task's model summary with the
+            # structured contract failure so the next PM round cannot treat
+            # an unproven attempt as completed.
+            self.board.finish_task(
+                task.task_id,
+                (
+                    f"contract_failed: {contract.failure_class}; "
+                    f"missing={contract.missing}; "
+                    f"produced={contract.observed.get('produced_fact_count', 0)}; "
+                    f"acceptable={contract.observed.get('acceptable_fact_count', 0)}"
+                )[:4000],
+                "contract_failed",
+            )
+            self.board.append_event(
+                self.run_id,
+                "task_contract_failed",
+                {
+                    "task_id": task.task_id,
+                    "intent_id": intent.intent_id,
+                    "failure_class": contract.failure_class,
+                    "missing": contract.missing,
+                    "next_basis": contract.next_basis,
+                },
+            )
         control_config = getattr(getattr(self, "deps", None), "config", None)
         if control_config is not None and control_config.decision_control_enabled:
             checkpoint = self.board.get_experiment(intent.intent_id)
@@ -1802,16 +2384,39 @@ class Runner:
                     and tool.spec().planning.requires_artifact
                     for row, result in zip(rows, results)
                 )
-                checkpoint.continuation_eligible = bool(
-                    not matched
-                    and (execution == "time_slice_exhausted" or outcome.stop_reason == "pause_requested")
-                    and (sink.new_information > 0 or prerequisite_step)
+                verified_primitive = decision_control.has_verified_primitive(
+                    produced + self.board.list_facts(self.run_id, limit=400)
+                )
+                checkpoint.continuation_eligible = (
+                    decision_control.task_continuation_eligible(
+                        matched=matched,
+                        execution_status=execution,
+                        stop_reason=outcome.stop_reason,
+                        new_information=sink.new_information,
+                        prerequisite_step=prerequisite_step,
+                        verified_primitive=verified_primitive,
+                    )
                 )
                 checkpoint.continuation_reason = (
-                    "target information or a completed artifact prerequisite; question unresolved"
+                    "target information, a completed artifact prerequisite, or a "
+                    "verified primitive remains usable; question unresolved"
                     if checkpoint.continuation_eligible
                     else "requires a new experiment or reconciliation; no automatic replay"
                 )
+                if (
+                    execution == "time_slice_exhausted"
+                    and verified_primitive
+                    and not matched
+                ):
+                    self.board.append_event(
+                        self.run_id,
+                        "task_budget_exhausted_with_primitive",
+                        {
+                            "task_id": task.task_id,
+                            "intent_id": intent.intent_id,
+                            "continuation_eligible": checkpoint.continuation_eligible,
+                        },
+                    )
                 self.board.save_experiment(checkpoint)
 
     def _fail_intent(self, intent: IntentRecord, reason: str) -> None:

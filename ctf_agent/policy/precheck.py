@@ -113,9 +113,52 @@ class Prechecker:
         } and "local_workspace" not in spec.scope_tags:
             return _deny("scope", "local tools must declare the local_workspace scope tag")
         if spec.scope_check == ScopeCheck.HTTP_URL:
-            url = str(call.arguments.get("url") or call.arguments.get("base_url") or "")
+            # Dual-transport tools (privesc.check, net.discover, target.session,
+            # target.file, target.process) may run over SSH on a second-hop host
+            # instead of an HTTP primitive URL.
+            if (
+                str(call.arguments.get("mode") or "") == "ssh"
+                or (call.arguments.get("ssh_host") and not call.arguments.get("url"))
+            ):
+                ssh_host = str(call.arguments.get("ssh_host") or "").strip()
+                if not ssh_host:
+                    return _deny("scope", "SSH mode requires ssh_host")
+                try:
+                    ssh_port = int(call.arguments.get("ssh_port") or 22)
+                except (TypeError, ValueError):
+                    return _deny("schema", "SSH mode requires an integer ssh_port")
+                allowed, reason = self.scope_checker.check_pivot_tcp(
+                    ssh_host, ssh_port, run.scope
+                )
+                if not allowed:
+                    allowed, reason, _addresses = self.scope_checker.check_tcp(
+                        ssh_host, ssh_port, run.scope
+                    )
+                if not allowed:
+                    return _deny("scope", reason)
+                for key in ("ssh_secret_artifact_id", "ssh_private_key_artifact_id"):
+                    ref = call.arguments.get(key)
+                    if ref is not None and not self.known_artifact(str(ref)):
+                        return _deny("artifact", f"unknown or inaccessible artifact: {ref}")
+                return PolicyDecision(allowed=True)
+            url = str(
+                call.arguments.get("url")
+                or call.arguments.get("base_url")
+                or call.arguments.get("lfi_url_template")
+                or ""
+            )
             if not url:
                 return _deny("scope", "network tool requires url or base_url")
+            # Template tools keep their placeholders in the argument.  The
+            # host/scheme/port are what matter for scope; substitute a benign
+            # value so urlsplit can still authorize the endpoint.
+            url = (
+                url.replace("{payload}", "x")
+                .replace("{log_path}", "x")
+                .replace("{cmd}", "x")
+                .replace("{target}", "x")
+                .replace("{target_b64}", "x")
+            )
             allowed, reason = self.scope_checker.check_url(url, run.scope)
             if not allowed:
                 return _deny("scope", reason)
@@ -169,6 +212,87 @@ class Prechecker:
                 )
                 if not allowed:
                     return _deny("scope", f"port {port}: {reason}")
+        elif spec.scope_check == ScopeCheck.PIVOT_TCP:
+            # Validate optional foothold relay URL (for target-side proxying)
+            # and secret/candidate artifact references.
+            via_url = str(call.arguments.get("via_url") or "").strip()
+            if via_url:
+                checked_via = (
+                    via_url.replace("{cmd}", "x")
+                    .replace("{target}", "x")
+                    .replace("{target_b64}", "x")
+                )
+                allowed, reason = self.scope_checker.check_url(checked_via, run.scope)
+                if not allowed:
+                    return _deny("scope", f"pivot entry is out of scope: {reason}")
+            for art_key in (
+                "credential_artifact_id",
+                "usernames_artifact_id",
+                "password_artifact_id",
+                "private_key_artifact_id",
+            ):
+                ref = call.arguments.get(art_key)
+                if ref is not None and not self.known_artifact(str(ref)):
+                    return _deny("artifact", f"unknown or inaccessible artifact: {ref}")
+            protocol = str(call.arguments.get("protocol") or "").strip().lower()
+            if protocol in {"http_form", "http_basic"}:
+                url = str(call.arguments.get("url") or "").strip()
+                if not url:
+                    host = str(call.arguments.get("host") or "").strip()
+                    if not host:
+                        return _deny("scope", "HTTP credential tool requires url or host")
+                    try:
+                        port = int(call.arguments.get("port") or 80)
+                    except (TypeError, ValueError):
+                        return _deny("schema", "HTTP credential tool requires an integer port")
+                    login_path = str(call.arguments.get("login_path") or "/login")
+                    url = f"http://{host}:{port}{login_path}"
+                allowed, reason = self.scope_checker.check_url(url, run.scope)
+                if not allowed:
+                    allowed, reason = self.scope_checker.check_pivot_url(url, run.scope)
+                if not allowed:
+                    return _deny("scope", reason)
+                success_url = str(call.arguments.get("success_url") or "").strip()
+                if success_url:
+                    s_allowed, s_reason = self.scope_checker.check_url(
+                        success_url, run.scope
+                    )
+                    if not s_allowed:
+                        s_allowed, s_reason = self.scope_checker.check_pivot_url(
+                            success_url, run.scope
+                        )
+                    if not s_allowed:
+                        return _deny("scope", f"success_url out of scope: {s_reason}")
+                if (
+                    call.arguments.get("verify_tls") is False
+                    and not run.scope.allow_insecure_tls
+                ):
+                    return _deny("scope", "verify_tls=false is not authorized by the scope")
+            else:
+                host = str(call.arguments.get("host") or "").strip()
+                if not host:
+                    return _deny("scope", "pivot TCP tool requires host")
+                raw_port = call.arguments.get("port")
+                if raw_port is None and protocol == "ssh":
+                    port = 22
+                elif raw_port is None and protocol == "mysql":
+                    port = 3306
+                elif raw_port is None and protocol == "postgres":
+                    port = 5432
+                else:
+                    try:
+                        port = int(raw_port)
+                    except (TypeError, ValueError):
+                        return _deny("schema", "pivot TCP tool requires an integer port")
+                allowed, reason = self.scope_checker.check_pivot_tcp(
+                    host, port, run.scope
+                )
+                if not allowed:
+                    allowed, reason, _addresses = self.scope_checker.check_tcp(
+                        host, port, run.scope
+                    )
+                if not allowed:
+                    return _deny("scope", reason)
         elif spec.scope_check == ScopeCheck.PIVOT:
             via_url = str(call.arguments.get("via_url") or "")
             target_url = str(call.arguments.get("target_url") or "")
@@ -176,7 +300,12 @@ class Prechecker:
                 return _deny("scope", "pivot tool requires via_url and target_url")
             if any(char in via_url + target_url for char in "\r\n"):
                 return _deny("scope", "pivot URLs must not contain CR/LF")
-            allowed, reason = self.scope_checker.check_url(via_url, run.scope)
+            checked_via = (
+                via_url.replace("{target}", "x")
+                .replace("{target_b64}", "x")
+                .replace("{cmd}", "x")
+            )
+            allowed, reason = self.scope_checker.check_url(checked_via, run.scope)
             if not allowed:
                 return _deny("scope", f"pivot entry is out of scope: {reason}")
             allowed, reason = self.scope_checker.check_pivot_url(target_url, run.scope)

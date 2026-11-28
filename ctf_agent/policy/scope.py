@@ -33,6 +33,16 @@ DENIED_COMMAND_BASENAMES = {
 }
 
 DEFAULT_PORTS = {"http": 80, "https": 443}
+_PIVOT_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
+
+def _is_target_private_pivot(address) -> bool:
+    """RFC1918 address that a target may expose as its internal network."""
+    return any(address in network for network in _PIVOT_PRIVATE_NETWORKS)
 
 
 @dataclass(frozen=True)
@@ -208,8 +218,54 @@ class ScopeChecker:
                 return False, f"pivot address is denied: {denied}"
             if self._in_cidrs(address, scope.allowed_pivot_cidrs):
                 return True, ""
+            if scope.allow_private_pivots and _is_target_private_pivot(address):
+                return True, ""
             return False, "pivot address is outside allowed_pivot_cidrs"
         if host in scope.allowed_pivot_hosts:
+            return True, ""
+        return False, "pivot host is not explicitly allowed"
+
+    def check_pivot_tcp(self, host: str, port: int, scope: Scope) -> tuple[bool, str]:
+        """Authorize a raw TCP pivot endpoint.
+
+        A pivot host must be explicitly in ``allowed_pivot_hosts`` or resolve
+        inside ``allowed_pivot_cidrs``.  Directly allowed CIDRs are also
+        accepted when raw TCP is authorized, which covers a target-side
+        forwarder exposed on an already-authorized host.  Deny lists and the
+        reserved platform endpoint always win.
+        """
+        normalized = str(host).strip().lower().rstrip(".")
+        if not normalized or any(char in normalized for char in "\x00\r\n /"):
+            return False, "invalid pivot TCP host"
+        if normalized.startswith("[") and normalized.endswith("]"):
+            normalized = normalized[1:-1]
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return False, "invalid pivot TCP port"
+        if not 1 <= port <= 65535:
+            return False, f"port out of range: {port}"
+        if scope.allowed_ports and port not in scope.allowed_ports:
+            return False, f"port not authorized: {port}"
+        if self.is_reserved_host(normalized, port):
+            return False, "platform API host is reserved and cannot be a pivot target"
+        if normalized in scope.deny_hosts:
+            return False, f"host explicitly denied: {normalized}"
+        address = _ip(normalized)
+        if address is not None:
+            denied = self._denied(address, scope)
+            if denied:
+                return False, f"pivot address is denied: {denied}"
+            if self._in_cidrs(address, scope.allowed_pivot_cidrs):
+                return True, ""
+            if scope.allow_private_pivots and _is_target_private_pivot(address):
+                return True, ""
+            if scope.allow_raw_tcp and self._in_cidrs(address, scope.allowed_cidrs):
+                return True, ""
+            return False, "pivot address is outside allowed_pivot_cidrs"
+        if normalized in scope.allowed_pivot_hosts:
+            return True, ""
+        if scope.allow_raw_tcp and normalized in scope.allowed_hosts:
             return True, ""
         return False, "pivot host is not explicitly allowed"
 

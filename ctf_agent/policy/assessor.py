@@ -176,10 +176,21 @@ class Assessor:
             if parent_sources:
                 notes.append(f"parent artifact sources: {sorted(set(parent_sources))}")
 
-        eligible = (
-            result.status.value == "ok"
-            and raw_complete
-            and source in FLAG_SCAN_SOURCES
+        # Flag scanning is per-artifact: a tool may return both a local
+        # derivation (stdout/summary) and raw target captures.  The extractor
+        # already skips non-scannable sources and truncated artifacts, so a
+        # mixed action must not be rejected merely because its least-trusted
+        # sibling is local.  Claim strength/verification still uses the
+        # conservative whole-action source above.
+        flag_scan_artifacts = [
+            ref
+            for ref in refs
+            if ref.raw_complete
+            and not ref.truncated
+            and ref.observation_source in FLAG_SCAN_SOURCES
+        ]
+        eligible = bool(
+            result.status.value == "ok" and flag_scan_artifacts
         )
         return Assessment(
             observation_source=source,

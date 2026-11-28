@@ -6,7 +6,46 @@ from __future__ import annotations
 
 from typing import Any
 
-from .contracts import BudgetState, ExperimentCheckpoint, TaskDecision
+from .contracts import (
+    BudgetState,
+    ExperimentCheckpoint,
+    Fact,
+    FactKind,
+    FactStatus,
+    TaskDecision,
+)
+
+
+def has_verified_primitive(facts: list[Fact]) -> bool:
+    """True when the run already has a tool-verified execution/read primitive.
+
+    A primitive is durable evidence.  A task that exhausts its time slice while
+    a primitive is alive must be continuation-eligible even when the last batch
+    of variants produced no new information.
+    """
+    return any(
+        fact.kind == FactKind.PRIMITIVE and fact.status == FactStatus.VERIFIED
+        for fact in facts
+    )
+
+
+def task_continuation_eligible(
+    *,
+    matched: bool,
+    execution_status: str,
+    stop_reason: str,
+    new_information: int,
+    prerequisite_step: bool,
+    verified_primitive: bool,
+) -> bool:
+    return bool(
+        not matched
+        and (
+            execution_status == "time_slice_exhausted"
+            or stop_reason == "pause_requested"
+        )
+        and (new_information > 0 or prerequisite_step or verified_primitive)
+    )
 
 
 def execution_status(stop_reason: str, action_statuses: list[str]) -> str:

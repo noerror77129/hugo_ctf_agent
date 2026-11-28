@@ -145,9 +145,11 @@ class LlmExecutor:
             window_chars = self.models.context_chars_for("executor")
         except AttributeError:
             window_chars = None
-        compress_threshold = (
-            int(window_chars * 0.6) if window_chars else 160_000
+        configured_compress = int(
+            getattr(self.config, "executor_compress_chars", 28_000) or 28_000
         )
+        window_cap = int(window_chars * 0.35) if window_chars else configured_compress
+        compress_threshold = max(4_000, min(configured_compress, window_cap))
 
         history: list[dict[str, Any]] = []
         if carried is None and decision.resume_intent_id:
