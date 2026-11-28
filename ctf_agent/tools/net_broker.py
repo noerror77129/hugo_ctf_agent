@@ -25,8 +25,10 @@ import socket
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 _CLOSE = b"\n"
 
@@ -40,6 +42,8 @@ class NetBroker:
         scope: Any,
         scope_checker: Any,
         max_connections: int = 256,
+        max_connections_per_call: int | None = None,
+        max_connections_per_minute: int | None = None,
         max_total_bytes: int = 33_554_432,
         max_connection_bytes: int = 4_194_304,
         connect_timeout: float = 10.0,
@@ -49,16 +53,35 @@ class NetBroker:
         self.scope = scope
         self.scope_checker = scope_checker
         self.max_connections = max(1, int(max_connections))
+        self.max_connections_per_call = (
+            max(1, int(max_connections_per_call))
+            if max_connections_per_call is not None
+            else None
+        )
+        self.max_connections_per_minute = (
+            max(1, int(max_connections_per_minute))
+            if max_connections_per_minute is not None
+            else None
+        )
         self.max_total_bytes = max(1024, int(max_total_bytes))
         self.max_connection_bytes = max(1024, int(max_connection_bytes))
         self.connect_timeout = float(connect_timeout)
         self._lock = threading.Lock()
+        self._idle_cond = threading.Condition(self._lock)
+        self._active_exchanges = 0
+        self._pending_connects = 0
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._conn_seq = 0
         self.connections_opened = 0
         self.connections_denied = 0
+        self.call_connections_limit: int | None = self.max_connections_per_call
+        self.call_connections_opened = 0
+        self.call_connections_denied = 0
+        self._call_epoch = 0
+        self._call_denied_reasons: dict[str, int] = {}
+        self._recent_open_ts: deque[float] = deque()
         self.bytes_total = 0
         # conn_id -> record dict; "complete" flips when the exchange ends.
         self.records: dict[str, dict[str, Any]] = {}
@@ -95,19 +118,99 @@ class NetBroker:
         except OSError:
             pass
 
-    def status(self) -> dict[str, Any]:
+    def begin_call(self, call_limit: int | None = None) -> None:
+        """Reset per-call connection counters for a new workbench invocation."""
         with self._lock:
+            self._call_epoch += 1
+            if call_limit is not None:
+                self.call_connections_limit = max(1, int(call_limit))
+            else:
+                self.call_connections_limit = self.max_connections_per_call
+            self.call_connections_opened = 0
+            self.call_connections_denied = 0
+            self._call_denied_reasons = {}
+
+    def mark_archived(self, conn_id: str) -> None:
+        """Persist archived flag on the broker's canonical record."""
+        with self._lock:
+            rec = self.records.get(conn_id)
+            if rec is not None:
+                rec["archived"] = True
+
+    def _prune_recent_locked(self, now: float) -> None:
+        cutoff = now - 60.0
+        while self._recent_open_ts and self._recent_open_ts[0] < cutoff:
+            self._recent_open_ts.popleft()
+
+    def _check_caps_locked(self, now: float, *, include_pending: bool = False) -> str | None:
+        self._prune_recent_locked(now)
+        pending = self._pending_connects if include_pending else 0
+        if self.connections_opened + pending >= self.max_connections:
+            return "connection_cap_reached"
+        if self.bytes_total >= self.max_total_bytes:
+            return "byte_cap_reached"
+        if (
+            self.call_connections_limit is not None
+            and self.call_connections_opened + pending >= self.call_connections_limit
+        ):
+            return "call_connection_cap_reached"
+        if (
+            self.max_connections_per_minute is not None
+            and len(self._recent_open_ts) + pending >= self.max_connections_per_minute
+        ):
+            return "rate_limit_reached"
+        return None
+
+    def status(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_recent_locked(now)
+            run_remaining = max(0, self.max_connections - self.connections_opened)
+            call_limit = self.call_connections_limit
+            call_remaining = (
+                max(0, call_limit - self.call_connections_opened)
+                if call_limit is not None
+                else run_remaining
+            )
+            minute_used = len(self._recent_open_ts)
+            minute_limit = self.max_connections_per_minute
+            minute_remaining = (
+                max(0, minute_limit - minute_used)
+                if minute_limit is not None
+                else None
+            )
             return {
                 "connections_opened": self.connections_opened,
                 "connections_denied": self.connections_denied,
+                "connections_remaining": run_remaining,
                 "bytes_total": self.bytes_total,
+                "bytes_remaining": max(0, self.max_total_bytes - self.bytes_total),
                 "max_connections": self.max_connections,
                 "max_total_bytes": self.max_total_bytes,
                 "max_connection_bytes": self.max_connection_bytes,
+                "call_connections_opened": self.call_connections_opened,
+                "call_connections_denied": self.call_connections_denied,
+                "call_connections_limit": call_limit,
+                "call_connections_remaining": call_remaining,
+                "call_denied_reasons": dict(self._call_denied_reasons),
+                "minute_connections_opened": minute_used,
+                "minute_connections_limit": minute_limit,
+                "minute_connections_remaining": minute_remaining,
                 "truncated_records": sum(
                     1 for item in self.records.values() if item.get("truncated")
                 ),
             }
+
+    def wait_idle(self, timeout: float = 1.5) -> bool:
+        """Wait briefly for in-flight broker exchanges to flush and mark complete."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._idle_cond:
+            while self._active_exchanges > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._idle_cond.wait(timeout=remaining)
+            return True
 
     def finished_records(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -145,24 +248,33 @@ class NetBroker:
                     return
             request = buf.decode("utf-8", errors="replace").strip()
             parts = request.split()
-            if len(parts) != 3 or parts[0] != "CONNECT":
+            if len(parts) == 3 and parts[0] == "CONNECT":
+                host = parts[1]
+                try:
+                    port = int(parts[2])
+                except ValueError:
+                    self._deny(control, "bad_port")
+                    return
+                conn_id, record, target = self._open_target(host, port)
+            elif len(parts) == 2 and parts[0] == "OPEN_URL":
+                conn_id, record, target = self._open_url_target(parts[1])
+            else:
                 self._deny(control, "bad_request")
                 return
-            host = parts[1]
-            try:
-                port = int(parts[2])
-            except ValueError:
-                self._deny(control, "bad_port")
-                return
-            conn_id, record, target = self._open_target(host, port)
             if conn_id is None:
                 self._deny(control, str(record))
                 return
+            with self._idle_cond:
+                self._active_exchanges += 1
             try:
                 control.sendall(b"OK\n")
                 self._exchange(control, target, record)
             except OSError:
                 pass
+            finally:
+                with self._idle_cond:
+                    self._active_exchanges = max(0, self._active_exchanges - 1)
+                    self._idle_cond.notify_all()
         except (OSError, ValueError):
             try:
                 control.close()
@@ -170,8 +282,13 @@ class NetBroker:
                 pass
 
     def _deny(self, control: socket.socket, reason: str) -> None:
+        reason_key = str(reason).split(":", 1)[0].strip() or "denied"
         with self._lock:
             self.connections_denied += 1
+            self.call_connections_denied += 1
+            self._call_denied_reasons[reason_key] = (
+                self._call_denied_reasons.get(reason_key, 0) + 1
+            )
         try:
             control.sendall(f"ERR {reason}\n".encode("utf-8"))
         except OSError:
@@ -186,34 +303,83 @@ class NetBroker:
     ) -> tuple[str | None, Any, socket.socket | None]:
         """Scope-check and connect; returns (conn_id, record-or-error, socket)."""
         with self._lock:
-            if self.connections_opened >= self.max_connections:
-                return None, "connection_cap_reached", None
-            if self.bytes_total >= self.max_total_bytes:
-                return None, "byte_cap_reached", None
+            cap_err = self._check_caps_locked(time.monotonic(), include_pending=True)
+            if cap_err is not None:
+                return None, cap_err, None
         allowed, reason, addresses = self.scope_checker.check_tcp(
             host, port, self.scope
         )
         if not allowed:
             return None, f"scope_rejected: {reason}", None
+        return self._connect_and_register(host, port, addresses)
+
+    def _open_url_target(
+        self, url: str
+    ) -> tuple[str | None, Any, socket.socket | None]:
+        """Authorize an HTTP(S) proxy URL via check_url (works when allow_raw_tcp=False)."""
+        with self._lock:
+            cap_err = self._check_caps_locked(time.monotonic(), include_pending=True)
+            if cap_err is not None:
+                return None, cap_err, None
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            return None, "invalid_url", None
+        host = parsed.hostname
+        try:
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        except ValueError:
+            return None, "bad_port", None
+        allowed, reason = self.scope_checker.check_url(url, self.scope)
+        if not allowed:
+            return None, f"scope_rejected: {reason}", None
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return None, "dns_failed", None
+        addresses = [(info[0], info[4]) for info in infos]
+        if not addresses:
+            return None, "dns_failed", None
+        return self._connect_and_register(host, port, addresses)
+
+    def _connect_and_register(
+        self,
+        host: str,
+        port: int,
+        addresses: list[tuple[int, tuple]],
+    ) -> tuple[str | None, Any, socket.socket | None]:
+        with self._lock:
+            cap_err = self._check_caps_locked(time.monotonic(), include_pending=True)
+            if cap_err is not None:
+                return None, cap_err, None
+            self._pending_connects += 1
+            call_epoch = self._call_epoch
         target = None
         connected_ip = None
-        for family, sockaddr in addresses:
-            candidate = socket.socket(family, socket.SOCK_STREAM)
-            candidate.settimeout(self.connect_timeout)
-            try:
-                candidate.connect(sockaddr)
-            except OSError:
-                candidate.close()
-                continue
-            target = candidate
-            connected_ip = str(sockaddr[0])
-            break
+        try:
+            for family, sockaddr in addresses:
+                candidate = socket.socket(family, socket.SOCK_STREAM)
+                candidate.settimeout(self.connect_timeout)
+                try:
+                    candidate.connect(sockaddr)
+                except OSError:
+                    candidate.close()
+                    continue
+                target = candidate
+                connected_ip = str(sockaddr[0])
+                break
+        finally:
+            now_mono = time.monotonic()
+            with self._lock:
+                self._pending_connects = max(0, self._pending_connects - 1)
+                if target is not None:
+                    self._conn_seq += 1
+                    self.connections_opened += 1
+                    if call_epoch == self._call_epoch:
+                        self.call_connections_opened += 1
+                    self._recent_open_ts.append(now_mono)
         if target is None:
             return None, "target_unreachable", None
         conn_id = uuid.uuid4().hex[:12]
-        with self._lock:
-            self._conn_seq += 1
-            self.connections_opened += 1
         record = {
             "conn_id": conn_id,
             "host": str(host),
@@ -300,11 +466,9 @@ class NetBroker:
             finally:
                 stopped.set()
                 try:
-                    shutdown_target = dst is target
-                except Exception:
-                    shutdown_target = False
-                # Wake the peer pump by closing our read side lazily; the
-                # main thread joins with a timeout and finalizes.
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
 
         thread_up = threading.Thread(
             target=pump, args=(control, target, up_file, "up_bytes"), daemon=True

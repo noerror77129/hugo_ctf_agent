@@ -96,11 +96,11 @@ class WorkbenchTool(BaseTool):
                 tool_id="workbench.run",
                 version="1",
                 description=(
-                    "在持久沙箱工作台运行 python3 脚本，可多步迭代："
+                    "在持久沙箱工作台运行 python3 脚本或 shell 命令，可多步迭代："
                     "exec 前台执行；start/read/status/stop 后台作业。"
-                    "目标网络访问只能经 netsock.open_target(host, port)：脚本与 netsock.py "
-"同在 /workspace，直接 import netsock 即可；按 scope 强制、记录原始字节、"
-"逐连接计量；stdout 属本地推导，网络原始响应才是目标证据"
+                    "runtime 支持 python（默认）或 shell；沙箱内自动提供经 NetBroker 授权"
+                    "的 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY（curl/requests/ssh 可直接用）与 "
+                    "netsock.open_target(host, port)；网络原始字节自动归档供确定性提旗"
                 ),
                 input_schema={
                     "type": "object",
@@ -110,11 +110,22 @@ class WorkbenchTool(BaseTool):
                             "type": "string",
                             "enum": ["exec", "start", "read", "status", "stop"],
                         },
+                        "runtime": {
+                            "type": "string",
+                            "enum": ["python", "shell"],
+                            "description": "执行运行时：python（默认）或 shell",
+                        },
                         "script": {
                             "type": "string",
                             "minLength": 1,
                             "maxLength": _MAX_SCRIPT_BYTES,
-                            "description": "python3 脚本正文（exec/start 模式）",
+                            "description": "python3 脚本或 shell 命令正文（exec/start 模式）",
+                        },
+                        "command": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": _MAX_SCRIPT_BYTES,
+                            "description": "shell 命令别名（runtime=shell 时可替代 script）",
                         },
                         "job_id": {"type": "string", "minLength": 1, "maxLength": 64},
                         "read_offset": {
@@ -179,7 +190,10 @@ class WorkbenchTool(BaseTool):
                 started_at=started,
             )
         mode = str(args.get("mode") or "")
-        timeout = max(1, min(int(args.get("timeout_seconds", 60)), 600))
+        timeout = max(1, min(int(args.get("timeout_seconds", 45)), 180))
+        remaining = ctx.remaining_seconds()
+        if remaining is not None:
+            timeout = max(1, min(timeout, int(max(1.0, remaining))))
         try:
             if mode == "exec":
                 return self._exec_mode(args, ctx, workspace, timeout, started, action_id)
@@ -208,7 +222,9 @@ class WorkbenchTool(BaseTool):
 
     # -- sandbox command construction --------------------------------------
 
-    def _sandbox_command(self, workspace: Path, script_path: Path) -> list[str]:
+    def _sandbox_command(
+        self, workspace: Path, script_path: Path, *, runtime: str = "python"
+    ) -> list[str]:
         unshare = _shutil_which("unshare")
         chroot = _shutil_which("chroot")
         mount = _shutil_which("mount")
@@ -225,21 +241,34 @@ class WorkbenchTool(BaseTool):
         (etc / "nsswitch.conf").write_text(
             "passwd: files\ngroup: files\nhosts: files\n", encoding="utf-8"
         )
+        in_box_script = str(Path("/workspace") / script_path.relative_to(workspace))
+        if runtime == "shell":
+            shell_bin = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
+            inner = [shell_bin, in_box_script]
+        else:
+            inner = ["python3", in_box_script]
         return [
             unshare,
             "--user", "--map-root-user", "--mount", "--pid", "--net",
             "--fork", "--kill-child", "--",
             "/bin/sh", "-c", SETUP_SCRIPT, "sh",
             str(sandbox_root), str(workspace),
-            "python3", str(Path("/workspace") / script_path.relative_to(workspace)),
+            "python3", "/workspace/.ctf/sandbox_proxy.py", "--",
+            *inner,
         ]
 
     # -- modes --------------------------------------------------------------
 
     def _exec_mode(self, args, ctx, workspace, timeout, started, action_id) -> ToolResult:
-        script_path = self._write_script(workspace, args)
+        runtime = str(args.get("runtime") or ("shell" if args.get("command") and not args.get("script") else "python"))
+        script_path = self._write_script(workspace, args, runtime=runtime)
         broker = self._ensure_broker(ctx, workspace)
-        command = self._sandbox_command(workspace, script_path)
+        per_call_opt = ctx.options.get("workbench_max_connections_per_call")
+        broker.begin_call(int(per_call_opt) if per_call_opt is not None else None)
+        st_before = broker.status()
+        conns_before = int(st_before.get("connections_opened", 0))
+        denied_before = int(st_before.get("connections_denied", 0))
+        command = self._sandbox_command(workspace, script_path, runtime=runtime)
         try:
             proc = subprocess.run(
                 command,
@@ -255,20 +284,39 @@ class WorkbenchTool(BaseTool):
             )
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout or b""
-            stderr = (exc.stderr or b"") + b"\n[workbench] timed out; killed"
+            stderr = (
+                (exc.stderr or b"")
+                + b"\n[workbench] timed out; killed -- split large scans into smaller batches "
+                b"(<=250 probes, short per-request timeout) and write full output to /workspace/scans/*.txt"
+            )
             exit_code = None
             unknown = True
+        broker.wait_idle(timeout=1.5)
+        st_after = broker.status()
+        conns_delta = max(0, int(st_after.get("connections_opened", 0)) - conns_before)
+        denied_delta = max(0, int(st_after.get("connections_denied", 0)) - denied_before)
         return self._finish(
             ctx, workspace, broker, started, action_id,
             stdout=stdout, stderr=stderr, exit_code=exit_code,
             outcome_unknown=unknown,
-            summary={"mode": "exec", "exit_code": exit_code},
+            summary={
+                "mode": "exec",
+                "runtime": runtime,
+                "exit_code": exit_code,
+                "broker_connections_delta": conns_delta,
+                "broker_denied_delta": denied_delta,
+                "connections_remaining": st_after.get("connections_remaining"),
+                "call_connections_remaining": st_after.get("call_connections_remaining"),
+            },
         )
 
     def _start_mode(self, args, ctx, workspace, started, action_id) -> ToolResult:
-        script_path = self._write_script(workspace, args)
+        runtime = str(args.get("runtime") or ("shell" if args.get("command") and not args.get("script") else "python"))
+        script_path = self._write_script(workspace, args, runtime=runtime)
         broker = self._ensure_broker(ctx, workspace)
-        command = self._sandbox_command(workspace, script_path)
+        per_call_opt = ctx.options.get("workbench_max_connections_per_call")
+        broker.begin_call(int(per_call_opt) if per_call_opt is not None else None)
+        command = self._sandbox_command(workspace, script_path, runtime=runtime)
         job_id = uuid.uuid4().hex[:10]
         jobs_dir = workspace / ".jobs"
         jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -312,7 +360,7 @@ class WorkbenchTool(BaseTool):
         running = job.proc.poll() is None
         exit_code = None if running else job.proc.returncode
         broker = self._ensure_broker(ctx, _workspace_of(ctx))
-        read_record_refs = self._archive_broker_records(
+        read_record_refs, read_endpoints = self._archive_broker_records(
             ctx, workspace=_workspace_of(ctx), broker=broker
         )
         body = (
@@ -330,6 +378,7 @@ class WorkbenchTool(BaseTool):
         read_refs = (
             list(read_record_refs) if read_record_refs else [ref]
         )
+        broker_st = broker.status()
         return ToolResult(
             action_id=action_id,
             tool_id=self.spec().tool_id,
@@ -344,6 +393,12 @@ class WorkbenchTool(BaseTool):
                 "mode": "read", "job_id": job.job_id, "running": running,
                 "stdout_artifact": ref.artifact_id,
                 "exit_code": exit_code, "next_offset": offset + sum(len(c) for c in chunks),
+                "network_records": len(read_record_refs),
+                "network_record_refs": [item.artifact_id for item in read_record_refs],
+                "network_endpoints": read_endpoints,
+                "broker": broker_st,
+                "connections_remaining": broker_st.get("connections_remaining"),
+                "call_connections_remaining": broker_st.get("call_connections_remaining"),
                 "outcome_unknown": False, "target_status": None,
             },
             raw_complete=True,
@@ -407,10 +462,12 @@ class WorkbenchTool(BaseTool):
 
     # -- helpers ------------------------------------------------------------
 
-    def _write_script(self, workspace: Path, args: dict[str, Any]) -> Path:
-        script = str(args.get("script") or "").strip()
+    def _write_script(
+        self, workspace: Path, args: dict[str, Any], *, runtime: str = "python"
+    ) -> Path:
+        script = str(args.get("script") or args.get("command") or "").strip()
         if not script:
-            raise ValueError("script is required for exec/start")
+            raise ValueError("script or command is required for exec/start")
         ctf_dir = workspace / ".ctf"
         ctf_dir.mkdir(parents=True, exist_ok=True)
         # Helper lives in two places: /workspace/netsock.py is importable by
@@ -419,9 +476,14 @@ class WorkbenchTool(BaseTool):
         for helper in (workspace / _HELPER_NAME, ctf_dir / _HELPER_NAME):
             if not helper.exists():
                 helper.write_text(_HELPER_SOURCE, encoding="utf-8")
-        name = f"script_{uuid.uuid4().hex[:8]}.py"
+        proxy_dst = ctf_dir / "sandbox_proxy.py"
+        proxy_src = Path(__file__).resolve().parent / "sandbox_proxy.py"
+        if proxy_src.is_file():
+            proxy_dst.write_text(proxy_src.read_text(encoding="utf-8"), encoding="utf-8")
+        ext = ".sh" if runtime == "shell" else ".py"
+        name = f"script_{uuid.uuid4().hex[:8]}{ext}"
         path = workspace / name
-        path.write_text(script, encoding="utf-8")
+        path.write_text(script + "\n", encoding="utf-8")
         return path
 
     def _ensure_broker(self, ctx: ToolContext, workspace: Path) -> NetBroker:
@@ -439,12 +501,20 @@ class WorkbenchTool(BaseTool):
                     "ctf-wb-" + hashlib.sha256(ctx.run_id.encode()).hexdigest()[:12]
                 )
                 short_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                per_call_opt = ctx.options.get("workbench_max_connections_per_call")
+                per_min_opt = ctx.options.get("workbench_max_connections_per_minute")
                 broker = NetBroker(
                     socket_path=short_dir / "net.sock",
                     records_dir=workspace / ".ctf" / "records",
                     scope=ctx.scope,
                     scope_checker=ctx.scope_checker,
                     max_connections=int(ctx.options.get("workbench_max_connections", 256)),
+                    max_connections_per_call=(
+                        int(per_call_opt) if per_call_opt is not None else None
+                    ),
+                    max_connections_per_minute=(
+                        int(per_min_opt) if per_min_opt is not None else None
+                    ),
                     max_total_bytes=int(ctx.options.get("workbench_max_bytes", 33_554_432)),
                     max_connection_bytes=int(
                         ctx.options.get("workbench_max_connection_bytes", 4_194_304)
@@ -465,18 +535,20 @@ class WorkbenchTool(BaseTool):
 
     def _archive_broker_records(
         self, ctx: ToolContext, *, workspace: Path, broker: NetBroker
-    ) -> list[Any]:
+    ) -> tuple[list[Any], list[dict[str, Any]]]:
         """Persist completed broker connections as target-direct artifacts.
 
         The down-stream bytes are what the target actually sent to the
         script: archived verbatim (raw_complete when the exchange closed
         cleanly) so deterministic evidence scanning applies to script-made
-        traffic exactly as it does to tool-made traffic.  Returns the
-        ArtifactRef objects so callers can attach them to the result's
-        artifact_refs (the evidence identity of the action).
+        traffic exactly as it does to tool-made traffic.  Returns
+        ``(artifact_refs, network_endpoints_summary)`` so callers can attach
+        the refs to the result and expose discovered endpoints to the ROM
+        asset view without re-parsing every artifact.
         """
         refs: list[Any] = []
         ids: list[str] = []
+        endpoint_agg: dict[str, dict[str, Any]] = {}
         action_id = str(ctx.options.get("action_id")) or None
         for record in broker.finished_records():
             if record.get("archived"):
@@ -519,15 +591,34 @@ class WorkbenchTool(BaseTool):
             )
             refs.append(summary_ref)
             ids.append(summary_ref.artifact_id)
-            record["archived"] = True
+            broker.mark_archived(str(record["conn_id"]))
+
+            host = str(record.get("host") or "").strip().lower()
+            port = int(record.get("port") or 0)
+            if host and port > 0:
+                ep_key = f"{host}:{port}"
+                slot = endpoint_agg.get(ep_key)
+                if slot is None:
+                    slot = {
+                        "host": host,
+                        "port": port,
+                        "connected_ip": record.get("connected_ip"),
+                        "connections": 0,
+                        "up_bytes": 0,
+                        "down_bytes": 0,
+                    }
+                    endpoint_agg[ep_key] = slot
+                slot["connections"] += 1
+                slot["up_bytes"] += int(record.get("up_bytes") or 0)
+                slot["down_bytes"] += int(record.get("down_bytes") or 0)
         self._last_record_ids = ids
-        return refs
+        return refs, list(endpoint_agg.values())[:64]
 
     def _finish(
         self, ctx, workspace, broker, started, action_id, *, stdout, stderr,
         exit_code, outcome_unknown, summary, extra_preview: str | None = None,
     ) -> ToolResult:
-        record_refs = self._archive_broker_records(
+        record_refs, endpoints = self._archive_broker_records(
             ctx, workspace=workspace, broker=broker
         )
         parts = [
@@ -552,15 +643,19 @@ class WorkbenchTool(BaseTool):
             status = ToolResultStatus.OUTCOME_UNKNOWN
             error_code = "job_killed"
             error_message = "workbench job was killed before completion"
+        broker_st = broker.status()
         metadata = {
             **summary,
             "stdout_artifact": ref.artifact_id,
             "network_records": len(record_refs),
-            "network_truncated": int(broker.status().get("truncated_records", 0)),
+            "network_truncated": int(broker_st.get("truncated_records", 0)),
             "network_record_refs": [
                 item.artifact_id for item in record_refs
             ],
-            "broker": broker.status(),
+            "network_endpoints": endpoints,
+            "broker": broker_st,
+            "connections_remaining": broker_st.get("connections_remaining"),
+            "call_connections_remaining": broker_st.get("call_connections_remaining"),
             "outcome_unknown": outcome_unknown,
             "target_status": None,
         }

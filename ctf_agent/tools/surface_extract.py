@@ -6,6 +6,7 @@ import re
 from typing import Any, Iterable
 from urllib.parse import urljoin, urlsplit
 
+from ..assets import _valid_host
 from ..contracts import (
     ObservationSource,
     RetryPolicy,
@@ -155,12 +156,24 @@ class SurfaceExtractTool(BaseTool):
 
         def add_host(value: str) -> None:
             value = _clean(value).lower().strip(".")
-            if not value or not re.match(r"^[a-z0-9.-]+$", value):
+            if not _valid_host(value):
                 return
-            if value in {"localhost", "127.0.0.1"} or "." in value or "-" in value:
-                if value not in seen_hosts:
-                    seen_hosts.add(value)
-                    hosts.append(value)
+            if value not in seen_hosts:
+                seen_hosts.add(value)
+                hosts.append(value)
+
+        def add_host_port(raw_host: str, raw_port: int) -> None:
+            if not (0 < raw_port < 65536):
+                return
+            host_clean = _clean(raw_host).lower().strip(".")
+            if not _valid_host(host_clean):
+                return
+            if host_clean not in seen_hosts:
+                seen_hosts.add(host_clean)
+                hosts.append(host_clean)
+            if (host_clean, raw_port) not in seen_services:
+                seen_services.add((host_clean, raw_port))
+                services.append({"host": host_clean, "port": raw_port})
 
         # JSON bodies: walk string values so structured service lists become
         # host/service facts instead of staying buried in prose.
@@ -173,13 +186,7 @@ class SurfaceExtractTool(BaseTool):
                 for match in _URL_RE.finditer(value):
                     add_endpoint(match.group(0))
                 for match in _HOST_PORT_RE.finditer(value):
-                    host, port = match.group(1).lower(), int(match.group(2))
-                    if host not in seen_hosts:
-                        seen_hosts.add(host)
-                        hosts.append(host)
-                    if 0 < port < 65536 and (host, port) not in seen_services:
-                        seen_services.add((host, port))
-                        services.append({"host": host, "port": port})
+                    add_host_port(match.group(1), int(match.group(2)))
 
             def walk(node: Any, depth: int = 0) -> None:
                 if depth > 8:
@@ -187,17 +194,16 @@ class SurfaceExtractTool(BaseTool):
                 if isinstance(node, dict):
                     host = node.get("host") or node.get("hostname")
                     port = node.get("port")
-                    if isinstance(host, str) and re.match(
-                        r"^[A-Za-z0-9._-]+$", host.strip()
-                    ):
-                        value = host.strip().lower()
-                        if value not in seen_hosts:
-                            seen_hosts.add(value)
-                            hosts.append(value)
-                        if isinstance(port, int) and 0 < port < 65536:
-                            if (value, port) not in seen_services:
-                                seen_services.add((value, port))
-                                services.append({"host": value, "port": port})
+                    if isinstance(host, str):
+                        value = host.strip().lower().strip(".")
+                        if _valid_host(value):
+                            if value not in seen_hosts:
+                                seen_hosts.add(value)
+                                hosts.append(value)
+                            if isinstance(port, int) and 0 < port < 65536:
+                                if (value, port) not in seen_services:
+                                    seen_services.add((value, port))
+                                    services.append({"host": value, "port": port})
                     for item in node.values():
                         walk(item, depth + 1)
                 elif isinstance(node, list):
@@ -212,13 +218,7 @@ class SurfaceExtractTool(BaseTool):
         for match in _PATH_RE.finditer(text):
             add_endpoint(match.group(1))
         for match in _HOST_PORT_RE.finditer(text):
-            host, port = match.group(1).lower(), int(match.group(2))
-            if host not in seen_hosts:
-                seen_hosts.add(host)
-                hosts.append(host)
-            if 0 < port < 65536 and (host, port) not in seen_services:
-                seen_services.add((host, port))
-                services.append({"host": host, "port": port})
+            add_host_port(match.group(1), int(match.group(2)))
 
         endpoints = endpoints[:max_items]
         hosts = hosts[:max_items]

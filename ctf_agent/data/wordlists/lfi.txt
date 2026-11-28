@@ -11,3 +11,5 @@ php://filter/convert.base64-encode/resource=index.php
 /app/app.py
 /app/main.py
 /var/log/app/app.log
+/proc/self/mountinfo
+/proc/mounts

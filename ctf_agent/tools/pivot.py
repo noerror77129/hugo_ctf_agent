@@ -28,6 +28,7 @@ from ..contracts import (
 from ..redaction import decode_preview, redact_url
 from ..timeutil import utc_now
 from .base import BaseTool
+from .output_framing import extract_framed_output, frame_command, head_tail_preview
 
 
 def _checked_headers(value: Any) -> dict[str, str]:
@@ -84,6 +85,7 @@ class _PivotBase(BaseTool):
         request_url: str,
         metadata: dict[str, Any],
         truncated: bool,
+        preview_override: str | None = None,
     ) -> ToolResult:
         ref = self._write_artifact(
             ctx,
@@ -94,9 +96,24 @@ class _PivotBase(BaseTool):
             max_output_bytes=self.spec().max_output_bytes,
             truncated=truncated,
         )
-        preview = decode_preview(
-            body, content_type, self.spec().max_preview_bytes
-        )
+        max_preview = self.spec().max_preview_bytes
+        if preview_override is not None:
+            preview = head_tail_preview(preview_override, max_preview)
+        else:
+            ctype = (content_type or "").lower()
+            is_text = (
+                any(
+                    tok in ctype
+                    for tok in ("text/", "json", "xml", "javascript", "html")
+                )
+                or (not ctype and b"\x00" not in body[:4096])
+            )
+            if is_text and len(body) > max_preview:
+                preview = head_tail_preview(
+                    body.decode("utf-8", "replace"), max_preview
+                )
+            else:
+                preview = decode_preview(body, content_type, max_preview)
         finished = utc_now()
         return ToolResult(
             action_id=action_id,
@@ -174,6 +191,10 @@ class TargetExecTool(_PivotBase):
                             "maxLength": 512,
                             "description": "optional marker expected in the command output",
                         },
+                        "frame_output": {
+                            "type": "boolean",
+                            "description": "wrap command with start/end markers to extract clean stdout into preview",
+                        },
                         "verify_tls": {"type": "boolean"},
                         "timeout_seconds": {"type": "number", "minimum": 0.1, "maximum": 120},
                     },
@@ -219,11 +240,17 @@ class TargetExecTool(_PivotBase):
                 message="url or body_template must contain {cmd}",
                 started_at=started,
             )
+        use_framing = bool(args.get("frame_output"))
+        start_marker = ""
+        end_marker = ""
+        sent_command = command
+        if use_framing:
+            sent_command, start_marker, end_marker = frame_command(command)
         encoding = str(args.get("encoding") or "url")
         encoded = (
-            base64.b64encode(command.encode()).decode()
+            base64.b64encode(sent_command.encode()).decode()
             if encoding == "base64"
-            else quote(command, safe="")
+            else quote(sent_command, safe="")
         )
         url = _substitute(template, {"cmd": encoded})
         request_body = (
@@ -261,13 +288,30 @@ class TargetExecTool(_PivotBase):
                 ) as response:
                     body, truncated = _read_capped(response, self.spec().max_output_bytes)
                     body_sha = hashlib.sha256(body).hexdigest()
+                    body_text = body.decode("utf-8", "replace")
+                    extracted = (
+                        extract_framed_output(body_text, start_marker, end_marker)
+                        if use_framing
+                        else None
+                    )
                     expect = args.get("expect_contains")
                     baseline = args.get("baseline_sha256")
                     confirmed = None
                     if expect is not None:
-                        confirmed = str(expect) in body.decode("utf-8", "replace")
+                        check_text = extracted if extracted is not None else body_text
+                        confirmed = str(expect) in check_text
                     elif baseline:
                         confirmed = body_sha != str(baseline)
+                    extra_meta: dict[str, Any] = {
+                        "method": method,
+                        "target_side_execution": True,
+                        "execution_confirmed": confirmed,
+                        "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
+                        "command_bytes": len(command),
+                        "encoding": encoding,
+                    }
+                    if use_framing:
+                        extra_meta["framed_output_extracted"] = extracted is not None
                     return self._result(
                         ctx,
                         action_id,
@@ -276,15 +320,9 @@ class TargetExecTool(_PivotBase):
                         content_type=response.headers.get("content-type", ""),
                         status_code=response.status_code,
                         request_url=url,
-                        metadata={
-                            "method": method,
-                            "target_side_execution": True,
-                            "execution_confirmed": confirmed,
-                            "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
-                            "command_bytes": len(command),
-                            "encoding": encoding,
-                        },
+                        metadata=extra_meta,
                         truncated=truncated,
+                        preview_override=extracted,
                     )
         except httpx.TimeoutException as exc:
             return self._error(
