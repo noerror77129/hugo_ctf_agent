@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "max_wall_seconds": 2400,
+  "flag_idle_seconds": 2400,
+  "max_model_tokens": 6000000,
+  "max_model_tokens_per_flag": 6000000,
+  "max_model_calls": 600,
+  "max_model_cost": null,
+  "max_tool_calls": 600,
+  "max_tool_calls_per_task": 600,
+  "max_submissions": 20,
+  "max_inspect_decisions": 40,
+  "max_decisions": 300
+}
