@@ -13,11 +13,15 @@ def open_readonly(db_path: str | Path) -> sqlite3.Connection:
     """Open an existing SQLite blackboard in strict read-only mode.
 
     Never creates files, alters tables, sets PRAGMAs, or changes permissions.
+    When no active ``-wal`` sidecar exists, opens with ``immutable=1`` so
+    SQLite does not create ``-wal``/``-shm`` files for quiescent WAL-mode DBs.
     """
     resolved = Path(db_path).expanduser().resolve()
     if not resolved.exists():
         raise FileNotFoundError(f"database not found: {resolved}")
-    uri = f"file:{quote(str(resolved))}?mode=ro"
+    has_wal = Path(str(resolved) + "-wal").exists()
+    params = "mode=ro" if has_wal else "mode=ro&immutable=1"
+    uri = f"file:{quote(str(resolved))}?{params}"
     conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn

@@ -710,8 +710,10 @@ def read_export_rows(
 
     artifacts_out: list[dict[str, Any]] = []
     if "artifacts" in present:
+        art_cols = table_columns(conn, "artifacts")
+        art_order = "collected_at" if "collected_at" in art_cols else ("created_at" if "created_at" in art_cols else "artifact_id")
         for art in conn.execute(
-            "SELECT * FROM artifacts WHERE run_id = ? ORDER BY collected_at", (run_id,)
+            f"SELECT * FROM artifacts WHERE run_id = ? ORDER BY {art_order}", (run_id,)
         ):
             artifacts_out.append(
                 {
