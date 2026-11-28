@@ -352,6 +352,9 @@ class Budget(_Base):
     flag_idle_seconds: int | None = Field(default=None, gt=0)
     competition_deadline: datetime | None = None
     max_model_tokens: int
+    # Optional renewable token window: each newly accepted official flag resets
+    # the window, so a multi-flag run gets a fresh allowance per flag.
+    max_model_tokens_per_flag: int | None = Field(default=None, gt=0)
     max_model_calls: int = 200
     max_model_cost: float | None = None
     max_tool_calls: int

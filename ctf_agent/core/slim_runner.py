@@ -633,6 +633,8 @@ class SlimRunner:
         self._seen_body_hashes: set[str] = set()
         self._accepted_new_flags: int = 0
         self._tool_calls_count: int = 0
+        # Renewable per-flag token window (multi-flag runs get 4M per flag).
+        self._tokens_at_last_flag: int | None = None
         self._task = self._ensure_session_task()
         self._tool_map, self._tool_schemas = self._select_tools()
 
@@ -698,6 +700,25 @@ class SlimRunner:
             "completed": self._run.official_is_completed,
         }
 
+    def _usage_tokens(self) -> int:
+        try:
+            return int(self.board.usage_totals(self.run_id).total_tokens or 0)
+        except Exception:
+            return 0
+
+    def _reset_flag_token_window(self) -> None:
+        """Start a fresh per-flag token allowance after an accepted flag."""
+        self._tokens_at_last_flag = self._usage_tokens()
+
+    def _per_flag_tokens_exhausted(self) -> bool:
+        limit = getattr(self._run.budget, "max_model_tokens_per_flag", None)
+        if not limit:
+            return False
+        if self._tokens_at_last_flag is None:
+            self._tokens_at_last_flag = self._usage_tokens()
+        used = self._usage_tokens() - self._tokens_at_last_flag
+        return used >= int(limit)
+
     def _check_control_or_budget(self) -> tuple[RunStatus, str] | None:
         self._run = self.board.get_run(self.run_id)
         if self._run.official_is_completed or (
@@ -712,6 +733,8 @@ class SlimRunner:
         budget = self.board.budget_state(self.run_id)
         if budget.exhausted:
             return RunStatus.EXHAUSTED, budget.exhausted_reason or "budget_exhausted"
+        if self._per_flag_tokens_exhausted():
+            return RunStatus.EXHAUSTED, "model_tokens_per_flag"
         return None
 
     def _initial_user_message(self) -> str:
@@ -1508,6 +1531,9 @@ class SlimRunner:
                 )
                 if receipt.status == SubmissionStatus.ACCEPTED:
                     self._accepted_new_flags += max(1, int(receipt.new_flag_count or 0))
+                    # Multi-flag runs: every accepted flag refreshes the token
+                    # window as well as the flag-idle clock.
+                    self._reset_flag_token_window()
                     flag_notes.append(
                         f"OFFICIAL FLAG ACCEPTED (+{receipt.new_flag_count}); "
                         f"progress={self._run.official_correct_flag_count}/{self._run.official_flag_count}"
@@ -1537,6 +1563,7 @@ class SlimRunner:
             self._run = self.board.get_run(self.run_id)
         if not self.board.list_submissions(self.run_id):
             self._sync_initial_progress()
+        self._tokens_at_last_flag = self._usage_tokens()
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SLIM_SYSTEM_PROMPT},
