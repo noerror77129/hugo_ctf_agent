@@ -1,8 +1,8 @@
-"""Scripted model gateway for M0, evaluation fixtures and tests."""
+"""Scripted model gateway for offline evaluation fixtures and tests."""
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from ..contracts import ModelResponse, UsageReservation
@@ -24,12 +24,16 @@ class ScriptedModelGateway:
         self.queue: list[ScriptedItem] = []
         self.prompts: list[dict[str, Any]] = []
         self.usage_store = usage_store
-        # Optional roles let the executor enable the independent progress
-        # audit in tests without a real ModelsConfig.
         self.roles: set[str] = {"prime_minister", "executor"}
 
-    def add(self, role: str, payload: str | dict[str, Any], *,
-            expect_contains: str | None = None, fail: str | None = None) -> "ScriptedModelGateway":
+    def add(
+        self,
+        role: str,
+        payload: str | dict[str, Any],
+        *,
+        expect_contains: str | None = None,
+        fail: str | None = None,
+    ) -> "ScriptedModelGateway":
         text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         self.queue.append(
             ScriptedItem(role=role, payload=text, expect_contains=expect_contains, fail=fail)
@@ -40,7 +44,7 @@ class ScriptedModelGateway:
         self,
         *,
         role: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         purpose: str,
         run_id: str,
         task_id: str | None = None,
@@ -48,6 +52,8 @@ class ScriptedModelGateway:
         cost_budget_active: bool = False,
         max_output_tokens: int | None = None,
         timeout_seconds: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> ModelResponse:
         self.prompts.append(
             {
@@ -55,10 +61,19 @@ class ScriptedModelGateway:
                 "purpose": purpose,
                 "task_id": task_id,
                 "messages": messages,
+                "tools": tools,
             }
         )
         index = next((i for i, item in enumerate(self.queue) if item.role == role), None)
         if index is None:
+            if tools is not None:
+                return ModelResponse(
+                    text="done",
+                    tool_calls=[],
+                    model_alias="fake",
+                    provider="fake",
+                    request_id="fake-" + new_id("usage"),
+                )
             raise ModelError(f"scripted model has no response for role {role}")
         item = self.queue.pop(index)
         joined = "\n".join(str(message.get("content", "")) for message in messages)
@@ -94,8 +109,36 @@ class ScriptedModelGateway:
                 request_id="fake-" + new_id("usage"),
                 latency_ms=0,
             )
+
+        tool_calls: list[dict[str, Any]] = []
+        text = item.payload
+        if tools is not None:
+            try:
+                parsed = json.loads(item.payload)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("tool_calls"), list):
+                    tool_calls = parsed["tool_calls"]
+                    text = str(parsed.get("text") or "")
+                elif parsed.get("kind") == "tool_call" and parsed.get("tool_id"):
+                    tool_calls = [
+                        {
+                            "id": "call_" + new_id("act")[-8:],
+                            "name": str(parsed["tool_id"]).replace(".", "_"),
+                            "arguments_raw": json.dumps(
+                                parsed.get("arguments") or {}, ensure_ascii=False
+                            ),
+                        }
+                    ]
+                    text = ""
+                elif parsed.get("kind") in {"done", "finish"}:
+                    text = str(parsed.get("summary") or parsed.get("reason") or "done")
+                    tool_calls = []
+
         return ModelResponse(
-            text=item.payload,
+            text=text,
+            tool_calls=tool_calls,
             model_alias="fake",
             provider="fake",
             request_id="fake-" + new_id("usage"),

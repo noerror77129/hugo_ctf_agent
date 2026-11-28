@@ -135,8 +135,11 @@ def _execute_case(case: dict[str, Any], errors: list[str]) -> dict[str, Any]:
     )
     script = ScriptedModelGateway()
     for item in case.get("model_script") or []:
+        role = str(item.get("role") or "executor")
+        if role != "executor":
+            continue
         script.add(
-            str(item["role"]),
+            "executor",
             item["response"],
             expect_contains=item.get("expect_contains"),
         )

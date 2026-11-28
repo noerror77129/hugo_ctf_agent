@@ -1,13 +1,23 @@
-from .prime_minister import PrimeMinister
-from .runner import ObservationSinkImpl, Runner, RunnerDeps, RunOutcome
+from .slim_runner import (
+    RunOutcome,
+    ScopedArtifactReader,
+    ScopedArtifactSink,
+    SlimRunner,
+    SlimRunnerDeps,
+)
 from .state import is_complete, new_flags_this_run
 
+Runner = SlimRunner
+RunnerDeps = SlimRunnerDeps
+
 __all__ = [
-    "ObservationSinkImpl",
-    "PrimeMinister",
     "RunOutcome",
     "Runner",
     "RunnerDeps",
+    "ScopedArtifactReader",
+    "ScopedArtifactSink",
+    "SlimRunner",
+    "SlimRunnerDeps",
     "is_complete",
     "new_flags_this_run",
 ]

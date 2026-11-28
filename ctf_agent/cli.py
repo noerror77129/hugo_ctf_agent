@@ -19,7 +19,6 @@ from .blackboard.db import open_readonly
 from .blackboard.reporting import project_status_readonly, read_export_rows
 from .blackboard.store import Blackboard
 from .bootstrap import (
-    build_live_runner,
     build_platform_from_config,
     build_scope_checker,
     build_slim_runner,
@@ -27,20 +26,15 @@ from .bootstrap import (
 )
 from .config import LoadedConfig, load_budget, load_config, load_scope
 from .contracts import (
-    BudgetState,
     ChallengeProgress,
     ChallengeSpec,
-    Run,
     RunStatus,
-    SubmissionStatus,
 )
-from .core.state import new_flags_this_run
 from .errors import ConfigError, CtfAgentError, exit_code_for
 from .jsonutil import sha256_hex
 from .logging import configure_logging
 from .platform.base import platform_host_port, platform_session_key
-from .redaction import redact_obj, redact_text, redact_url
-from .timeutil import to_iso
+from .redaction import redact_obj, redact_text
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -62,7 +56,12 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--carryover-run")
     run.add_argument("--carryover-ref", action="append", default=[])
     run.add_argument("--carryover-cross-instance", action="store_true")
-    run.add_argument("--mode", choices=["default", "slim"], default="default")
+    run.add_argument(
+        "--mode",
+        choices=["slim"],
+        default="slim",
+        help="execution core (slim single-loop)",
+    )
 
     status = sub.add_parser("status", help="show a run summary")
     status.add_argument("run_id")
@@ -83,7 +82,7 @@ def _parser() -> argparse.ArgumentParser:
     resume.add_argument("run_id")
     resume.add_argument("--config")
     resume.add_argument("--state-dir", default="runs")
-    resume.add_argument("--mode", choices=["default", "slim"], default="default")
+    resume.add_argument("--mode", choices=["slim"], default="slim")
 
     export = sub.add_parser("export", help="export redacted run records")
     export.add_argument("run_id")
@@ -98,27 +97,6 @@ def _parser() -> argparse.ArgumentParser:
     hint = sub.add_parser("hint", help="operator-only platform hint lookup (may reduce score)")
     hint.add_argument("--config", required=True)
     hint.add_argument("--challenge", required=True)
-
-    memory = sub.add_parser("memory", help="review and inspect generic Hanlin methods (offline)")
-    memory_sub = memory.add_subparsers(dest="memory_command", required=True)
-    for name in ("list", "show", "search", "capture", "propose", "publish", "reject", "retire"):
-        command = memory_sub.add_parser(name)
-        command.add_argument("--config")
-        command.add_argument("--state-dir", default="runs")
-        if name in {"show", "publish", "reject", "retire"}:
-            command.add_argument("memory_id")
-        if name in {"capture", "propose"}:
-            command.add_argument("run_id")
-        if name == "list":
-            command.add_argument("--status", choices=["quarantined", "published", "rejected", "retired"])
-        if name == "search":
-            command.add_argument("--query", required=True)
-            command.add_argument("--run-id")
-        if name == "propose":
-            command.add_argument("--file", required=True)
-        if name in {"publish", "reject", "retire"}:
-            command.add_argument("--reviewer", required=True)
-            command.add_argument("--note", required=True)
     return parser
 
 
@@ -257,6 +235,7 @@ def _run_command(args: argparse.Namespace) -> int:
             metadata={
                 "config_path": str(loaded.agent_path),
                 "platform_session": session_key,
+                "runner_mode": "slim",
             },
         )
         if platform is not None and found_challenge is not None:
@@ -277,23 +256,13 @@ def _run_command(args: argparse.Namespace) -> int:
             )
         with _run_lease(board.state_dir, run.run_id):
             print(json.dumps({"run_id": run.run_id, "state_dir": str(board.state_dir)}), flush=True)
-            if getattr(args, "mode", "default") == "slim":
-                runner = build_slim_runner(
-                    loaded=loaded,
-                    board=board,
-                    run=run,
-                    platform=platform,
-                    cleanup=cleanup,
-                )
-            else:
-                runner = build_live_runner(
-                    loaded=loaded,
-                    board=board,
-                    run=run,
-                    platform=platform,
-                    cleanup=cleanup,
-                    success_criteria=loaded.agent.success_criteria,
-                )
+            runner = build_slim_runner(
+                loaded=loaded,
+                board=board,
+                run=run,
+                platform=platform,
+                cleanup=cleanup,
+            )
             outcome = runner.run()
             _print(outcome.__dict__)
             return _exit_for_status(outcome.status)
@@ -366,12 +335,7 @@ def _resume_locked(args: argparse.Namespace, board: Blackboard,
     if platform is not None and getattr(loaded.platform, "manage_instances", False):
         code = run.challenge_id
         cleanup = lambda: platform.close(code)
-    builder = (
-        build_slim_runner
-        if getattr(args, "mode", "default") == "slim"
-        else build_live_runner
-    )
-    runner = builder(
+    runner = build_slim_runner(
         loaded=loaded,
         board=board,
         run=board.get_run(run.run_id),
@@ -435,51 +399,6 @@ def _hint_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _memory_command(args: argparse.Namespace) -> int:
-    from .config import MemoryConfig
-    from .memory.service import HanlinMemory
-
-    board, loaded = _board_from_args(args)
-    try:
-        config = loaded.agent.memory if loaded else MemoryConfig()
-        service = HanlinMemory(board, config.model_copy(update={"enabled": True}))
-        command = args.memory_command
-        if command == "list":
-            _print(service.store.entries(args.status))
-        elif command == "show":
-            entry = service.store.get(args.memory_id)
-            entry["sources"] = [
-                {key: value for key, value in source.items() if key != "provenance_json"}
-                for source in service.store.sources(args.memory_id)
-            ]
-            _print(entry)
-        elif command == "search":
-            _print([
-                item.model_dump(mode="json")
-                for item in service.search(args.query, run_id=args.run_id)
-            ])
-        elif command == "capture":
-            _print({"memory_ids": service.capture_run(args.run_id), "status": "quarantined"})
-        elif command == "propose":
-            try:
-                path = Path(args.file)
-                if path.stat().st_size > 65536:
-                    raise ConfigError("method proposal exceeds 64 KiB")
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise ConfigError("cannot read method proposal JSON") from exc
-            memory_id = service.propose(args.run_id, value)
-            _print(service.store.get(memory_id))
-        else:
-            status = {"publish": "published", "reject": "rejected", "retire": "retired"}[command]
-            _print(service.review(
-                args.memory_id, status, reviewer=args.reviewer, note=args.note,
-            ))
-        return 0
-    finally:
-        board.close()
-
-
 def _exit_for_status(status: str) -> int:
     if status == "completed":
         return 0
@@ -492,8 +411,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
-        if args.command == "memory":
-            return _memory_command(args)
         if args.command == "run":
             return _run_command(args)
         if args.command == "status":
@@ -537,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
                     _print(_status_payload(board, args.run_id))
                     return 2
                 if run.status in {RunStatus.CREATED, RunStatus.PAUSED, RunStatus.BLOCKED}:
-                    board.transition(args.run_id, RunStatus.STOPPED, "stop_requested")
+                    board.transition(run.run_id, RunStatus.STOPPED, "stop_requested")
                     if loaded is None:
                         config_path = run.config_path or run.metadata.get("config_path")
                         if config_path:
@@ -561,15 +478,25 @@ def main(argv: list[str] | None = None) -> int:
             from .evaluation import run_suite
 
             report = run_suite(args.suite, args.out)
-            _print(report)
-            return 0 if report.get("passed", False) else 2
+            _print(
+                {
+                    "suite": report["suite"],
+                    "passed": report["passed"],
+                    "cases": len(report["cases"]),
+                    "out": str(Path(args.out).expanduser()),
+                }
+            )
+            return 0 if report["passed"] else 2
         if args.command == "hint":
             return _hint_command(args)
-        parser.error("unknown command")
-        return 3
+        raise ConfigError(f"unknown command: {args.command}")
     except CtfAgentError as exc:
-        print(redact_text(f"{exc.code}: {exc}"), file=sys.stderr)
+        print(f"error ({exc.code}): {redact_text(str(exc))}", file=sys.stderr)
         return exit_code_for(exc)
     except Exception as exc:
-        print(redact_text(f"internal_error: {exc}"), file=sys.stderr)
+        print(f"internal error: {redact_text(str(exc))}", file=sys.stderr)
         return 4
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -39,6 +39,7 @@ from ..contracts import (
 )
 from ..cookies import OriginCookieJar
 from ..errors import (
+    ArtifactAccessError,
     BudgetExhausted,
     ModelDeadlineExhausted,
     ModelError,
@@ -50,9 +51,61 @@ from ..jsonutil import canonical_json, sha256_hex
 from ..redaction import redact_obj, redact_text, truncate_for_prompt
 from ..timeutil import to_iso, utc_now
 from ..tool_context import ToolContext
-from .runner import RunOutcome, ScopedArtifactReader, ScopedArtifactSink
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RunOutcome:
+    run_id: str
+    status: str
+    reason: str
+    accepted_new_flags: int = 0
+    tool_calls: int = 0
+
+
+class ScopedArtifactReader:
+    def __init__(self, board: Any, run_id: str, allowed_external_ids: set[str]):
+        self.board = board
+        self.run_id = run_id
+        self.allowed = allowed_external_ids
+
+    def get_ref(self, artifact_id: str):
+        ref = self.board.get_artifact_ref(artifact_id)
+        if ref.run_id != self.run_id and artifact_id not in self.allowed:
+            raise ArtifactAccessError("artifact belongs to another run and was not carried over")
+        return ref
+
+    def read(self, artifact_id: str, offset_bytes: int = 0, limit_bytes: int = 65536) -> bytes:
+        self.get_ref(artifact_id)
+        return self.board.read_artifact(
+            artifact_id,
+            run_id=self.run_id,
+            offset_bytes=offset_bytes,
+            limit_bytes=limit_bytes,
+            allowed_external_ids=self.allowed,
+        )
+
+    def preview(self, artifact_id: str, max_bytes: int = 1024) -> str:
+        self.get_ref(artifact_id)
+        return self.board.artifacts.preview(
+            artifact_id,
+            run_id=self.run_id,
+            max_bytes=max_bytes,
+            allowed_external_ids=self.allowed,
+        )
+
+
+class ScopedArtifactSink:
+    def __init__(self, board: Any, run_id: str, instance_id: str):
+        self.board = board
+        self.run_id = run_id
+        self.instance_id = instance_id
+
+    def put_chunks(self, chunks, **kwargs):
+        kwargs["run_id"] = self.run_id
+        kwargs["instance_id"] = self.instance_id
+        return self.board.artifacts.put_chunks(chunks, **kwargs)
 
 
 def _collect_tainted_strings(value: Any, *, _depth: int = 0) -> list[str]:
@@ -621,6 +674,8 @@ class SlimRunner:
             and self.deps.catalog.has(SLIM_OPTIONAL_SSH_TOOL_ID)
         ):
             names.append(SLIM_OPTIONAL_SSH_TOOL_ID)
+        if self.deps.catalog.has("fixture.replay"):
+            names.append("fixture.replay")
         tool_map: dict[str, Any] = {}
         schemas: list[dict[str, Any]] = []
         for tool_id in names:
@@ -1477,6 +1532,9 @@ class SlimRunner:
         elif self._run.status == RunStatus.PAUSED:
             self.board.transition(self.run_id, RunStatus.RUNNING, "slim_resume")
         self._run = self.board.get_run(self.run_id)
+        if self.deps.submitter is not None:
+            self.deps.submitter.reconcile_pending(self._run)
+            self._run = self.board.get_run(self.run_id)
         if not self.board.list_submissions(self.run_id):
             self._sync_initial_progress()
 
@@ -1484,6 +1542,23 @@ class SlimRunner:
             {"role": "system", "content": SLIM_SYSTEM_PROMPT},
             {"role": "user", "content": self._initial_user_message()},
         ]
+        prior_actions = self.board.list_actions(self.run_id)
+        unknown_prior = [
+            f"{a['action_id']} ({a['tool_id']})"
+            for a in prior_actions
+            if a.get("status") == ActionStatus.OUTCOME_UNKNOWN.value
+        ]
+        if unknown_prior:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "断点恢复提示：以下先前动作处于 outcome_unknown（外部副作用未确认），"
+                        "禁止盲目重放，请先核对目标状态再继续推进："
+                        + ", ".join(unknown_prior[:10])
+                    ),
+                }
+            )
         if self._notes_text:
             messages.append(
                 {

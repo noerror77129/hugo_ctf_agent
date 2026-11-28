@@ -1,4 +1,4 @@
-"""Composition root.
+"""Composition root for the slim execution core.
 
 Concrete adapters are constructed here; the runner only receives interfaces.
 """
@@ -18,13 +18,9 @@ from .contracts import (
     Scope,
     SuccessCriteria,
 )
-from .core.prime_minister import PrimeMinister
-from .core.runner import Runner, RunnerDeps
 from .core.slim_runner import SlimRunner, SlimRunnerDeps
 from .errors import ConfigError
-from .executor.executor import LlmExecutor
 from .ids import new_id
-from .memory.service import HanlinMemory
 from .models.fake import ScriptedModelGateway
 from .models.router import ModelRouter
 from .platform.base import platform_host_port
@@ -32,42 +28,15 @@ from .platform.extractor import RegexFlagExtractor
 from .platform.mock import MockPlatform
 from .platform.submitter import SubmitterImpl
 from .platform.tsec import TsecClient
-from .policy.assessor import Assessor
-from .policy.precheck import Prechecker
 from .policy.scope import ScopeChecker
 from .tools.artifact_read import ArtifactReadTool
-from .tools.credential_candidates import CredentialCandidatesTool
-from .tools.credential_test import CredentialTestTool
-from .tools.db_query import DbQueryTool
-from .tools.discovery import HttpDiscoverTool
 from .tools.fixture_replay import FixtureReplayTool
-from .tools.http_download import HttpDownloadTool
-from .tools.http_lfi import HttpLfiTool
-from .tools.http_probe import HttpProbeTool
 from .tools.http_request import HttpRequestTool
-from .tools.js_endpoints import JsEndpointTool
-from .tools.log_poison import LogPoisonTool
-from .tools.net_discover import NetDiscoverTool
 from .tools.notes import NotesUpdateTool
-from .tools.privesc_check import PrivescCheckTool
-from .tools.kb import KbReadTool, KbSearchTool
-from .tools.local_command import LocalCommandTool
-from .tools.local_python import LocalPythonTool
-from .tools.local_analysis import LocalAnalysisTool
-from .tools.response_compare import ResponseCompareTool
-from .tools.redis_command import RedisCommandTool
 from .tools.registry import ToolRegistry
-from .tools.session_tool import TargetSessionTool
 from .tools.ssh_exec import SshExecTool
-from .tools.ssh_session import SshSessionTool
-from .tools.surface_extract import SurfaceExtractTool
-from .tools.target_file import TargetFileTool
-from .tools.target_process import TargetProcessTool
-from .tools.tcp_exchange import TcpExchangeTool
-from .tools.tcp_port_scan import TcpPortScanTool
-from .tools.workbench import WorkbenchTool
-from .tools.todo_write import TodoWriteTool
 from .tools.wordlists import WordlistTool
+from .tools.workbench import WorkbenchTool
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -76,71 +45,25 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 def build_catalog(
     *,
     profile: str = "production",
-    enable_local_command: bool = False,
-    enable_local_python: bool = False,
-    enable_local_analysis: bool = False,
-    enable_workbench: bool = False,
-    enable_pivot: bool = False,
-    enable_web_rce: bool = False,
+    enable_workbench: bool = True,
+    enable_notes: bool = True,
     enable_ssh: bool = False,
-    enable_credential_test: bool = False,
-    enable_privesc: bool = False,
-    enable_net_discover: bool = False,
-    enable_session: bool = False,
-    enable_db: bool = False,
-    enable_notes: bool = False,
     fixture_responses: dict[str, dict[str, Any]] | None = None,
     strict_contracts: bool = True,
+    **_ignored: Any,
 ) -> ToolRegistry:
-    tools = [
+    """Build the narrow orthogonal tool catalog (<= 6 production primitives)."""
+    tools: list[Any] = [
         HttpRequestTool(),
-        HttpDownloadTool(),
         ArtifactReadTool(),
-        HttpLfiTool(),
-        HttpDiscoverTool(),
-        HttpProbeTool(),
-        JsEndpointTool(),
-        KbSearchTool(),
-        KbReadTool(),
-        SurfaceExtractTool(),
-        TodoWriteTool(),
         WordlistTool(),
-        TcpExchangeTool(),
-        TcpPortScanTool(),
-        RedisCommandTool(),
     ]
-    if enable_local_command:
-        tools.append(LocalCommandTool())
-    if enable_local_python:
-        tools.append(LocalPythonTool())
     if enable_workbench:
         tools.append(WorkbenchTool())
-    if enable_web_rce:
-        tools.append(LogPoisonTool())
-    if enable_ssh:
-        tools.extend([SshExecTool(), SshSessionTool()])
-    if enable_credential_test:
-        tools.extend([CredentialTestTool(), CredentialCandidatesTool()])
-    if enable_privesc:
-        tools.append(PrivescCheckTool())
-    if enable_net_discover:
-        tools.append(NetDiscoverTool())
-    if enable_session:
-        tools.append(TargetSessionTool())
-    if enable_db:
-        tools.append(DbQueryTool())
     if enable_notes:
         tools.append(NotesUpdateTool())
-    if enable_pivot:
-        from .tools.pivot import PivotHttpTool, TargetExecTool
-        from .tools.pivot_forward import PivotForwardTool
-
-        tools.extend([
-            TargetExecTool(), PivotHttpTool(), PivotForwardTool(),
-            TargetFileTool(), TargetProcessTool(),
-        ])
-    if enable_local_analysis:
-        tools.extend([LocalAnalysisTool(), ResponseCompareTool()])
+    if enable_ssh:
+        tools.append(SshExecTool())
     if profile == "test":
         tools.append(FixtureReplayTool(fixture_responses or {}))
     return ToolRegistry(
@@ -188,68 +111,6 @@ def build_platform_from_config(platform_config: PlatformConfig | None) -> Any | 
 
 def build_scope_checker(reserved_hosts: set[str] | None = None) -> ScopeChecker:
     return ScopeChecker(reserved_hosts or set())
-
-
-def build_prechecker(
-    *,
-    scope_checker: ScopeChecker,
-    board: Blackboard,
-    run: Run,
-    config: Any,
-) -> Prechecker:
-    def known_artifact(artifact_id: str) -> bool:
-        try:
-            ref = board.get_artifact_ref(artifact_id)
-        except Exception:
-            return False
-        return ref.run_id == run.run_id or artifact_id in run.carryover_refs
-
-    high_risk: set[str] = set()
-    if config.enable_local_command:
-        high_risk.add("local.command")
-    if getattr(config, "enable_local_python", False):
-        high_risk.add("local.python")
-    if getattr(config, "enable_workbench", False):
-        high_risk.add("workbench.run")
-    if getattr(config, "enable_web_rce", False):
-        high_risk.add("web.log_poison")
-    if getattr(config, "enable_ssh", False):
-        high_risk.update({"ssh.exec", "ssh.session"})
-    if getattr(config, "enable_pivot", False):
-        high_risk.update({
-            "target.exec", "pivot.http", "pivot.forward",
-            "target.file", "target.process",
-        })
-    if getattr(config, "enable_credential_test", False):
-        high_risk.add("credential.test")
-    if getattr(config, "enable_privesc", False):
-        high_risk.add("privesc.check")
-    if getattr(config, "enable_net_discover", False):
-        high_risk.add("net.discover")
-    if getattr(config, "enable_session", False):
-        high_risk.add("target.session")
-    if getattr(config, "enable_db", False):
-        high_risk.add("db.query")
-    return Prechecker(
-        scope_checker,
-        known_artifact=known_artifact,
-        allowed_high_risk_tools=high_risk,
-        local_command_allowlist=set(config.local_command_allowlist),
-    )
-
-
-def build_assessor(board: Blackboard) -> Assessor:
-    def lookup(artifact_id: str):
-        try:
-            return board.get_artifact_ref(artifact_id)
-        except Exception:
-            return None
-
-    return Assessor(
-        artifact_lookup=lookup,
-        artifact_taint=board.get_artifact_tainted,
-        taint_store=board,
-    )
 
 
 def _scope_signature(scope: Scope) -> tuple:
@@ -353,77 +214,6 @@ def create_run(
     return board.create_run(run)
 
 
-def build_live_runner(
-    *,
-    loaded: LoadedConfig,
-    board: Blackboard,
-    run: Run,
-    platform: Any | None,
-    cleanup: Callable[[], None] | None = None,
-    success_criteria: SuccessCriteria | None = None,
-    memory: Any | None = None,
-    transport_factory: Callable[[str], Any] | None = None,
-) -> Runner:
-    if loaded.models is None:
-        raise ConfigError("a model configuration is required for live runs")
-    catalog = build_catalog(
-        profile=loaded.agent.tool_profile,
-        enable_local_command=loaded.agent.enable_local_command,
-        enable_local_python=loaded.agent.enable_local_python,
-        enable_local_analysis=loaded.agent.enable_local_analysis,
-        enable_workbench=bool(getattr(loaded.agent, "enable_workbench", False)),
-        enable_pivot=bool(getattr(loaded.agent, "enable_pivot", False)),
-        enable_web_rce=bool(getattr(loaded.agent, "enable_web_rce", False)),
-        enable_ssh=bool(getattr(loaded.agent, "enable_ssh", False)),
-        enable_credential_test=bool(
-            getattr(loaded.agent, "enable_credential_test", False)
-        ),
-        enable_privesc=bool(getattr(loaded.agent, "enable_privesc", False)),
-        enable_net_discover=bool(
-            getattr(loaded.agent, "enable_net_discover", False)
-        ),
-        enable_session=bool(getattr(loaded.agent, "enable_session", False)),
-        enable_db=bool(getattr(loaded.agent, "enable_db", False)),
-        strict_contracts=loaded.agent.strict_contracts,
-    )
-    models = build_models_from_config(
-        loaded.models,
-        usage_store=board,
-        event_sink=lambda run_id, event_type, payload: board.append_event(
-            run_id, event_type, payload
-        ),
-        transport_factory=transport_factory,
-    )
-    reserved = platform_host_port(platform.base_url) if hasattr(platform, "base_url") else set()
-    scope_checker = build_scope_checker(reserved)
-    prechecker = build_prechecker(
-        scope_checker=scope_checker, board=board, run=run, config=loaded.agent
-    )
-    assessor = build_assessor(board)
-    extractor = RegexFlagExtractor()
-    submitter = SubmitterImpl(board, platform) if platform is not None else None
-    pm = PrimeMinister(models)
-    executor = LlmExecutor(models, catalog, loaded.agent)
-    deps = RunnerDeps(
-        blackboard=board,
-        catalog=catalog,
-        models=models,
-        platform=platform,
-        pm=pm,
-        executor=executor,
-        prechecker=prechecker,
-        assessor=assessor,
-        extractor=extractor,
-        submitter=submitter,
-        memory=memory if memory is not None else HanlinMemory(board, loaded.agent.memory),
-        config=loaded.agent,
-        clock=board.clock,
-        cleanup=cleanup,
-        success_criteria=success_criteria or loaded.agent.success_criteria,
-    )
-    return Runner(deps, run.run_id)
-
-
 def build_slim_runner(
     *,
     loaded: LoadedConfig,
@@ -431,14 +221,16 @@ def build_slim_runner(
     run: Run,
     platform: Any | None,
     cleanup: Callable[[], None] | None = None,
+    transport_factory: Callable[[str], Any] | None = None,
 ) -> SlimRunner:
-    """Build the continuous single-loop ``--mode slim`` runner (decisions.md #56)."""
+    """Build the continuous single-loop SlimRunner (sole production core)."""
+    if loaded.models is None:
+        raise ConfigError("a model configuration is required for live runs")
     catalog = build_catalog(
         profile=loaded.agent.tool_profile,
         enable_workbench=True,
         enable_notes=True,
         enable_ssh=loaded.agent.enable_ssh,
-        enable_pivot=loaded.agent.enable_pivot,
         strict_contracts=loaded.agent.strict_contracts,
     )
     reserved = (
@@ -453,6 +245,7 @@ def build_slim_runner(
         event_sink=lambda run_id, event_type, payload: board.append_event(
             run_id, event_type, payload
         ),
+        transport_factory=transport_factory,
     )
     submitter = SubmitterImpl(board, platform) if platform is not None else None
     deps = SlimRunnerDeps(
@@ -470,6 +263,9 @@ def build_slim_runner(
     return SlimRunner(deps, run.run_id)
 
 
+build_live_runner = build_slim_runner
+
+
 def build_offline_runner(
     *,
     state_dir: str | Path,
@@ -480,9 +276,8 @@ def build_offline_runner(
     config: Any,
     cleanup: Callable[[], None] | None = None,
     success_criteria: SuccessCriteria | None = None,
-    enable_local_command: bool = False,
-    enable_local_python: bool = False,
-) -> tuple[Runner, Blackboard]:
+    **_ignored: Any,
+) -> tuple[SlimRunner, Blackboard]:
     board = Blackboard(state_dir)
     if board.get_run(run.run_id).run_id != run.run_id:
         raise ConfigError("run was not created on this blackboard")
@@ -490,56 +285,23 @@ def build_offline_runner(
         script.usage_store = board
     catalog = build_catalog(
         profile="test",
-        enable_local_command=enable_local_command,
-        enable_local_python=enable_local_python,
-        enable_local_analysis=bool(getattr(config, "enable_local_analysis", False)),
-        enable_workbench=bool(getattr(config, "enable_workbench", False)),
-        enable_pivot=bool(getattr(config, "enable_pivot", False)),
-        enable_web_rce=bool(getattr(config, "enable_web_rce", False)),
+        enable_workbench=True,
+        enable_notes=True,
         enable_ssh=bool(getattr(config, "enable_ssh", False)),
-        enable_credential_test=bool(
-            getattr(config, "enable_credential_test", False)
-        ),
-        enable_privesc=bool(getattr(config, "enable_privesc", False)),
-        enable_net_discover=bool(getattr(config, "enable_net_discover", False)),
-        enable_session=bool(getattr(config, "enable_session", False)),
-        enable_db=bool(getattr(config, "enable_db", False)),
         fixture_responses=fixture_responses,
     )
-    # Keep the catalog and prechecker opt-ins identical for this offline
-    # composition path; otherwise a tool can be registered but immediately
-    # denied (or vice versa).
-    effective_config = config.model_copy(
-        update={
-            "enable_local_command": enable_local_command,
-            "enable_local_python": enable_local_python,
-            "enable_web_rce": bool(getattr(config, "enable_web_rce", False)),
-            "enable_ssh": bool(getattr(config, "enable_ssh", False)),
-        }
-    )
     scope_checker = build_scope_checker()
-    prechecker = build_prechecker(
-        scope_checker=scope_checker, board=board, run=run, config=effective_config
-    )
-    assessor = build_assessor(board)
     submitter = SubmitterImpl(board, platform)
-    pm = PrimeMinister(script)
-    executor = LlmExecutor(script, catalog, effective_config)
-    deps = RunnerDeps(
+    deps = SlimRunnerDeps(
         blackboard=board,
         catalog=catalog,
         models=script,
         platform=platform,
-        pm=pm,
-        executor=executor,
-        prechecker=prechecker,
-        assessor=assessor,
+        scope_checker=scope_checker,
         extractor=RegexFlagExtractor(),
         submitter=submitter,
-        memory=HanlinMemory(board, effective_config.memory),
-        config=effective_config,
+        config=config,
         clock=board.clock,
         cleanup=cleanup,
-        success_criteria=success_criteria or effective_config.success_criteria,
     )
-    return Runner(deps, run.run_id), board
+    return SlimRunner(deps, run.run_id), board
