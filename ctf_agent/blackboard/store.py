@@ -13,12 +13,18 @@ from typing import Any, Iterable
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from .. import progress
+from ..coverage import coverage_state
+from ..foothold import derive_foothold_state
 
 from ..contracts import (
+    TaskContractResult,
     ACTION_TRANSITIONS,
     RUN_TRANSITIONS,
     ActionStatus,
     ArtifactRef,
+    AssetKind,
+    AssetRecord,
+    AssetStatus,
     BudgetState,
     CandidateStatus,
     ChallengeProgress,
@@ -449,17 +455,24 @@ class Blackboard:
     # ------------------------------------------------------------------
     # progress and budget
     # ------------------------------------------------------------------
-    def get_progress(self, platform: str, challenge_id: str) -> ChallengeProgress | None:
+    def get_progress(
+        self, platform: str, challenge_id: str, *, session_key: str = ""
+    ) -> ChallengeProgress | None:
         with self.db.tx() as conn:
             row = conn.execute(
-                "SELECT * FROM platform_progress WHERE platform = ? AND challenge_id = ?",
-                (platform, challenge_id),
+                """
+                SELECT * FROM platform_progress
+                WHERE platform = ? AND session_key = ? AND challenge_id = ?
+                """,
+                (platform, str(session_key or ""), challenge_id),
             ).fetchone()
         if row is None:
             return None
         return ChallengeProgress(
             platform=row["platform"],
+            session_key=row["session_key"] or "",
             challenge_id=row["challenge_id"],
+            last_run_id=row["last_run_id"] or "",
             flag_count=int(row["flag_count"]),
             correct_flag_count=int(row["correct_flag_count"]),
             is_completed=bool(row["is_completed"]),
@@ -469,22 +482,34 @@ class Blackboard:
             raw=_loads(row["raw_json"], {}),
         )
 
-    def reset_progress(self, platform: str, challenge_id: str) -> None:
-        """Drop a stale progress row that belongs to another platform task.
+    def reset_progress(
+        self, platform: str, challenge_id: str, *, session_key: str | None = None
+    ) -> None:
+        """Drop a stale progress row that belongs to another platform task/session.
 
         Callers must establish that the current run is fresh and that the
         platform's current sample is authoritative; this is not a general
         "lower the counter" operation (within-run progress stays monotonic).
         """
         with self.db.tx() as conn:
-            conn.execute(
-                "DELETE FROM platform_progress WHERE platform = ? AND challenge_id = ?",
-                (platform, challenge_id),
-            )
+            if session_key is None:
+                conn.execute(
+                    "DELETE FROM platform_progress WHERE platform = ? AND challenge_id = ?",
+                    (platform, challenge_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    DELETE FROM platform_progress
+                    WHERE platform = ? AND session_key = ? AND challenge_id = ?
+                    """,
+                    (platform, str(session_key), challenge_id),
+                )
 
     def update_progress(
         self, run_id: str, progress: ChallengeProgress, *,
         observed_at: datetime | None = None,
+        authoritative: bool = False,
     ) -> ChallengeProgress:
         now = self.clock.now()
         with self.db.tx() as conn:
@@ -492,27 +517,43 @@ class Blackboard:
             if (progress.platform != run_row["platform"]
                     or progress.challenge_id != run_row["challenge_id"]):
                 raise ConfigError("official progress belongs to another run context")
+            run_meta = _loads(run_row["metadata_json"], {})
+            session_key = str(
+                progress.session_key or run_meta.get("platform_session") or ""
+            )
             # Update the clock in this same transaction. Only the incoming
             # official count can advance it, never a stale cross-run cache.
             self._renew_flag_clock(conn, run_row, progress.correct_flag_count, observed_at or now, now)
             existing = conn.execute(
-                "SELECT * FROM platform_progress WHERE platform = ? AND challenge_id = ?",
-                (progress.platform, progress.challenge_id),
+                """
+                SELECT * FROM platform_progress
+                WHERE platform = ? AND session_key = ? AND challenge_id = ?
+                """,
+                (progress.platform, session_key, progress.challenge_id),
             ).fetchone()
-            flag_count = progress.flag_count
-            correct = progress.correct_flag_count
-            is_completed = progress.is_completed
-            if existing is not None:
+            flag_count = int(progress.flag_count)
+            correct = int(progress.correct_flag_count)
+            is_completed = bool(progress.is_completed)
+            # Monotonicity applies ONLY within the same run_id (protects against
+            # out-of-order polls inside one run). NEVER max()/OR across different
+            # runs or sessions, and NEVER override an authoritative platform sync.
+            if (
+                not authoritative
+                and existing is not None
+                and str(existing["last_run_id"] or "") == run_id
+            ):
                 flag_count = max(flag_count, int(existing["flag_count"]))
                 correct = max(correct, int(existing["correct_flag_count"]))
                 is_completed = is_completed or bool(existing["is_completed"])
             conn.execute(
                 """
                 INSERT INTO platform_progress (
-                    platform, challenge_id, flag_count, correct_flag_count,
+                    platform, session_key, challenge_id, last_run_id,
+                    flag_count, correct_flag_count,
                     is_completed, container_status, addresses_json, updated_at, raw_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(platform, challenge_id) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(platform, session_key, challenge_id) DO UPDATE SET
+                    last_run_id = excluded.last_run_id,
                     flag_count = excluded.flag_count,
                     correct_flag_count = excluded.correct_flag_count,
                     is_completed = excluded.is_completed,
@@ -523,7 +564,9 @@ class Blackboard:
                 """,
                 (
                     progress.platform,
+                    session_key,
                     progress.challenge_id,
+                    run_id,
                     flag_count,
                     correct,
                     1 if is_completed else 0,
@@ -533,9 +576,14 @@ class Blackboard:
                     _dumps(progress.raw),
                 ),
             )
-            run_flag_count = max(int(run_row["official_flag_count"]), int(flag_count))
-            run_correct = max(int(run_row["official_correct_flag_count"]), int(correct))
-            run_completed = bool(run_row["official_is_completed"]) or is_completed
+            if authoritative:
+                run_flag_count = int(flag_count) or int(run_row["official_flag_count"])
+                run_correct = int(correct)
+                run_completed = bool(is_completed)
+            else:
+                run_flag_count = max(int(run_row["official_flag_count"]), int(flag_count))
+                run_correct = max(int(run_row["official_correct_flag_count"]), int(correct))
+                run_completed = bool(run_row["official_is_completed"]) or is_completed
             conn.execute(
                 """
                 UPDATE runs SET official_flag_count = ?, official_correct_flag_count = ?,
@@ -548,13 +596,16 @@ class Blackboard:
                 run_id,
                 "platform_progress",
                 {
+                    "session_key": session_key,
                     "flag_count": run_flag_count,
                     "correct_flag_count": run_correct,
                     "is_completed": run_completed,
                 },
                 now,
             )
-        stored = self.get_progress(progress.platform, progress.challenge_id)
+        stored = self.get_progress(
+            progress.platform, progress.challenge_id, session_key=session_key
+        )
         assert stored is not None
         return stored
 
@@ -790,6 +841,36 @@ class Blackboard:
         if row is None:
             raise ConfigError(f"unknown task: {task_id}")
         return self._task_from_row(row)
+
+    def save_task_contract(self, result: TaskContractResult) -> None:
+        now = self.clock.now()
+        payload = json.dumps(result.model_dump(mode="json"), ensure_ascii=False)
+        with self.db.tx() as conn:
+            self._require_run(conn, result.run_id)
+            conn.execute(
+                "INSERT INTO task_contracts(task_id, run_id, result_json, created_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(task_id) DO UPDATE SET result_json=excluded.result_json, "
+                "created_at=excluded.created_at",
+                (result.task_id, result.run_id, payload, to_iso(now)),
+            )
+
+    def get_task_contract(self, task_id: str) -> dict[str, Any] | None:
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT result_json FROM task_contracts WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        return _loads(row["result_json"], {}) if row else None
+
+    def latest_task_contract(self, run_id: str) -> dict[str, Any] | None:
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT result_json FROM task_contracts WHERE run_id = ? "
+                "ORDER BY created_at DESC, task_id DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+        return _loads(row["result_json"], {}) if row else None
 
     def finish_task(self, task_id: str, summary: str, stop_reason: str) -> TaskRecord:
         now = self.clock.now()
@@ -1068,6 +1149,29 @@ class Blackboard:
         )
 
     @staticmethod
+    def _asset_from_row(row: Any) -> AssetRecord:
+        return AssetRecord(
+            asset_id=row["asset_id"],
+            run_id=row["run_id"],
+            instance_id=row["instance_id"],
+            kind=AssetKind(row["kind"]),
+            address=row["address"],
+            port=int(row["port"] or 0),
+            service=row["service"],
+            identity=row["identity"],
+            status=AssetStatus(row["status"]),
+            observation_source=ObservationSource(row["observation_source"]),
+            container_id=row["container_id"] or "",
+            reachable_via=row["reachable_via"] or "",
+            harvest_state=row["harvest_state"] or "unexplored",
+            evidence_refs=_loads(row["evidence_refs_json"], []),
+            action_id=row["action_id"],
+            data=_loads(row["data_json"], {}),
+            first_seen_at=from_iso(row["first_seen_at"]) or utc_now(),
+            last_seen_at=from_iso(row["last_seen_at"]) or utc_now(),
+        )
+
+    @staticmethod
     def _intent_from_row(row: Any) -> IntentRecord:
         expected = row["expected_fact_kind"]
         return IntentRecord(
@@ -1240,6 +1344,250 @@ class Blackboard:
             rows = conn.execute(query, params).fetchall()
         facts = [self._fact_from_row(row) for row in rows]
         return list(reversed(facts)) if newest else facts
+
+    # ------------------------------------------------------------------
+    # asset ledger: known hosts/services and what is still untested
+    # ------------------------------------------------------------------
+    def upsert_asset(self, asset: AssetRecord) -> tuple[AssetRecord, bool]:
+        """Insert or refresh an asset.  Returns (stored, created)."""
+        now = self.clock.now()
+        with self.db.tx() as conn:
+            self._require_run(conn, asset.run_id)
+            row = conn.execute(
+                "SELECT * FROM assets WHERE run_id = ? AND kind = ? AND "
+                "address = ? AND port = ? AND identity = ?",
+                (
+                    asset.run_id,
+                    asset.kind.value,
+                    asset.address,
+                    int(asset.port),
+                    asset.identity,
+                ),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO assets (
+                        asset_id, run_id, instance_id, kind, address, port,
+                        service, identity, status, observation_source,
+                        container_id, reachable_via, harvest_state,
+                        evidence_refs_json, action_id, data_json,
+                        first_seen_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        asset.asset_id,
+                        asset.run_id,
+                        asset.instance_id,
+                        asset.kind.value,
+                        asset.address,
+                        int(asset.port),
+                        asset.service,
+                        asset.identity,
+                        asset.status.value,
+                        asset.observation_source.value,
+                        asset.container_id,
+                        asset.reachable_via,
+                        asset.harvest_state,
+                        _dumps(asset.evidence_refs),
+                        asset.action_id,
+                        _dumps(asset.data),
+                        to_iso(asset.first_seen_at),
+                        to_iso(asset.last_seen_at),
+                    ),
+                )
+                self._append_event_conn(
+                    conn,
+                    asset.run_id,
+                    "asset_added",
+                    {
+                        "asset_id": asset.asset_id,
+                        "kind": asset.kind.value,
+                        "address": asset.address,
+                        "port": int(asset.port),
+                        "service": asset.service,
+                        "status": asset.status.value,
+                    },
+                    now,
+                )
+                return asset, True
+            # Refresh but never downgrade a verified observation.
+            status = row["status"]
+            if (
+                asset.status == AssetStatus.VERIFIED
+                and status != AssetStatus.VERIFIED.value
+            ):
+                status = AssetStatus.VERIFIED.value
+            evidence = list(dict.fromkeys(
+                _loads(row["evidence_refs_json"], []) + list(asset.evidence_refs)
+            ))[-20:]
+            data = dict(_loads(row["data_json"], {}))
+            data.update(asset.data)
+            conn.execute(
+                "UPDATE assets SET last_seen_at = ?, status = ?, "
+                "container_id = COALESCE(NULLIF(?, ''), container_id), "
+                "reachable_via = COALESCE(NULLIF(?, ''), reachable_via), "
+                "harvest_state = CASE WHEN ? != '' THEN ? ELSE harvest_state END, "
+                "evidence_refs_json = ?, data_json = ?, "
+                "service = COALESCE(NULLIF(?, ''), service) "
+                "WHERE asset_id = ?",
+                (
+                    to_iso(now),
+                    status,
+                    asset.container_id,
+                    asset.reachable_via,
+                    asset.harvest_state,
+                    asset.harvest_state,
+                    _dumps(evidence),
+                    _dumps(data),
+                    asset.service,
+                    row["asset_id"],
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM assets WHERE asset_id = ?", (row["asset_id"],)
+            ).fetchone()
+        return self._asset_from_row(updated), False
+
+    def list_assets(
+        self,
+        run_id: str,
+        *,
+        kinds: list[AssetKind | str] | None = None,
+        statuses: list[AssetStatus | str] | None = None,
+        limit: int = 100,
+    ) -> list[AssetRecord]:
+        query = "SELECT * FROM assets WHERE run_id = ?"
+        params: list[Any] = [run_id]
+        if kinds:
+            values = [k.value if isinstance(k, AssetKind) else str(k) for k in kinds]
+            query += f" AND kind IN ({','.join('?' for _ in values)})"
+            params.extend(values)
+        if statuses:
+            values = [
+                s.value if isinstance(s, AssetStatus) else str(s) for s in statuses
+            ]
+            query += f" AND status IN ({','.join('?' for _ in values)})"
+            params.extend(values)
+        query += " ORDER BY last_seen_at, asset_id LIMIT ?"
+        params.append(int(limit))
+        with self.db.tx() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._asset_from_row(row) for row in rows]
+
+    def untested_assets(self, run_id: str, *, limit: int = 20) -> list[AssetRecord]:
+        """Known assets that have not yet produced an interaction/verification."""
+        return self.list_assets(
+            run_id, statuses=[AssetStatus.UNTESTED], limit=limit
+        )
+
+    def mark_asset_tested(
+        self,
+        asset_id: str,
+        *,
+        status: AssetStatus = AssetStatus.OBSERVED,
+        evidence_refs: list[str] | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> AssetRecord | None:
+        now = self.clock.now()
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM assets WHERE asset_id = ?", (asset_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            evidence = list(dict.fromkeys(
+                _loads(row["evidence_refs_json"], []) + list(evidence_refs or [])
+            ))[-20:]
+            merged = dict(_loads(row["data_json"], {}))
+            merged.update(data or {})
+            conn.execute(
+                "UPDATE assets SET status = ?, last_seen_at = ?, "
+                "evidence_refs_json = ?, data_json = ? WHERE asset_id = ?",
+                (
+                    status.value,
+                    to_iso(now),
+                    _dumps(evidence),
+                    _dumps(merged),
+                    asset_id,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM assets WHERE asset_id = ?", (asset_id,)
+            ).fetchone()
+        return self._asset_from_row(updated)
+
+    def refresh_harvest_states(self, run_id: str) -> None:
+        """Advance asset harvest_state from the deterministic foothold stage."""
+        run = self.get_run(run_id)
+        assets = self.list_assets(run_id, limit=500)
+        facts = self.list_facts(run_id, statuses=[FactStatus.VERIFIED], limit=1000)
+        primitive_types = {
+            str((fact.data or {}).get("primitive_type") or "").lower()
+            for fact in facts
+            if fact.kind == FactKind.PRIMITIVE and isinstance(fact.data, dict)
+        }
+        exec_confirmed = bool(primitive_types & {"rce", "ssh"})
+        if not exec_confirmed:
+            with self.db.tx() as conn:
+                row = conn.execute(
+                    "SELECT result_json FROM actions WHERE run_id = ? AND "
+                    "tool_id = 'target.exec' LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+            if row is not None:
+                try:
+                    metadata = (json.loads(row["result_json"] or "{}")).get("metadata") or {}
+                    exec_confirmed = bool(metadata.get("execution_confirmed"))
+                except ValueError:
+                    exec_confirmed = False
+        state = derive_foothold_state(
+            run, assets, facts, exec_confirmed=exec_confirmed
+        )
+        if state["stage"] not in {"advance_internal_service", "escalate_or_pivot_next"}:
+            return
+        credential_hosts = set(state.get("credential_hosts") or [])
+        targets = {
+            (item["host"], item["port"]): item for item in state.get("next_targets") or []
+        }
+        with self.db.tx() as conn:
+            for asset in assets:
+                key = (asset.address, asset.port)
+                if asset.kind != AssetKind.SERVICE or key not in targets:
+                    continue
+                target_state = (
+                    "exhausted"
+                    if asset.address in credential_hosts
+                    else "in_progress"
+                )
+                if asset.harvest_state == target_state:
+                    continue
+                conn.execute(
+                    "UPDATE assets SET harvest_state = ?, last_seen_at = ? "
+                    "WHERE asset_id = ?",
+                    (target_state, to_iso(self.clock.now()), asset.asset_id),
+                )
+
+    def set_asset_harvest_state(
+        self, asset_id: str, state: str
+    ) -> AssetRecord | None:
+        if state not in {"unexplored", "in_progress", "exhausted"}:
+            raise ConfigError(f"invalid harvest state: {state}")
+        now = self.clock.now()
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT asset_id FROM assets WHERE asset_id = ?", (asset_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE assets SET harvest_state = ?, last_seen_at = ? WHERE asset_id = ?",
+                (state, to_iso(now), asset_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM assets WHERE asset_id = ?", (asset_id,)
+            ).fetchone()
+        return self._asset_from_row(updated)
 
     def carryover_primitive_memory(
         self, run_id: str, *, limit: int = 5
@@ -1942,14 +2290,22 @@ class Blackboard:
                            progress: ChallengeProgress | None) -> tuple[dict[str, Any], bool]:
         now = self.clock.now()
         dedupe_key = sha256_hex(candidate.normalized_value.strip())
-        baseline = (
-            int(progress.correct_flag_count)
-            if progress is not None
-            else int(run.official_correct_flag_count)
-        )
-        baseline = max(baseline, int(run.baseline_correct_flag_count))
         with self.db.tx() as conn:
-            self._require_run(conn, run.run_id)
+            run_row = self._require_run(conn, run.run_id)
+            run_meta = _loads(run_row["metadata_json"], {})
+            run_session = str(run_meta.get("platform_session") or "")
+            # official_correct_before must come from THIS run's authoritative
+            # state (never a stale cross-run / cross-session progress cache).
+            baseline = max(
+                int(run_row["official_correct_flag_count"]),
+                int(run_row["baseline_correct_flag_count"]),
+            )
+            if (
+                progress is not None
+                and str(progress.session_key or "") == run_session
+                and str(progress.last_run_id or "") == run.run_id
+            ):
+                baseline = max(baseline, int(progress.correct_flag_count))
             existing = conn.execute(
                 """
                 SELECT * FROM submissions
@@ -2405,6 +2761,13 @@ class Blackboard:
             rows = conn.execute(
                 "SELECT * FROM actions WHERE run_id = ? ORDER BY rowid DESC LIMIT ?",
                 (run_id, max_actions),
+            ).fetchall()
+            # Coverage is cumulative: an early service/file probe must remain
+            # "touched" even after the bounded recent-action window scrolls.
+            coverage_rows = conn.execute(
+                "SELECT tool_id, arguments_json, result_json FROM actions "
+                "WHERE run_id = ? ORDER BY rowid",
+                (run_id,),
             ).fetchall()
             task_rows = conn.execute(
                 "SELECT task_id, decision_json, summary, stop_reason FROM tasks "
@@ -2900,7 +3263,9 @@ class Blackboard:
         # discovery step visible.  This is a capability cue, not a target
         # recipe: no tunnel path or internal host is named.
         pivot_authorized = bool(
-            run.scope.allowed_pivot_cidrs or run.scope.allowed_pivot_hosts
+            run.scope.allowed_pivot_cidrs
+            or run.scope.allowed_pivot_hosts
+            or run.scope.allow_private_pivots
         )
         primitive_facts = [
             fact for fact in self.list_facts(run_id, limit=400)
@@ -2909,6 +3274,50 @@ class Blackboard:
         verified_primitives = [
             fact for fact in primitive_facts if fact.status == FactStatus.VERIFIED
         ]
+        primitive_types = sorted({
+            str((fact.data or {}).get("primitive_type") or "").strip().lower()
+            for fact in verified_primitives
+            if isinstance(fact.data, dict) and fact.data.get("primitive_type")
+        })
+        verified_primitive_view: list[dict[str, Any]] = []
+        for fact in verified_primitives[-5:]:
+            data = fact.data if isinstance(fact.data, dict) else {}
+            exact = data.get("exact_request")
+            replay = None
+            if isinstance(exact, dict) and exact.get("url"):
+                replay = {
+                    "method": str(exact.get("method") or "GET").upper(),
+                    "url": str(exact.get("url")),
+                }
+                location = exact.get("param_location")
+                name = exact.get("param_name")
+                payload = exact.get("payload")
+                if name and payload is not None and location in {"query", "body", "json"}:
+                    if location == "query":
+                        replay["params"] = {str(name): str(payload)}
+                    elif location == "json":
+                        replay["json"] = {str(name): str(payload)}
+                    else:
+                        replay["data"] = f"{name}={payload}"
+                elif exact.get("body") is not None:
+                    replay["data"] = exact.get("body")
+                if exact.get("headers"):
+                    replay["headers"] = exact.get("headers")
+                if exact.get("cookies"):
+                    replay["cookies"] = exact.get("cookies")
+            primitive_url = data.get("url")
+            if not primitive_url and isinstance(exact, dict):
+                primitive_url = exact.get("url")
+            verified_primitive_view.append({
+                "fact_id": fact.fact_id,
+                "primitive_type": data.get("primitive_type"),
+                "target": data.get("target"),
+                "url": primitive_url,
+                "markers": data.get("markers") or data.get("marker"),
+                "artifact_id": data.get("artifact_id"),
+                "exact_request": exact,
+                "replay": replay,
+            })
         confirmed_exec_actions = 0
         with self.db.tx() as conn:
             exec_rows = conn.execute(
@@ -3020,11 +3429,257 @@ class Blackboard:
         # previously hid late capability hints whenever auth/static hints won.
         hints = list(dict.fromkeys(hints))
 
+        coverage_actions = [
+            {
+                "tool_id": row["tool_id"],
+                "arguments": _loads(row["arguments_json"], {}),
+                "metadata": _loads(row["result_json"], {}),
+            }
+            for row in coverage_rows
+        ]
+        last_contract = self.latest_task_contract(run_id)
+        # A contract failure is not automatically a dead direction.  If the
+        # observation exists but its source was not accepted (or only model
+        # text was recorded), surface a bounded re-derivation/review step
+        # instead of letting the next round treat the whole path as refuted.
+        negative_audit: dict[str, Any] | None = None
+        if last_contract and not bool(last_contract.get("complete")):
+            failure_class = str(last_contract.get("failure_class") or "")
+            if failure_class in {
+                "missing_fact",
+                "marker_not_found",
+                "wrong_source",
+                "insufficient_evidence",
+                "contract_failed",
+            }:
+                missing = list(last_contract.get("missing") or [])
+                basis_ids = list(last_contract.get("next_basis") or [])
+                basis_facts = [
+                    fact for fact in (self.get_fact(fid) for fid in basis_ids)
+                    if fact is not None
+                ]
+                missing_kinds = {
+                    item.split("=", 1)[1]
+                    for item in missing
+                    if isinstance(item, str) and item.startswith("fact_kind=")
+                }
+                candidates = (
+                    self.list_facts(run_id, kinds=sorted(missing_kinds), limit=50)
+                    if missing_kinds else []
+                )
+                evidenced = [fact for fact in candidates if fact.evidence_refs]
+                model_only = [fact for fact in candidates if not fact.evidence_refs]
+                status = (
+                    "pending_review"
+                    if evidenced
+                    else "needs_rederivation" if model_only else "no_basis"
+                )
+                negative_audit = {
+                    "status": status,
+                    "failure_class": failure_class,
+                    "missing": missing,
+                    "next_basis": basis_ids,
+                    "basis_facts": [
+                        {
+                            "fact_id": fact.fact_id,
+                            "kind": fact.kind.value,
+                            "status": fact.status.value,
+                            "evidence_refs": list(fact.evidence_refs),
+                        }
+                        for fact in basis_facts[:10]
+                    ],
+                    "candidate_facts": [
+                        {
+                            "fact_id": fact.fact_id,
+                            "kind": fact.kind.value,
+                            "status": fact.status.value,
+                            "observation_source": fact.observation_source.value,
+                            "evidence_refs": list(fact.evidence_refs),
+                        }
+                        for fact in (evidenced or model_only)[:10]
+                    ],
+                    "guidance": (
+                        "The previous contract failed, but that is not proof the "
+                        "direction is dead. Re-derive the missing fact from the "
+                        "complete target artifact or exact replay; only a failed "
+                        "exact replay with no new explanation may be recorded as "
+                        "a negative."
+                        if status != "no_basis"
+                        else (
+                            "The previous contract failed and no matching fact "
+                            "with evidence exists. Re-run the producing observation "
+                            "and parse the complete artifact; do not treat the "
+                            "direction as refuted by the contract alone."
+                        )
+                    ),
+                }
+                hints.append(
+                    "last task contract failed "
+                    f"({failure_class}); this is not a global negative. "
+                    f"negative_audit={status}: re-derive/verify from the cited "
+                    "artifact or exact replay before changing direction."
+                )
+        # A first flag is not the end of a multi-flag challenge.  Surface the
+        # last accepted flag together with the still-usable foothold so the
+        # planner can continue on the same primitive instead of re-reconning.
+        remaining_flags = max(
+            0,
+            int(run.official_flag_count or 0)
+            - int(run.official_correct_flag_count or 0),
+        )
+        post_flag_continuation: dict[str, Any] | None = None
+        with self.db.tx() as conn:
+            flag_row = conn.execute(
+                "SELECT submission_id, candidate_id, task_id_hint, submitted_at "
+                "FROM ("
+                "  SELECT s.submission_id, s.candidate_id, "
+                "         c.action_id AS task_id_hint, s.submitted_at "
+                "  FROM submissions s "
+                "  LEFT JOIN flag_candidates c ON c.candidate_id = s.candidate_id "
+                "  WHERE s.run_id = ? AND s.status = 'accepted' "
+                "    AND s.new_flag_count > 0 "
+                "  ORDER BY s.submitted_at DESC, s.created_at DESC LIMIT 1"
+                ")",
+                (run_id,),
+            ).fetchone() if remaining_flags > 0 else None
+        flag_accepted = bool(
+            flag_row is not None
+            or int(run.official_correct_flag_count or 0)
+            > int(run.baseline_correct_flag_count or 0)
+        )
+        if remaining_flags > 0 and flag_accepted and verified_primitive_view:
+            foothold = verified_primitive_view[-1]
+            post_flag_continuation = {
+                "remaining_flags": remaining_flags,
+                "accepted_submission_id": (
+                    flag_row["submission_id"] if flag_row is not None else None
+                ),
+                "accepted_candidate_id": (
+                    flag_row["candidate_id"] if flag_row is not None else None
+                ),
+                "accepted_at": (
+                    flag_row["submitted_at"] if flag_row is not None else None
+                ),
+                "foothold": foothold,
+                "guidance": (
+                    "A flag was accepted and goals remain. Continue on this "
+                    "same foothold with the verified primitive's exact request; "
+                    "do not restart entry reconnaissance or switch targets."
+                ),
+            }
+            hints.append(
+                f"{remaining_flags} flag(s) remain after an accepted flag; "
+                "continue on the same foothold/verified primitive before any "
+                "new reconnaissance"
+            )
+        verified_fact_rows = self.list_facts(
+            run_id, statuses=[FactStatus.VERIFIED], limit=50
+        )
+        refuted_fact_rows = self.list_facts(
+            run_id, statuses=[FactStatus.REFUTED], limit=20
+        )
+        open_intent_rows = self.list_intents(
+            run_id,
+            statuses=[IntentStatus.OPEN, IntentStatus.FAILED, IntentStatus.EXPIRED],
+            limit=20,
+        )
+        asset_rows = self.list_assets(run_id, limit=30)
+        untested_asset_rows = self.untested_assets(run_id, limit=20)
+        asset_view = [
+            {
+                "asset_id": asset.asset_id,
+                "kind": asset.kind.value,
+                "address": asset.address,
+                "port": asset.port,
+                "service": asset.service,
+                "identity": asset.identity,
+                "status": asset.status.value,
+                "container_id": asset.container_id,
+                "reachable_via": asset.reachable_via,
+                "harvest_state": asset.harvest_state,
+                "evidence_refs": list(asset.evidence_refs),
+            }
+            for asset in asset_rows
+        ]
+        untested_view = [
+            {
+                "asset_id": asset.asset_id,
+                "kind": asset.kind.value,
+                "address": asset.address,
+                "port": asset.port,
+                "service": asset.service,
+                "status": asset.status.value,
+            }
+            for asset in untested_asset_rows
+        ]
+        if untested_view:
+            hints.append(
+                "asset ledger has untested known hosts/services "
+                f"({len(untested_view)}); test one before treating the current "
+                "surface as exhausted"
+            )
+        authoritative_state = {
+            "verified_facts": [
+                {
+                    "fact_id": fact.fact_id,
+                    "kind": fact.kind.value,
+                    "title": fact.title,
+                    "data": fact.data,
+                    "evidence_refs": list(fact.evidence_refs),
+                }
+                for fact in verified_fact_rows
+            ],
+            "negative_evidence": [
+                {
+                    "fact_id": fact.fact_id,
+                    "kind": fact.kind.value,
+                    "title": fact.title,
+                    "description": fact.description,
+                    "evidence_refs": list(fact.evidence_refs),
+                }
+                for fact in refuted_fact_rows
+            ],
+            "unknowns": [
+                {
+                    "intent_id": intent.intent_id,
+                    "objective": intent.objective,
+                    "status": intent.status.value,
+                    "failure_reason": intent.failure_reason,
+                }
+                for intent in open_intent_rows
+            ],
+            "last_contract": last_contract,
+            "summary_authority": "advisory_only",
+        }
+        foothold = derive_foothold_state(
+            run, asset_rows, verified_fact_rows,
+            exec_confirmed=pivot_confirmed,
+        )
+        target_keys = {
+            (item["host"], item["port"]) for item in foothold["next_targets"]
+        }
+        for item in asset_view:
+            if item["kind"] != "service":
+                continue
+            if (item["address"], item["port"]) not in target_keys:
+                continue
+            if item["harvest_state"] == "unexplored":
+                item["harvest_state"] = (
+                    "exhausted"
+                    if item["address"] in set(foothold["credential_hosts"])
+                    else "in_progress"
+                )
+        if foothold["stage"] in {"advance_internal_service", "escalate_or_pivot_next"}:
+            hints.append(foothold["hint"])
         view = {
             "challenge_id": run.challenge_id,
             "goal": run.goal,
             "target": run.target,
             "last_task": last_task,
+            "last_task_summary_authority": "advisory_only",
+            "authoritative_state": authoritative_state,
+            "last_contract": last_contract,
+            "coverage": coverage_state(coverage_actions),
             "direction_state": direction_state,
             "known_surface": selected_surface,
             "working_credentials": working_credentials,
@@ -3042,9 +3697,21 @@ class Blackboard:
                 "confirmed": pivot_confirmed,
                 "primitive_facts": len(primitive_facts),
                 "verified_primitive_facts": len(verified_primitives),
+                "primitive_types": primitive_types,
                 "execution_confirmed_actions": confirmed_exec_actions,
                 "allowed_pivot_cidrs": list(run.scope.allowed_pivot_cidrs),
                 "allowed_pivot_hosts": list(run.scope.allowed_pivot_hosts),
+                "allow_private_pivots": bool(run.scope.allow_private_pivots),
+            },
+            "verified_primitives": verified_primitive_view,
+            "post_flag_continuation": post_flag_continuation,
+            "negative_audit": negative_audit,
+            "foothold": foothold,
+            "assets": asset_view,
+            "untested_assets": untested_view,
+            "asset_counts": {
+                "known": len(asset_rows),
+                "untested": len(untested_view),
             },
             "host_port_coverage": host_port_coverage,
             "todos": (

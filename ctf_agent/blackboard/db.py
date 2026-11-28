@@ -6,6 +6,21 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import quote
+
+
+def open_readonly(db_path: str | Path) -> sqlite3.Connection:
+    """Open an existing SQLite blackboard in strict read-only mode.
+
+    Never creates files, alters tables, sets PRAGMAs, or changes permissions.
+    """
+    resolved = Path(db_path).expanduser().resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(f"database not found: {resolved}")
+    uri = f"file:{quote(str(resolved))}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 SCHEMA = """
@@ -59,6 +74,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS task_contracts (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_contracts_run
+    ON task_contracts(run_id, created_at);
 
 CREATE TABLE IF NOT EXISTS actions (
     action_id TEXT PRIMARY KEY,
@@ -138,6 +162,30 @@ CREATE TABLE IF NOT EXISTS facts (
     UNIQUE(run_id, fact_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_facts_run ON facts(run_id, kind, status);
+
+CREATE TABLE IF NOT EXISTS assets (
+    asset_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    address TEXT NOT NULL DEFAULT '',
+    port INTEGER NOT NULL DEFAULT 0,
+    service TEXT NOT NULL DEFAULT '',
+    identity TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    observation_source TEXT NOT NULL,
+    container_id TEXT NOT NULL DEFAULT '',
+    reachable_via TEXT NOT NULL DEFAULT '',
+    harvest_state TEXT NOT NULL DEFAULT 'unexplored',
+    evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+    action_id TEXT,
+    data_json TEXT NOT NULL DEFAULT '{}',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    UNIQUE(run_id, kind, address, port, identity)
+);
+CREATE INDEX IF NOT EXISTS idx_assets_run
+    ON assets(run_id, kind, status, last_seen_at);
 
 CREATE TABLE IF NOT EXISTS intents (
     intent_id TEXT PRIMARY KEY,
@@ -222,7 +270,9 @@ CREATE INDEX IF NOT EXISTS idx_submissions_run ON submissions(run_id, created_at
 
 CREATE TABLE IF NOT EXISTS platform_progress (
     platform TEXT NOT NULL,
+    session_key TEXT NOT NULL DEFAULT '',
     challenge_id TEXT NOT NULL,
+    last_run_id TEXT NOT NULL DEFAULT '',
     flag_count INTEGER NOT NULL DEFAULT 0,
     correct_flag_count INTEGER NOT NULL DEFAULT 0,
     is_completed INTEGER NOT NULL DEFAULT 0,
@@ -230,7 +280,7 @@ CREATE TABLE IF NOT EXISTS platform_progress (
     addresses_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL,
     raw_json TEXT NOT NULL DEFAULT '{}',
-    PRIMARY KEY(platform, challenge_id)
+    PRIMARY KEY(platform, session_key, challenge_id)
 );
 
 CREATE TABLE IF NOT EXISTS run_flag_clock (
@@ -344,6 +394,64 @@ class Database:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.executescript(SCHEMA)
+        # Additive asset-topology columns for existing blackboards.
+        existing = {
+            row[1] for row in self.conn.execute("PRAGMA table_info(assets)")
+        }
+        for column, ddl in (
+            ("container_id", "ALTER TABLE assets ADD COLUMN container_id TEXT NOT NULL DEFAULT ''"),
+            ("reachable_via", "ALTER TABLE assets ADD COLUMN reachable_via TEXT NOT NULL DEFAULT ''"),
+            ("harvest_state", "ALTER TABLE assets ADD COLUMN harvest_state TEXT NOT NULL DEFAULT 'unexplored'"),
+        ):
+            if column not in existing:
+                self.conn.execute(ddl)
+        # Upgrade legacy platform_progress (PK: platform, challenge_id) to include
+        # session_key and last_run_id so different tokens/sessions never share cache.
+        pp_cols = {
+            row[1] for row in self.conn.execute("PRAGMA table_info(platform_progress)")
+        }
+        if "session_key" not in pp_cols or "last_run_id" not in pp_cols:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.conn.execute(
+                    """
+                    CREATE TABLE platform_progress_v2 (
+                        platform TEXT NOT NULL,
+                        session_key TEXT NOT NULL DEFAULT '',
+                        challenge_id TEXT NOT NULL,
+                        last_run_id TEXT NOT NULL DEFAULT '',
+                        flag_count INTEGER NOT NULL DEFAULT 0,
+                        correct_flag_count INTEGER NOT NULL DEFAULT 0,
+                        is_completed INTEGER NOT NULL DEFAULT 0,
+                        container_status TEXT,
+                        addresses_json TEXT NOT NULL DEFAULT '[]',
+                        updated_at TEXT NOT NULL,
+                        raw_json TEXT NOT NULL DEFAULT '{}',
+                        PRIMARY KEY(platform, session_key, challenge_id)
+                    )
+                    """
+                )
+                sel_session = "session_key" if "session_key" in pp_cols else "''"
+                sel_run = "last_run_id" if "last_run_id" in pp_cols else "''"
+                self.conn.execute(
+                    f"""
+                    INSERT INTO platform_progress_v2 (
+                        platform, session_key, challenge_id, last_run_id,
+                        flag_count, correct_flag_count, is_completed,
+                        container_status, addresses_json, updated_at, raw_json
+                    )
+                    SELECT platform, {sel_session}, challenge_id, {sel_run},
+                           flag_count, correct_flag_count, is_completed,
+                           container_status, addresses_json, updated_at, raw_json
+                    FROM platform_progress
+                    """
+                )
+                self.conn.execute("DROP TABLE platform_progress")
+                self.conn.execute("ALTER TABLE platform_progress_v2 RENAME TO platform_progress")
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
         self.conn.execute("PRAGMA user_version=1")
         for suffix in ("", "-wal", "-shm"):
             candidate = Path(str(self.path) + suffix)

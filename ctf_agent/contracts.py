@@ -102,6 +102,54 @@ class FactStatus(str, Enum):
     REFUTED = "refuted"
 
 
+class AssetKind(str, Enum):
+    """Structured engagement state derived from target observations."""
+
+    HOST = "host"
+    SERVICE = "service"
+    CREDENTIAL = "credential"
+    SESSION = "session"
+    FOOTHOLD = "foothold"
+
+
+class AssetStatus(str, Enum):
+    UNTESTED = "untested"
+    OBSERVED = "observed"
+    VERIFIED = "verified"
+    REFUTED = "refuted"
+
+
+class AssetRecord(_Base):
+    """A known host/service/credential plus what still needs testing.
+
+    Assets are derived, not model-authored: the ledger is rebuilt from
+    deterministic tool metadata and verified facts.  Keeping them separate
+    from free-text facts lets the planner ask "what have we not tried yet?"
+    without trusting a summary.
+    """
+
+    schema_version: Literal[1] = SCHEMA_VERSION
+    asset_id: str
+    run_id: str
+    instance_id: str
+    kind: AssetKind
+    address: str = ""
+    port: int = 0
+    service: str = ""
+    identity: str = ""
+    status: AssetStatus = AssetStatus.UNTESTED
+    observation_source: ObservationSource = ObservationSource.MODEL_TEXT
+    # Optional topology/coverage metadata (backward compatible).
+    container_id: str = ""
+    reachable_via: str = ""
+    harvest_state: Literal["unexplored", "in_progress", "exhausted"] = "unexplored"
+    evidence_refs: list[str] = Field(default_factory=list)
+    action_id: str | None = None
+    data: dict[str, Any] = Field(default_factory=dict)
+    first_seen_at: datetime = Field(default_factory=utc_now)
+    last_seen_at: datetime = Field(default_factory=utc_now)
+
+
 class IntentStatus(str, Enum):
     OPEN = "open"
     RUNNING = "running"
@@ -176,6 +224,7 @@ class ScopeCheck(str, Enum):
     COMMAND_ARGV = "command_argv"
     LOCAL_PYTHON = "local_python"
     PIVOT = "pivot"
+    PIVOT_TCP = "pivot_tcp"
     NONE = "none"
 
 
@@ -213,6 +262,11 @@ class Scope(_Base):
     # target-side tunnel; empty means pivoting is disabled.  These are always
     # explicit CIDRs/hosts, never broad ranges.
     allowed_pivot_cidrs: list[str] = Field(default_factory=list)
+    # Target-exposed private networks (RFC1918) are authorized for pivot tools
+    # when this is enabled.  This is the multi-hop case: the internal CIDR is
+    # learned from the target's own responses/config, so it cannot be declared
+    # before reconnaissance.  Deny lists and the platform endpoint still win.
+    allow_private_pivots: bool = False
     allowed_pivot_hosts: list[str] = Field(default_factory=list)
 
     @field_validator("allowed_pivot_hosts")
@@ -420,6 +474,13 @@ class TaskDecision(_Base):
     hypothesis: str | None = Field(default=None, max_length=4000)
     objective: str | None = Field(default=None, max_length=2000)
     expected_observation: str | None = Field(default=None, max_length=2000)
+    # Any one of these markers in a complete target artifact from this task
+    # counts as machine-checkable postcondition evidence.
+    required_markers: list[str] = Field(default_factory=list, max_length=8)
+    # A coverage/exploration act may complete as a valid negative observation
+    # (the planned probe ran, but no target fact was found) instead of being
+    # collapsed into contract_failed.
+    allow_negative_observation: bool = False
     allowed_capabilities: list[str] = Field(default_factory=list)
     target_scope_ref: str | None = None
     max_tool_calls: int | None = None
@@ -551,6 +612,51 @@ class TaskDecision(_Base):
         return self
 
 
+class BranchDirective(_Base):
+    """One independently executable branch in a round plan.
+
+    This is a planning contract, not a tool recipe.  The runner converts it
+    into a normal ``TaskDecision``; the existing precheck/assessor/submitter
+    still govern every action.
+    """
+
+    branch_id: str = Field(min_length=1, max_length=32)
+    role: str = Field(default="solver", min_length=1, max_length=32)
+    direction: str = Field(default="other", max_length=64)
+    hypothesis: str = Field(min_length=1, max_length=4000)
+    objective: str = Field(min_length=1, max_length=2000)
+    expected_observation: str = Field(min_length=1, max_length=2000)
+    from_fact_ids: list[str] = Field(default_factory=list, max_length=32)
+    expected_fact_kind: FactKind | None = None
+    required_markers: list[str] = Field(default_factory=list, max_length=8)
+    allow_negative_observation: bool = False
+    # Optional continuation of an eligible checkpoint.  Branch mode previously
+    # could not express this even though decision control recorded it.
+    resume_intent_id: str | None = Field(default=None, min_length=1, max_length=100)
+    allowed_capabilities: list[str] = Field(default_factory=list, max_length=16)
+    max_tool_calls: int = Field(default=100, ge=1, le=1000)
+    max_seconds: int = Field(default=900, ge=1, le=7200)
+    stop_on: list[str] = Field(default_factory=list, max_length=16)
+    coverage_face: str | None = Field(default=None, max_length=32)
+    doc: str | None = Field(default=None, max_length=3000)
+
+
+class RoundPlan(_Base):
+    """Planner output for one round: up to a small number of branches."""
+
+    schema_version: Literal[1] = SCHEMA_VERSION
+    kind: Literal["plan"] = "plan"
+    branches: list[BranchDirective] = Field(default_factory=list, max_length=3)
+    notes: list[str] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="after")
+    def _unique_branch_ids(self) -> "RoundPlan":
+        ids = [branch.branch_id for branch in self.branches]
+        if len(ids) != len(set(ids)):
+            raise ValueError("round plan branch_id values must be unique")
+        return self
+
+
 class TaskRecord(_Base):
     schema_version: Literal[1] = SCHEMA_VERSION
     task_id: str
@@ -602,6 +708,35 @@ class TaskOutcome(_Base):
     branch_notes: list[BranchNote] = Field(default_factory=list, max_length=10)
     invalid_branch_notes: int = Field(default=0, ge=0)
     method_proposals: list[dict[str, Any]] = Field(default_factory=list, max_length=3)
+
+
+class TaskContractResult(_Base):
+    """Program-derived answer to: proven, complete, next-round basis.
+
+    This is the authoritative postcondition result for one task.  It is built
+    from facts/artifacts, never from the executor's summary.  A summary may be
+    stored for humans but cannot set ``complete`` or ``proven``.
+    """
+
+    schema_version: Literal[1] = SCHEMA_VERSION
+    run_id: str
+    task_id: str
+    intent_id: str | None = None
+    complete: bool = False
+    weak_contract: bool = False
+    failure_class: Literal[
+        "none", "missing_fact", "marker_not_found",
+        "wrong_source", "insufficient_evidence", "contract_failed",
+        "valid_negative",
+    ] = "none"
+    negative_observation: bool = False
+    expected_fact_kinds: list[str] = Field(default_factory=list)
+    required_markers: list[str] = Field(default_factory=list)
+    proven: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    missing: list[str] = Field(default_factory=list, max_length=20)
+    observed: dict[str, Any] = Field(default_factory=dict)
+    next_basis: list[str] = Field(default_factory=list, max_length=50)
+    created_at: datetime = Field(default_factory=utc_now)
 
 
 class ExperimentSlice(_Base):
@@ -965,6 +1100,8 @@ class ChallengeProgress(_Base):
     schema_version: Literal[1] = SCHEMA_VERSION
     platform: str
     challenge_id: str
+    session_key: str = ""
+    last_run_id: str = ""
     flag_count: int = 0
     correct_flag_count: int = 0
     is_completed: bool = False
@@ -1127,7 +1264,9 @@ class UsageReservation(_Base):
 
 class ModelResponse(_Base):
     schema_version: Literal[1] = SCHEMA_VERSION
-    text: str
+    text: str = ""
+    tool_calls: list[dict[str, Any]] = Field(default_factory=list)
+    finish_reason: str | None = None
     model_alias: str
     provider: str
     request_id: str | None = None
