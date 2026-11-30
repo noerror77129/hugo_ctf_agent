@@ -190,7 +190,7 @@ class WorkbenchTool(BaseTool):
                 started_at=started,
             )
         mode = str(args.get("mode") or "")
-        timeout = max(1, min(int(args.get("timeout_seconds", 45)), 180))
+        timeout = max(1, min(int(args.get("timeout_seconds", 45)), 120))
         remaining = ctx.remaining_seconds()
         if remaining is not None:
             timeout = max(1, min(timeout, int(max(1.0, remaining))))
@@ -274,7 +274,7 @@ class WorkbenchTool(BaseTool):
                 command,
                 capture_output=True,
                 timeout=timeout,
-                env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/workspace",
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/workspace",
                      "LANG": "C.UTF-8", "PYTHONUNBUFFERED": "1",
                      **self._ctfnet_env(ctx)},
                 cwd=str(workspace),
@@ -302,6 +302,7 @@ class WorkbenchTool(BaseTool):
             summary={
                 "mode": "exec",
                 "runtime": runtime,
+                "timeout_seconds": timeout,
                 "exit_code": exit_code,
                 "broker_connections_delta": conns_delta,
                 "broker_denied_delta": denied_delta,
@@ -526,12 +527,60 @@ class WorkbenchTool(BaseTool):
 
     def _ctfnet_env(self, ctx: ToolContext) -> dict[str, str]:
         import hashlib
+        import sysconfig
         import tempfile
 
         short_dir = Path(tempfile.gettempdir()) / (
             "ctf-wb-" + hashlib.sha256(ctx.run_id.encode()).hexdigest()[:12]
         )
-        return {"CTFNET_SRC": str(short_dir)}
+        env = {"CTFNET_SRC": str(short_dir)}
+        purelib = sysconfig.get_paths().get("purelib") or ""
+        if purelib:
+            site_dir = Path(purelib).resolve()
+            if site_dir.is_dir() and not str(site_dir).startswith("/usr/"):
+                env["CTFVENV_SRC"] = str(site_dir)
+                env["PYTHONPATH"] = "/ctfvenv"
+
+        # Optional read-only offline security reference libraries (nuclei templates / exploitdb).
+        nuclei_candidates = [
+            os.environ.get("CTF_NUCLEI_TEMPLATES_DIR", "").strip(),
+            str(Path.home() / "nuclei-templates"),
+            str(Path.home() / ".local" / "nuclei-templates"),
+            "/usr/share/nuclei-templates",
+        ]
+        for cand in nuclei_candidates:
+            if not cand:
+                continue
+            p = Path(cand).expanduser()
+            if p.is_dir():
+                resolved = p.resolve()
+                if str(resolved).startswith("/usr/"):
+                    env["NUCLEI_TEMPLATES"] = str(resolved)
+                else:
+                    env["CTFNUCLEI_SRC"] = str(resolved)
+                    env["NUCLEI_TEMPLATES"] = "/ctftools/nuclei-templates"
+                break
+
+        exploitdb_candidates = [
+            os.environ.get("CTF_EXPLOITDB_DIR", "").strip(),
+            "/usr/share/exploitdb",
+            "/opt/exploitdb",
+            str(Path.home() / "exploitdb"),
+        ]
+        for cand in exploitdb_candidates:
+            if not cand:
+                continue
+            p = Path(cand).expanduser()
+            if p.is_dir():
+                resolved = p.resolve()
+                if str(resolved).startswith("/usr/"):
+                    env["EXPLOITDB_DIR"] = str(resolved)
+                else:
+                    env["CTFEXPLOITDB_SRC"] = str(resolved)
+                    env["EXPLOITDB_DIR"] = "/ctftools/exploitdb"
+                break
+
+        return env
 
     def _archive_broker_records(
         self, ctx: ToolContext, *, workspace: Path, broker: NetBroker

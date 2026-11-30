@@ -91,6 +91,15 @@ done
 if [ -n "${CTFNET_SRC:-}" ] && [ -d "$CTFNET_SRC" ]; then
     mkdir -p "$ROOT/ctfnet"
 fi
+if [ -n "${CTFVENV_SRC:-}" ] && [ -d "$CTFVENV_SRC" ]; then
+    mkdir -p "$ROOT/ctfvenv"
+fi
+if [ -n "${CTFNUCLEI_SRC:-}" ] && [ -d "$CTFNUCLEI_SRC" ]; then
+    mkdir -p "$ROOT/ctftools/nuclei-templates"
+fi
+if [ -n "${CTFEXPLOITDB_SRC:-}" ] && [ -d "$CTFEXPLOITDB_SRC" ]; then
+    mkdir -p "$ROOT/ctftools/exploitdb"
+fi
 
 # A bind mount does not carry submounts, so the skeleton must be frozen
 # read-only BEFORE any content bind: doing it after would shadow every
@@ -131,6 +140,21 @@ mount -t tmpfs tmpfs "$ROOT/tmp"
 if [ -n "${CTFNET_SRC:-}" ] && [ -d "$CTFNET_SRC" ]; then
     mkdir -p "$ROOT/ctfnet"
     mount --bind "$CTFNET_SRC" "$ROOT/ctfnet"
+fi
+if [ -n "${CTFVENV_SRC:-}" ] && [ -d "$CTFVENV_SRC" ]; then
+    mkdir -p "$ROOT/ctfvenv"
+    mount --bind "$CTFVENV_SRC" "$ROOT/ctfvenv"
+    mount -o remount,ro,bind "$ROOT/ctfvenv" 2>/dev/null || true
+fi
+if [ -n "${CTFNUCLEI_SRC:-}" ] && [ -d "$CTFNUCLEI_SRC" ]; then
+    mkdir -p "$ROOT/ctftools/nuclei-templates"
+    mount --bind "$CTFNUCLEI_SRC" "$ROOT/ctftools/nuclei-templates"
+    mount -o remount,ro,bind "$ROOT/ctftools/nuclei-templates" 2>/dev/null || true
+fi
+if [ -n "${CTFEXPLOITDB_SRC:-}" ] && [ -d "$CTFEXPLOITDB_SRC" ]; then
+    mkdir -p "$ROOT/ctftools/exploitdb"
+    mount --bind "$CTFEXPLOITDB_SRC" "$ROOT/ctftools/exploitdb"
+    mount -o remount,ro,bind "$ROOT/ctftools/exploitdb" 2>/dev/null || true
 fi
 trap - EXIT
 exec chroot "$ROOT" /bin/sh -c 'cd /workspace && exec "$@"' sh "$@"
