@@ -444,6 +444,56 @@
 - 宿主机全量复核：`ctf_agent/` 维持 **15,000 行 / 54 文件**、严格 **6 个核心原语**（`workbench.run`、`ssh.exec`、`http.request`、`artifact.read`、`wordlist.read`、`notes.update`）；宿主机全量测试 **154 passed**（`tests/contracts/test_workbench.py` 11/11 含真实 `unshare` 沙箱）；HEAD 无凭据/token/VPN 泄露。
 - 阶段收尾：全 5 阶段重构（Stage 0 → Stage 4-1）正式结项；2026-11-27 主实施方案及三方诊断稿按用户要求保留归档，不再删除；后续进入反屎山红线守护与 M2 非 LLM 比赛级并发调度演进。
 
+60. **底座缺陷修复与尾部长难例通用优化（2026-11-30）**
+
+- 背景：63 题全量压测达成 **58/63（92.1%）、65/74 flags** 后，对剩余 5 道未解题（`b-02`、`a-16`、`c-02`、`c-03`、`f2-05`）做脱敏指标复盘，定位 3 项确定性底座/Harness 通用缺陷（外加宿主机离线分析库缺失），全程零题目特判、不增加 Agent 工具面（维持 6 原语）。
+- 确定性 HTTP 传输解码进入 `RegexFlagExtractor`（`ctf_agent/platform/extractor.py`）：
+  - 保留原有原始字节扫描与全部 provenance/echo 边界（`LOCAL_DERIVATION`、`raw_complete=False`、`truncated=True` 仍严格零提取），新增对含 `Transfer-Encoding: chunked` 与 `Content-Encoding: gzip/deflate`（及可选 `br`、standalone `.gz`）的 `TARGET_DIRECT` 完整产物做有界确定性解码（默认 8MB 解压上限防 zip bomb）。
+  - 离线回放验证：`runs/sweep-w3` 中对外记 `0/6` 的 `b-02`（`run-9c42832572df4a8a`）直接从原 `target_direct` 产物还原出 **4 个不同强候选（0 → 4）**。
+- 传输代理半关闭与 WebSocket 透传修复（`ctf_agent/tools/net_broker.py`、`ctf_agent/tools/sandbox_proxy.py`）：
+  - `NetBroker._exchange` 将单向 EOF 与字节超限解耦（客户端 `SHUT_WR` 不再误置 `abort` 截断慢响应；服务端先关闭时上游受 `down_eof_grace=2.0s` 保护不再死等挂起归档，双端均带 `idle_timeout` 防永久阻塞）。
+  - `sandbox_proxy._handle_http` 识别 HTTP `Upgrade` 请求时保留 `Connection: Upgrade` 与 `Upgrade` 头，不再强行改写为 `Connection: close`，同步改进 `_relay_bidirectional` 半关闭收尾。
+- 真实 Token 兜底压缩与前台超时收紧（`ctf_agent/config.py`、`ctf_agent/core/slim_runner.py`、`ctf_agent/tools/workbench.py`）：
+  - `AgentConfig` 新增 `slim_compress_prompt_tokens=28000`；`SlimRunner._compress_if_needed` 在字符数超 56K 或上一轮实测 `prompt_tokens > 28K` 时均触发滑窗压缩，并记录 `slim_context_compressed` 观测事件，防止源码/十六进制场景 prompt 飙升至 68K–117K 撞爆预算与 `model_deadline`。
+  - `workbench.run(mode="exec")` 前台超时上限从 `180s` 收紧至 `120s`（兼容保留 schema `maximum=600` 静默夹紧并记录有效 `timeout_seconds`）。
+- 离线验证：新增 10 项单测/契约/集成测试（`tests/unit/test_extractor_http_decode.py`、`tests/contracts/test_exec_proxy.py`、`tests/integration/test_slim_runner.py`），全量非嵌套回归 **159 passed / 0 failed**（主套件 153 passed + `test_workbench.py` 非嵌套 6 passed）；待宿主机补装通用离线分析库（`pycryptodome`、`capstone`、`pyelftools`、`z3-solver`、`numpy`、`Pillow`、`requests`、`websocket-client`）后定向复测 5 道未解题及抽检已解题。
+
+61. **定向复测归因与 3 项精准纠偏：密文 Flag 出处提醒、沙箱只读挂载 `.venv`、回调压缩失忆阈值（2026-11-30）**
+
+- 定向复测结果（7 项，`runs/retest-w1/w2/w3`）：**`a-16`（8.5m, 0.98M）与 `c-02`（25.5m, 1.13M）双双 1/1 补回**，全题集累计达 **60/63（95.2%）**，`d-01` 抽检 0.5m 无回退；`b-02` 离线核对确认 0 漏旗。同时暴露出 3 个精准工程根因：
+  1. **`b-01` 看似 2/4 实为 4/4（SSH 密文未提示）**：`retest-w2` 产物核对显示 `b-01` 已在 `workbench.run` 里经 SSH 拿到全部 4 个真实 Flag，但后 2 个走 SSH 密文（`causes: ["ssh_encrypted"]`）被 `LOCAL_DERIVATION` 阻断且系统未告知模型改调 `ssh.exec`；
+  2. **`.venv` 分析库在沙箱内不可见**：`sandbox_setup.py` 只挂 `/usr`，未挂 `.venv/lib/python*/site-packages`，导致 `f2-05` 仍 8 次缺 `capstone`、`b-02` 仍 8 次缺 `PIL`、`b-01` 仍 12 次缺 `paramiko`；
+  3. **28K Token 压缩线过激导致高频失忆**：`f2-05` 被砍 35 次（34 次仅由 28K 触发）、`c-03` 被砍 28 次（26 次由 28K 触发）、`b-01` 27 次、`b-02` 62 次（每 6–7 轮清一次历史记忆）。
+- 3 项精准修复（零题目特判、严守信任边界）：
+  - `ctf_agent/core/slim_runner.py`：在不放开 `LOCAL_DERIVATION` 前提下，新增 `_detect_unextracted_local_flag_notice()`，当 `workbench.run` stdout 出现未提交 Flag 形态且无 `TARGET_DIRECT` 提取时，结合本次 `TARGET_DIRECT` 是否含 SSH/TLS 密文注入 `[PROVENANCE_NOTICE]` 指导改用 `ssh.exec` / `http.request` 并记脱敏事件 `slim_provenance_boundary_notice`；同步修正 `SLIM_SYSTEM_PROMPT` 第 5 条。
+  - `ctf_agent/tools/sandbox_setup.py`、`ctf_agent/tools/workbench.py`：自动检测宿主 virtualenv `purelib`，以只读 `mount --bind` + `remount,ro,bind` 挂载至沙箱 `/ctfvenv` 并注入 `PYTHONPATH=/ctfvenv`。
+  - `ctf_agent/config.py`、`ctf_agent/core/slim_runner.py`：`slim_compress_chars` 回调至 `80,000`，`slim_compress_prompt_tokens` 回调至 `52,000`（只兜底 60K–117K 失控，不再截断 30K–45K 正常工作上下文）。
+- 验证：新增 `test_slim_runner_emits_provenance_notice_for_ssh_encrypted_workbench_flag` 与 `test_workbench_broker_venv_mount_env_and_readonly_script`，全量非嵌套回归 **161 passed / 0 failed**（主套件 154 + `test_workbench.py` 7）。下一步宿主机复测 `b-01`、`b-02`、`c-03`、`f2-05`。
+
+62. **压缩阈值回调、M2 非 LLM 比赛级多题调度器（B）与显式强模型升级（A）（2026-11-30）**
+
+- 压缩阈值回调：`80K/52K` 实测使单次 token 上涨 45%–68% 并腰斩固定预算内的探索轮数，回调 `slim_compress_chars=56000`、`slim_compress_prompt_tokens=38000`（`ctf_agent/config.py`、`ctf_agent/core/slim_runner.py`），保留 `/ctfvenv` 挂载与 `[PROVENANCE_NOTICE]`。
+- M2 非 LLM 比赛级并发调度器（`ctf_agent/scheduler/`、`ctf_agent/blackboard/{db,store}.py`、`ctf_agent/cli.py`、`config/schedule.example.json`）：
+  - 黑板增量新增 `competition_runs`、`instance_leases`、`schedule_decisions` 三张表（历史库只读兼容不受影响），`reserve_instance_lease()` 事务级强制执行平台并发实例硬上限（`max_active_instances`，默认 3）。
+  - 确定性 `CompetitionScheduler` 支持 `value_first`（按剩余价值/估算耗时排序、单旗快题优先、未知分数不视为 0）与 `fixed_order` 基线；Wave 1 轻量探索 → 停滞挂起释放槽位 → Wave 2 重开并显式升级强模型角色；关闭失败进入 `cleanup_pending` 继续占槽并自动重试；启动先对账平台状态与遗留租约实现崩溃恢复；收官缓冲期冻结新派发并统一清场。
+  - 每次尝试保留独立不可改写记录行，绝不把后续成功回填到早先失败的尝试；`ctf-agent batch --config ... --scope ... --schedule ... [--out ...]` 接通生产单题 `SlimRunner`。
+  - 依赖方向合同更新（`tests/contracts/test_dependency_direction.py`）：禁止 `scheduler` 直接导入 `tools`。
+- 显式可审计强模型升级与 TeleAI MaaS 接入（`ctf_agent/config.py`、`ctf_agent/core/slim_runner.py`、`ctf_agent/bootstrap.py`、`config/models.tiered.json`、`config/agent.tiered.json`）：
+  - `AgentConfig` 新增显式开关 `slim_escalate_role`、`slim_escalate_after_seconds`（默认 900s）、`slim_escalate_after_tokens`（默认 2M）；`SlimRunner` 支持 `initial_role`（供 CLI `--role` 与 M2 Wave 2 直接指定角色）以及单题内达到阈值后显式升级并记录 `slim_model_escalated` 审计事件（角色未配置时写 `slim_model_escalation_skipped` 绝不静默降级）。
+  - 接入 TeleAI MaaS `xing4.1-preview`（`https://api-maas.teleai.com.cn/v1`，密钥仅经 `api_key_envs: ["TELEAI_API_KEY"]` 读取自 gitignored `.env`，受跟踪文件 0 明文密钥）。
+- 离线验收：新增 `tests/contracts/test_scheduler.py`、`tests/evaluation/test_scheduler_comparison.py`（证明同全局墙钟下 `value_first` 3 槽显著优于 `fixed_order` 串行基线）及 `test_slim_runner.py` 2 项升级审计单测，全量非嵌套回归 **168 passed / 0 failed**（161 + 7）。
+
+63. **异构外脑会诊机制（Cross-Model Advisor）与放弃前二次会诊（2026-11-30）**
+
+- 实测依据：`b-01` 在回调 `56K/38K` 后于 11.2m / 87 次 / 1.81M 内干净补齐 **4/4 `official_completed`**；`b-02` 在 14m32s 顺利升级 `xing4.1-preview`，但强模型继承了 `deepseek-flash` 94 轮受挫上下文后仍于 19.4m 以 `agent_stopped` 提前停止——验证了长上下文“自我锚定”问题，以及“局外人干净简报会诊”的价值。
+- 实现（`ctf_agent/config.py`、`ctf_agent/core/slim_runner.py`、`config/models.tiered.json`、`config/agent.advisor.json`、`config/agent.tiered.json`）：
+  - `AgentConfig` 新增显式 opt-in 开关：`slim_advisor_role`（默认 `None`）、`slim_advisor_after_calls=30`、`slim_advisor_after_seconds=480`、`slim_advisor_max_consults_per_flag=3`、`slim_advisor_max_output_chars=1800`；拿到新官方 Flag 自动重置每旗会诊额度。
+  - 干净局外人简报（`_build_advisor_messages`）：**绝不传入主执行器的完整原始对话**，仅传入 ≤ 6.5KB 的客观战况（目标、官方进度、ROM 已测/未测资产、作战笔记、最近 15 步精简动作摘要、历史外脑建议去重），外脑以纯文本（`tools=None`）输出 2–3 条全新切入点与止损项，以 `[CROSS_MODEL_ADVISOR_SUGGESTION — advisory_only]` 注入主执行器上下文。
+  - 放弃前挽救：当主执行器在官方未完成且有剩余预算和会诊额度时连续两次仅回纯文本（即将 `agent_stopped`），自动触发 `pre_stop_second_opinion` 会诊一次并重置放弃计数，避免提前弃权。
+  - 故障隔离与审计：外脑无工具权限、不放宽验旗边界；外脑异常仅记 `slim_advisor_failed` 不影响主执行器继续运行；角色未配置记 `slim_advisor_skipped` 不静默降级；成功会诊记 `slim_advisor_consulted` 并将真实 token 记入 `usage` 表。
+- 配置文件：新增纯外脑配置 `config/agent.advisor.json`（全程 `deepseek-flash` 执行 + `xing4.1-preview` 会诊），`config/agent.tiered.json` 启用“先会诊、后升级”组合模式。
+- 验收：新增 2 项集成测试（覆盖局外人简报、历史建议去重、放弃前挽救、异常隔离、未配置角色跳过与配置校验），全量非嵌套回归 **170 passed / 0 failed**（163 + 7），`SECRET_CHECK_CLEAN=True`。
+
 60. **全量 63 题扫测与加时复核完成（2026-11-28/29）**
 
 - 首轮全量（3 路并发，单旗 30 分钟/4M，按 flag 刷新）：**55/63 题、60/74 flag、估算 18,200/23,000**；2 小时 50 分，2,672 次模型调用，58.8M token，模型墙钟占比 51.6%。
@@ -451,3 +501,29 @@
 - 最终：**58/63 题、65/74 flag、估算 19,900/23,000（86.5%）**；两轮合计约 86.5M token、3,693 次模型调用。b 系列：b-01 4/4、b-03 4/4、b-02 1/6（9/14 flag）。
 - 剩余未解停止原因：a-16/c-02 `wall_clock`、c-03 `model_deadline`、f2-05 `model_tokens`（6M）、b-02 `wall_clock`（首旗后 40 分钟无新 flag）。
 - 运行约束：每题/每 flag 均有硬时限与 token 上限；三轮复用同一 session 隔离进度缓存；所有实例均已关闭，无遗留容器。
+
+64. **主循环瘦身（删 `slim_escalate`）、同场次脱敏方法卡与离/在线分治知识检索（2026-11-30）**
+
+- 实测依据与克制原则：三题并发实测中，**异构外脑会诊（`advisor`）**仅耗 **28K token**（~0.5% 额外成本）即将 `b-02` 从 `1/6` 推至 `4/6`（+3 新旗，仍继续推进），完胜单题全量换将 `slim_escalate`（0.91M / +0 旗 / 提前 `agent_stopped`）；而 `c-03` 与 `f2-05` 各会诊 3 次仍 `0/1`，反证两者分别受限于外部 CVE/组件检索与同场次同族方法迁移。据此执行“做减法 + 只补两块通用底座”，明确拒绝 `sapper-v2` 式手写静态 KB、LLM 总指挥与双状态图。
+- 阶段 A · 做减法瘦身主循环：
+  - 移除 `AgentConfig` 与 `SlimRunner` 中失效的单题内热切状态机（`slim_escalate_role` / `slim_escalate_after_seconds` / `slim_escalate_after_tokens` / `_maybe_escalate_model`），清理 `config/agent.advisor*.json` 与 `config/agent.tiered.json` 冗余配置；保留 M2 调度器跨波次 `initial_role` 独立尝试能力与经实测验证的 `advisor`。
+- 阶段 B · 同场次“已解方法卡”迁移（0 新增工具，严守隔离与脱敏边界）：
+  - `ctf_agent/blackboard/{db,store}.py` 新增轻量表 `campaign_playbooks`（兼容旧库）；`ctf_agent/core/playbooks.py` 实现确定性蒸馏与硬脱敏（剥离一切 Flag 形态、本次运行所有 `flag_candidates` 原值、IPv4/端口、凭据/Token/UUID/长 Hex，卡片 ≤1.5KB、索引 ≤1KB，以 `ObservationSource.LOCAL_DERIVATION` 存为普通黑板 Artifact）。
+  - 严格限定在同一 `campaign_id`（`cli.py batch` 自动用 `competition_id`，单题 `cli.py run --campaign <id>` 显式指定），跨场次完全隔离；后续题目仅在初始提示收到 1 行目录索引，按需经 `ScopedArtifactReader.allowed_external_ids` 复用现有 `artifact.read` 读取，绝不进入提旗通道。
+- 阶段 C · 知识获取离/在线分治（零手写静态 KB）：
+  - **离线赛模式（默认，维持 6 核心原语）**：`ctf_agent/tools/sandbox_setup.py` + `workbench.py` 将 `/usr/local/bin` 加入沙箱 `PATH`，并自动检测宿主机可选离线库目录（`nuclei-templates`、`exploitdb`，支持 `CTF_NUCLEI_TEMPLATES_DIR` / `CTF_EXPLOITDB_DIR` 覆盖），以只读 `ro,bind` 挂载至 `/ctftools/nuclei-templates` 与 `/ctftools/exploitdb`。
+  - **联网赛模式（默认关闭，`enable_web_search=False`）**：新增可选只读工具 `ctf_agent/tools/web_search.py`（`web.search`，支持 `duckduckgo_html` / `tavily` / `custom_json`），代码侧硬拒绝私网/回环/链路本地 IP、当前 `Scope` 靶机域名与比赛平台域名（含 HTTP 重定向跳转与查询关键词防外泄），结果强制截断 ≤4KB 且标为 `LOCAL_DERIVATION`（`advisory_only`）。
+- 验收：新增 `tests/unit/test_playbooks.py`（3 项）与 `tests/contracts/test_web_search.py`（4 项），全量非嵌套回归 **175 passed / 0 failed**（主套件 168 + `test_workbench.py` 非嵌套 7），依赖方向合同全部通过，受跟踪文件零明文密钥泄露。
+
+65. **比赛初版（v1）稳定性收口：外脑耗尽早停止损、模型瞬时抖动退避与方法卡 URL 泛化（2026-12-01）**
+
+- 背景：同场次方法卡实测（`f2-04 → f2-05`）验证了 `f2-04`（4.2m / 562K / 1/1）自动产出 1,253B `LOCAL_DERIVATION` 方法卡、且 `f2-05` 主动查阅 5 次，脱敏检查 Flag/IPv4/UUID/长 Hex/凭据均为 0，仅残留 1 处 hostname URL；同时面向 8 小时 3 槽无人值守比赛初版封版，补齐最后两项高 ROI 稳定性机制，不触碰核心解题架构。
+- 外脑耗尽后的确定性早停止损（`ctf_agent/config.py`、`ctf_agent/core/slim_runner.py`、`config/agent.advisor.json`）：
+  - 新增 `slim_advisor_post_exhaust_calls`（`AgentConfig` 默认 `0` 保持兼容，`config/agent.advisor.json` 显式设为 `20`）。当当前 Flag 窗口的 `advisor` 会诊次数用尽且再执行满 20 次调用仍零进展时，确定性以 `RunStatus.EXHAUSTED` / `stop_reason="stalled_after_advisor"` 结束并写 `slim_stalled_after_advisor` 审计事件，立刻释放实例槽位并交由 M2 调度器挂起；若期间拿到新 Flag 则自动重置计数。
+- 模型瞬时限流/超时退避保活（`ctf_agent/config.py`、`ctf_agent/core/slim_runner.py`）：
+  - 新增 `slim_model_transient_retries=2` 与 `slim_model_transient_backoff_seconds=10.0`（支持测试注入 `sleep_fn`）；仅对明确可恢复的瞬时 `ModelError`（429/502/503/504/超时/连接复位）执行有界指数退避并记 `slim_model_transient_backoff` 事件，严格受总墙钟约束；对 `401`/`403`/认证失败与 `ModelIncompatible` 仍立即 `BLOCKED`，绝不静默降级。
+- 方法卡 URL 泛化脱敏（`ctf_agent/core/playbooks.py`）：
+  - 新增 `_URL_ORIGIN_RE` 将 `https?://<hostname>[:port]` 统一替换为 `<TARGET_ORIGIN>`，保留路径骨架同时剥离前序题目主机名。
+- 验收：新增 2 项集成测试与 URL 泛化断言，全量非嵌套回归 **177 passed / 0 failed**（主套件 170 + `test_workbench.py` 非嵌套 7），配置校验全通过，`SECRET_CHECK_CLEAN=True`。
+
+
