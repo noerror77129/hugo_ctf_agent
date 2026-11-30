@@ -35,6 +35,7 @@ from .tools.http_request import HttpRequestTool
 from .tools.notes import NotesUpdateTool
 from .tools.registry import ToolRegistry
 from .tools.ssh_exec import SshExecTool
+from .tools.web_search import WebSearchTool
 from .tools.wordlists import WordlistTool
 from .tools.workbench import WorkbenchTool
 
@@ -48,11 +49,16 @@ def build_catalog(
     enable_workbench: bool = True,
     enable_notes: bool = True,
     enable_ssh: bool = False,
+    enable_web_search: bool = False,
+    web_search_provider: str = "duckduckgo_html",
+    web_search_endpoint: str | None = None,
+    web_search_api_key_env: str | None = None,
+    web_search_timeout_seconds: float = 12.0,
     fixture_responses: dict[str, dict[str, Any]] | None = None,
     strict_contracts: bool = True,
     **_ignored: Any,
 ) -> ToolRegistry:
-    """Build the narrow orthogonal tool catalog (<= 6 production primitives)."""
+    """Build the narrow orthogonal tool catalog (<= 6 production primitives by default)."""
     tools: list[Any] = [
         HttpRequestTool(),
         ArtifactReadTool(),
@@ -64,6 +70,15 @@ def build_catalog(
         tools.append(NotesUpdateTool())
     if enable_ssh:
         tools.append(SshExecTool())
+    if enable_web_search:
+        tools.append(
+            WebSearchTool(
+                provider=web_search_provider,
+                endpoint=web_search_endpoint,
+                api_key_env=web_search_api_key_env,
+                timeout_seconds=web_search_timeout_seconds,
+            )
+        )
     if profile == "test":
         tools.append(FixtureReplayTool(fixture_responses or {}))
     return ToolRegistry(
@@ -222,6 +237,7 @@ def build_slim_runner(
     platform: Any | None,
     cleanup: Callable[[], None] | None = None,
     transport_factory: Callable[[str], Any] | None = None,
+    initial_role: str = "executor",
 ) -> SlimRunner:
     """Build the continuous single-loop SlimRunner (sole production core)."""
     if loaded.models is None:
@@ -231,6 +247,11 @@ def build_slim_runner(
         enable_workbench=True,
         enable_notes=True,
         enable_ssh=loaded.agent.enable_ssh,
+        enable_web_search=loaded.agent.enable_web_search,
+        web_search_provider=loaded.agent.web_search_provider,
+        web_search_endpoint=loaded.agent.web_search_endpoint,
+        web_search_api_key_env=loaded.agent.web_search_api_key_env,
+        web_search_timeout_seconds=loaded.agent.web_search_timeout_seconds,
         strict_contracts=loaded.agent.strict_contracts,
     )
     reserved = (
@@ -260,7 +281,7 @@ def build_slim_runner(
         clock=board.clock,
         cleanup=cleanup,
     )
-    return SlimRunner(deps, run.run_id)
+    return SlimRunner(deps, run.run_id, initial_role=initial_role)
 
 
 build_live_runner = build_slim_runner
