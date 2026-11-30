@@ -47,6 +47,8 @@ class NetBroker:
         max_total_bytes: int = 33_554_432,
         max_connection_bytes: int = 4_194_304,
         connect_timeout: float = 10.0,
+        down_eof_grace: float = 2.0,
+        idle_timeout: float = 60.0,
     ):
         self.socket_path = Path(socket_path)
         self.records_dir = Path(records_dir)
@@ -66,6 +68,8 @@ class NetBroker:
         self.max_total_bytes = max(1024, int(max_total_bytes))
         self.max_connection_bytes = max(1024, int(max_connection_bytes))
         self.connect_timeout = float(connect_timeout)
+        self.down_eof_grace = max(0.1, float(down_eof_grace))
+        self.idle_timeout = max(1.0, float(idle_timeout))
         self._lock = threading.Lock()
         self._idle_cond = threading.Condition(self._lock)
         self._active_exchanges = 0
@@ -407,19 +411,49 @@ class NetBroker:
         target: socket.socket,
         record: dict[str, Any],
     ) -> None:
-        """Relay control<->target while archiving both directions to disk."""
-        control.settimeout(None)
-        target.settimeout(None)
+        """Relay control<->target while archiving both directions to disk.
+
+        Preserves TCP half-close semantics (client SHUT_WR never truncates a
+        pending server response) while bounding post-EOF idle wait so a server
+        close never deadlocks archiving when a client keeps its write half open.
+        """
+        poll_interval = min(1.0, max(0.05, self.down_eof_grace / 4.0))
+        control.settimeout(poll_interval)
+        target.settimeout(poll_interval)
         up_file = open(record["up_path"], "wb")
         down_file = open(record["down_path"], "wb")
-        stopped = threading.Event()
+        abort = threading.Event()
+        up_eof = threading.Event()
+        down_eof = threading.Event()
 
-        def pump(src: socket.socket, dst: socket.socket, sink_file, counter: str) -> None:
+        def pump(
+            src: socket.socket,
+            dst: socket.socket,
+            sink_file,
+            counter: str,
+            own_eof: threading.Event,
+            peer_eof: threading.Event,
+            peer_eof_grace: float,
+        ) -> None:
+            last_activity = time.monotonic()
+            peer_eof_since: float | None = None
             try:
-                while not stopped.is_set():
-                    chunk = src.recv(65536)
+                while not abort.is_set() and not self._stop.is_set():
+                    try:
+                        chunk = src.recv(65536)
+                    except socket.timeout:
+                        now = time.monotonic()
+                        if peer_eof.is_set():
+                            if peer_eof_since is None:
+                                peer_eof_since = now
+                            if now - peer_eof_since >= peer_eof_grace:
+                                break
+                        elif now - last_activity >= self.idle_timeout:
+                            break
+                        continue
                     if not chunk:
                         break
+                    last_activity = time.monotonic()
                     with self._lock:
                         remaining = min(
                             self.max_connection_bytes - record["conn_bytes"],
@@ -433,7 +467,7 @@ class NetBroker:
                                 else "connection_byte_cap"
                             )
                     if remaining <= 0:
-                        stopped.set()
+                        abort.set()
                         for sock in (src, dst):
                             try:
                                 sock.close()
@@ -454,7 +488,7 @@ class NetBroker:
                         with self._lock:
                             record["truncated"] = True
                             record["truncated_reason"] = "connection_byte_cap"
-                        stopped.set()
+                        abort.set()
                         for sock in (src, dst):
                             try:
                                 sock.close()
@@ -464,28 +498,34 @@ class NetBroker:
             except OSError:
                 pass
             finally:
-                stopped.set()
+                own_eof.set()
                 try:
                     dst.shutdown(socket.SHUT_WR)
                 except OSError:
                     pass
 
         thread_up = threading.Thread(
-            target=pump, args=(control, target, up_file, "up_bytes"), daemon=True
+            target=pump,
+            args=(control, target, up_file, "up_bytes", up_eof, down_eof, self.down_eof_grace),
+            daemon=True,
         )
         thread_down = threading.Thread(
-            target=pump, args=(target, control, down_file, "down_bytes"), daemon=True
+            target=pump,
+            args=(target, control, down_file, "down_bytes", down_eof, up_eof, self.idle_timeout),
+            daemon=True,
         )
         thread_up.start()
         thread_down.start()
-        thread_up.join()
-        thread_down.join(timeout=5.0)
-        stopped.set()
+        thread_down.join()
+        thread_up.join(timeout=max(1.0, self.down_eof_grace + 1.0))
+        abort.set()
         for closer in (control, target):
             try:
                 closer.close()
             except OSError:
                 pass
+        if thread_up.is_alive():
+            thread_up.join(timeout=1.0)
         for handle in (up_file, down_file):
             try:
                 handle.close()

@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 
@@ -77,28 +78,65 @@ def _open_broker(socket_path: str, command: str, timeout: float = 15.0) -> tuple
         return None, str(exc)
 
 
-def _relay_bidirectional(a: socket.socket, b: socket.socket) -> None:
-    def pump(src: socket.socket, dst: socket.socket) -> None:
+def _relay_bidirectional(
+    client: socket.socket,
+    upstream: socket.socket,
+    *,
+    down_eof_grace: float = 2.0,
+    idle_timeout: float = 60.0,
+) -> None:
+    poll = min(1.0, max(0.05, down_eof_grace / 4.0))
+    client.settimeout(poll)
+    upstream.settimeout(poll)
+    up_eof = threading.Event()
+    down_eof = threading.Event()
+
+    def pump(
+        src: socket.socket,
+        dst: socket.socket,
+        own_eof: threading.Event,
+        peer_eof: threading.Event,
+        grace: float,
+    ) -> None:
+        last_activity = time.monotonic()
+        peer_eof_since: float | None = None
         try:
             while True:
-                data = src.recv(65536)
+                try:
+                    data = src.recv(65536)
+                except socket.timeout:
+                    now = time.monotonic()
+                    if peer_eof.is_set():
+                        if peer_eof_since is None:
+                            peer_eof_since = now
+                        if now - peer_eof_since >= grace:
+                            break
+                    elif now - last_activity >= idle_timeout:
+                        break
+                    continue
                 if not data:
                     break
+                last_activity = time.monotonic()
                 dst.sendall(data)
         except OSError:
             pass
         finally:
+            own_eof.set()
             try:
                 dst.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
 
-    t1 = threading.Thread(target=pump, args=(a, b), daemon=True)
-    t2 = threading.Thread(target=pump, args=(b, a), daemon=True)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
+    t_up = threading.Thread(
+        target=pump, args=(client, upstream, up_eof, down_eof, down_eof_grace), daemon=True
+    )
+    t_down = threading.Thread(
+        target=pump, args=(upstream, client, down_eof, up_eof, idle_timeout), daemon=True
+    )
+    t_up.start()
+    t_down.start()
+    t_down.join()
+    t_up.join(timeout=max(1.0, down_eof_grace + 1.0))
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -241,18 +279,37 @@ class LoopbackBrokerProxy:
                 origin_path += "?" + parsed.query
             out_headers = [f"{method} {origin_path} {version}"]
             has_host = False
+            is_upgrade = False
+            raw_headers: list[tuple[str, str, str]] = []
             for hline in lines[1:]:
                 if not hline or ":" not in hline:
                     continue
-                hname = hline.split(":", 1)[0].strip().lower()
-                if hname in {"proxy-connection", "proxy-authorization", "connection"}:
+                hname_raw, hval_raw = hline.split(":", 1)
+                hname = hname_raw.strip().lower()
+                if hname == "upgrade" and hval_raw.strip():
+                    is_upgrade = True
+                if hname == "connection" and "upgrade" in hval_raw.lower():
+                    is_upgrade = True
+                raw_headers.append((hname, hval_raw, hline))
+            has_upgrade_conn = False
+            for hname, hval_raw, hline in raw_headers:
+                if hname in {"proxy-connection", "proxy-authorization"}:
+                    continue
+                if hname == "connection":
+                    if is_upgrade:
+                        out_headers.append(hline)
+                        has_upgrade_conn = True
                     continue
                 if hname == "host":
                     has_host = True
                 out_headers.append(hline)
             if not has_host:
                 out_headers.append(f"Host: {parsed.netloc}")
-            out_headers.append("Connection: close")
+            if is_upgrade:
+                if not has_upgrade_conn:
+                    out_headers.append("Connection: Upgrade")
+            else:
+                out_headers.append("Connection: close")
             forwarded = ("\r\n".join(out_headers) + "\r\n\r\n").encode("latin-1") + rest
             client.settimeout(None)
             upstream.sendall(forwarded)
