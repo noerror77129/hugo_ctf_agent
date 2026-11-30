@@ -190,6 +190,13 @@ class AgentConfig(_ConfigBase):
     # Opt-in SSH execution against an authorized pivot/direct TCP host.
     # Requires the optional paramiko dependency and an explicit scope.
     enable_ssh: bool = False
+    # Opt-in read-only public web search (ONLY for competitions permitting
+    # public Internet reference lookup; OFF by default).
+    enable_web_search: bool = False
+    web_search_provider: Literal["duckduckgo_html", "tavily", "custom_json"] = "duckduckgo_html"
+    web_search_endpoint: str | None = None
+    web_search_api_key_env: str | None = None
+    web_search_timeout_seconds: float = Field(default=12.0, gt=0, le=60)
     # Opt-in bounded credential validation against SSH/HTTP services.
     # Passwords are read from artifacts only, never from tool arguments.
     enable_credential_test: bool = False
@@ -273,6 +280,7 @@ class AgentConfig(_ConfigBase):
     # fact kind once the run has any facts.  Benchmark configs enable it.
     require_fact_grounding: bool = False
     slim_compress_chars: int = Field(default=56000, ge=4000, le=400000)
+    slim_compress_prompt_tokens: int = Field(default=38000, ge=4000, le=200000)
     slim_max_tool_result_chars: int = Field(default=3600, ge=1000, le=20000)
     slim_workbench_max_connections: int = Field(default=100_000, ge=64, le=500_000)
     slim_workbench_max_connections_per_call: int = Field(default=512, ge=16, le=10_000)
@@ -281,6 +289,14 @@ class AgentConfig(_ConfigBase):
     slim_surface_gravity_threshold: int = Field(default=12, ge=3, le=100)
     slim_workbench_surface_gravity_threshold: int = Field(default=12, ge=2, le=50)
     slim_surface_gravity_enforce: bool = True
+    slim_advisor_role: str | None = None
+    slim_advisor_after_calls: int = Field(default=30, ge=2, le=500)
+    slim_advisor_after_seconds: int = Field(default=480, ge=10, le=7200)
+    slim_advisor_max_consults_per_flag: int = Field(default=3, ge=1, le=10)
+    slim_advisor_max_output_chars: int = Field(default=1800, ge=400, le=6000)
+    slim_advisor_post_exhaust_calls: int = Field(default=0, ge=0, le=200)
+    slim_model_transient_retries: int = Field(default=2, ge=0, le=5)
+    slim_model_transient_backoff_seconds: float = Field(default=10.0, ge=0.0, le=120.0)
     snapshot: SnapshotLimits = Field(default_factory=SnapshotLimits)
     success_criteria: SuccessCriteria | None = None
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
