@@ -62,6 +62,15 @@ def _parser() -> argparse.ArgumentParser:
         default="slim",
         help="execution core (slim single-loop)",
     )
+    run.add_argument(
+        "--role",
+        default="executor",
+        help="initial model role from models config (e.g. executor or escalated_executor)",
+    )
+    run.add_argument(
+        "--campaign",
+        help="optional campaign id to share sanitized solved playbooks within the same competition",
+    )
 
     status = sub.add_parser("status", help="show a run summary")
     status.add_argument("run_id")
@@ -97,6 +106,13 @@ def _parser() -> argparse.ArgumentParser:
     hint = sub.add_parser("hint", help="operator-only platform hint lookup (may reduce score)")
     hint.add_argument("--config", required=True)
     hint.add_argument("--challenge", required=True)
+
+    batch = sub.add_parser("batch", help="run M2 non-LLM competition scheduler across challenges")
+    batch.add_argument("--config", required=True)
+    batch.add_argument("--scope", required=True)
+    batch.add_argument("--schedule", required=True)
+    batch.add_argument("--out", help="optional path to write sanitized batch report JSON")
+    batch.add_argument("--competition-id", help="optional competition_id for crash recovery resume")
     return parser
 
 
@@ -236,6 +252,11 @@ def _run_command(args: argparse.Namespace) -> int:
                 "config_path": str(loaded.agent_path),
                 "platform_session": session_key,
                 "runner_mode": "slim",
+                **(
+                    {"campaign_id": str(args.campaign).strip()}
+                    if getattr(args, "campaign", None) and str(args.campaign).strip()
+                    else {}
+                ),
             },
         )
         if platform is not None and found_challenge is not None:
@@ -262,6 +283,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 run=run,
                 platform=platform,
                 cleanup=cleanup,
+                initial_role=str(getattr(args, "role", "executor") or "executor"),
             )
             outcome = runner.run()
             _print(outcome.__dict__)
@@ -382,6 +404,183 @@ def _write_json(path: Path, value: Any) -> None:
     )
 
 
+def _batch_command(args: argparse.Namespace) -> int:
+    import time as _time
+    from .scheduler import AttemptResult, AttemptSpec, CompetitionScheduler, load_schedule
+
+    loaded = load_config(args.config)
+    configure_logging(loaded.agent.log_level, loaded.agent.log_file)
+    scope = load_scope(args.scope)
+    schedule = load_schedule(args.schedule)
+    platform = build_platform_from_config(loaded.platform)
+    if platform is None:
+        raise ConfigError("batch requires a configured platform")
+    if loaded.models is None:
+        raise ConfigError("batch requires a configured models file")
+    session_key = platform_session_key(platform)
+    reserved = (
+        platform_host_port(platform.base_url)
+        if hasattr(platform, "base_url")
+        else set()
+    )
+    available_roles = set(loaded.models.roles.keys())
+
+    board = Blackboard(loaded.state_dir)
+    try:
+        def _execute_attempt(spec: AttemptSpec) -> AttemptResult:
+            t0 = _time.monotonic()
+            cid = spec.challenge.challenge_id
+            if not spec.target_addr:
+                return AttemptResult(
+                    challenge_id=cid,
+                    attempt_number=spec.attempt_number,
+                    wave=spec.wave,
+                    role=spec.role,
+                    run_id="",
+                    instance_id=spec.instance_id,
+                    status="failed",
+                    stop_reason="missing_target_addr",
+                    baseline_flags=spec.challenge.correct_flag_count,
+                    official_flags_after=spec.challenge.correct_flag_count,
+                    official_flag_count=spec.challenge.flag_count,
+                    new_flags=0,
+                    completed=False,
+                    elapsed_seconds=round(max(0.0, _time.monotonic() - t0), 3),
+                )
+            allowed, reason = build_scope_checker(reserved).check_url(spec.target_addr, scope)
+            if not allowed:
+                return AttemptResult(
+                    challenge_id=cid,
+                    attempt_number=spec.attempt_number,
+                    wave=spec.wave,
+                    role=spec.role,
+                    run_id="",
+                    instance_id=spec.instance_id,
+                    status="blocked",
+                    stop_reason=f"scope_rejected:{reason}",
+                    baseline_flags=spec.challenge.correct_flag_count,
+                    official_flags_after=spec.challenge.correct_flag_count,
+                    official_flag_count=spec.challenge.flag_count,
+                    new_flags=0,
+                    completed=False,
+                    elapsed_seconds=round(max(0.0, _time.monotonic() - t0), 3),
+                )
+            run = create_run(
+                board,
+                challenge=ChallengeSpec(
+                    challenge_id=cid,
+                    description=spec.challenge.description,
+                    goal=spec.challenge.description or f"Solve {cid}",
+                    target=spec.target_addr,
+                    instance_id=spec.instance_id,
+                    platform_challenge_code=cid,
+                    flag_count=spec.challenge.flag_count,
+                    total_score=spec.challenge.total_score,
+                    success_criteria=loaded.agent.success_criteria,
+                ),
+                scope=scope,
+                budget=spec.budget,
+                target=spec.target_addr,
+                instance_id=spec.instance_id,
+                platform_name=platform.name,
+                config_path=str(loaded.agent_path),
+                baseline_correct_flag_count=spec.challenge.correct_flag_count,
+                official_flag_count=spec.challenge.flag_count,
+                official_correct_flag_count=spec.challenge.correct_flag_count,
+                official_is_completed=spec.challenge.is_completed,
+                metadata={
+                    "config_path": str(loaded.agent_path),
+                    "platform_session": session_key,
+                    "runner_mode": "slim",
+                    "competition_id": spec.competition_id,
+                    "attempt_number": spec.attempt_number,
+                    "wave": spec.wave,
+                    "initial_role": spec.role,
+                },
+            )
+            board.update_progress(
+                run.run_id,
+                ChallengeProgress(
+                    platform=platform.name,
+                    session_key=session_key,
+                    challenge_id=cid,
+                    flag_count=spec.challenge.flag_count,
+                    correct_flag_count=spec.challenge.correct_flag_count,
+                    is_completed=spec.challenge.is_completed,
+                    container_status=spec.challenge.container_status,
+                    container_addr=spec.challenge.container_addr,
+                    raw=spec.challenge.raw,
+                ),
+                authoritative=True,
+            )
+            with _run_lease(board.state_dir, run.run_id):
+                runner = build_slim_runner(
+                    loaded=loaded,
+                    board=board,
+                    run=run,
+                    platform=platform,
+                    cleanup=None,  # scheduler owns instance close/lease release
+                    initial_role=spec.role,
+                )
+                outcome = runner.run()
+            final_run = board.get_run(run.run_id)
+            usage = board.usage_totals(run.run_id)
+            return AttemptResult(
+                challenge_id=cid,
+                attempt_number=spec.attempt_number,
+                wave=spec.wave,
+                role=spec.role,
+                run_id=run.run_id,
+                instance_id=spec.instance_id,
+                status=outcome.status,
+                stop_reason=outcome.reason,
+                baseline_flags=spec.challenge.correct_flag_count,
+                official_flags_after=final_run.official_correct_flag_count,
+                official_flag_count=final_run.official_flag_count,
+                new_flags=max(
+                    0,
+                    final_run.official_correct_flag_count
+                    - spec.challenge.correct_flag_count,
+                ),
+                completed=bool(final_run.official_is_completed),
+                tokens=int(usage.total_tokens or 0),
+                tool_calls=int(outcome.tool_calls or 0),
+                elapsed_seconds=round(max(0.0, _time.monotonic() - t0), 3),
+            )
+
+        scheduler = CompetitionScheduler(
+            board=board,
+            platform=platform,
+            config=schedule,
+            run_executor=_execute_attempt,
+            available_roles=available_roles,
+            competition_id=args.competition_id,
+        )
+        report = scheduler.run()
+        payload = report.to_dict()
+        if args.out:
+            out_path = Path(args.out).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(out_path, payload)
+        _print(
+            {
+                "competition_id": report.competition_id,
+                "status": report.status,
+                "stop_reason": report.stop_reason,
+                "first_attempt_solved": report.first_attempt_solved,
+                "final_solved": report.final_solved,
+                "total_challenges": report.total_challenges,
+                "total_flags_gained": report.total_flags_gained,
+                "total_net_score": report.total_net_score,
+                "max_concurrent_observed": report.max_concurrent_observed,
+                "out": str(Path(args.out).expanduser()) if args.out else None,
+            }
+        )
+        return 0 if report.final_solved == report.total_challenges else 2
+    finally:
+        board.close()
+
+
 def _hint_command(args: argparse.Namespace) -> int:
     loaded = load_config(args.config)
     configure_logging(loaded.agent.log_level, loaded.agent.log_file)
@@ -489,6 +688,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if report["passed"] else 2
         if args.command == "hint":
             return _hint_command(args)
+        if args.command == "batch":
+            return _batch_command(args)
         raise ConfigError(f"unknown command: {args.command}")
     except CtfAgentError as exc:
         print(f"error ({exc.code}): {redact_text(str(exc))}", file=sys.stderr)
