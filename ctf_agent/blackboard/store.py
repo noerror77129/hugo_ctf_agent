@@ -1617,3 +1617,331 @@ class Blackboard:
             "quarantined_artifacts": orphans,
         }
 
+    # -- M2 competition scheduler ledger & atomic slot leases ----------------
+
+    def create_competition(
+        self,
+        *,
+        competition_id: str,
+        platform: str,
+        session_key: str = "",
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = to_iso(self.clock.now())
+        with self.db.tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO competition_runs (
+                    competition_id, platform, session_key, status, config_json,
+                    summary_json, started_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    competition_id,
+                    platform,
+                    session_key,
+                    "running",
+                    canonical_json(redact_obj(config or {})),
+                    "{}",
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM competition_runs WHERE competition_id = ?",
+                (competition_id,),
+            ).fetchone()
+        return self._competition_from_row(row)
+
+    def get_competition(self, competition_id: str) -> dict[str, Any] | None:
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM competition_runs WHERE competition_id = ?",
+                (competition_id,),
+            ).fetchone()
+        return self._competition_from_row(row) if row is not None else None
+
+    def update_competition(
+        self,
+        competition_id: str,
+        *,
+        status: str,
+        stop_reason: str | None = None,
+        summary: dict[str, Any] | None = None,
+        finished: bool = False,
+    ) -> dict[str, Any]:
+        now = to_iso(self.clock.now())
+        with self.db.tx() as conn:
+            existing = conn.execute(
+                "SELECT summary_json, finished_at FROM competition_runs WHERE competition_id = ?",
+                (competition_id,),
+            ).fetchone()
+            if existing is None:
+                raise BlackboardError(f"unknown competition_id: {competition_id}")
+            summary_json = (
+                canonical_json(redact_obj(summary))
+                if summary is not None
+                else existing["summary_json"]
+            )
+            finished_at = now if finished else existing["finished_at"]
+            conn.execute(
+                """
+                UPDATE competition_runs
+                SET status = ?, stop_reason = ?, summary_json = ?,
+                    updated_at = ?, finished_at = ?
+                WHERE competition_id = ?
+                """,
+                (status, stop_reason, summary_json, now, finished_at, competition_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM competition_runs WHERE competition_id = ?",
+                (competition_id,),
+            ).fetchone()
+        return self._competition_from_row(row)
+
+    def reserve_instance_lease(
+        self,
+        competition_id: str,
+        challenge_id: str,
+        *,
+        max_slots: int,
+        attempt_number: int = 1,
+        worker_slot: int | None = None,
+        external_occupied: int = 0,
+    ) -> bool:
+        """Atomically reserve an instance slot if total occupied slots < max_slots."""
+        now = to_iso(self.clock.now())
+        occupied_states = ("reserving", "active", "stopping", "cleanup_pending")
+        with self.db.tx() as conn:
+            cur = conn.execute(
+                """
+                SELECT state FROM instance_leases
+                WHERE competition_id = ? AND challenge_id = ?
+                """,
+                (competition_id, challenge_id),
+            ).fetchone()
+            if cur is not None and cur["state"] in occupied_states:
+                return False
+            cnt = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) AS n FROM instance_leases
+                    WHERE competition_id = ?
+                      AND state IN ('reserving', 'active', 'stopping', 'cleanup_pending')
+                    """,
+                    (competition_id,),
+                ).fetchone()["n"]
+            )
+            if cnt + max(0, int(external_occupied)) >= max(1, int(max_slots)):
+                return False
+            conn.execute(
+                """
+                INSERT INTO instance_leases (
+                    competition_id, challenge_id, state, instance_id, run_id,
+                    worker_slot, attempt_number, updated_at
+                ) VALUES (?, ?, 'reserving', NULL, NULL, ?, ?, ?)
+                ON CONFLICT(competition_id, challenge_id) DO UPDATE SET
+                    state = 'reserving',
+                    instance_id = NULL,
+                    run_id = NULL,
+                    worker_slot = excluded.worker_slot,
+                    attempt_number = excluded.attempt_number,
+                    updated_at = excluded.updated_at
+                """,
+                (competition_id, challenge_id, worker_slot, int(attempt_number), now),
+            )
+        return True
+
+    def update_instance_lease(
+        self,
+        competition_id: str,
+        challenge_id: str,
+        *,
+        state: str,
+        instance_id: str | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        now = to_iso(self.clock.now())
+        with self.db.tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO instance_leases (
+                    competition_id, challenge_id, state, instance_id, run_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(competition_id, challenge_id) DO UPDATE SET
+                    state = excluded.state,
+                    instance_id = COALESCE(excluded.instance_id, instance_leases.instance_id),
+                    run_id = COALESCE(excluded.run_id, instance_leases.run_id),
+                    updated_at = excluded.updated_at
+                """,
+                (competition_id, challenge_id, state, instance_id, run_id, now),
+            )
+
+    def list_instance_leases(
+        self,
+        competition_id: str,
+        *,
+        states: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
+        with self.db.tx() as conn:
+            if states:
+                placeholders = ",".join("?" for _ in states)
+                rows = conn.execute(
+                    f"SELECT * FROM instance_leases WHERE competition_id = ? AND state IN ({placeholders}) ORDER BY challenge_id",
+                    (competition_id, *states),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM instance_leases WHERE competition_id = ? ORDER BY challenge_id",
+                    (competition_id,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_schedule_decision(
+        self,
+        competition_id: str,
+        *,
+        action: str,
+        reason: str,
+        challenge_id: str | None = None,
+        priority: float | None = None,
+        payload: dict[str, Any] | None = None,
+        outcome: str = "recorded",
+    ) -> str:
+        decision_id = new_id("sched")
+        now = to_iso(self.clock.now())
+        with self.db.tx() as conn:
+            seq = (
+                int(
+                    conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) FROM schedule_decisions WHERE competition_id = ?",
+                        (competition_id,),
+                    ).fetchone()[0]
+                )
+                + 1
+            )
+            conn.execute(
+                """
+                INSERT INTO schedule_decisions (
+                    decision_id, competition_id, seq, challenge_id, action, reason,
+                    priority, payload_json, outcome, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    decision_id,
+                    competition_id,
+                    seq,
+                    challenge_id,
+                    action,
+                    reason,
+                    priority,
+                    canonical_json(redact_obj(payload or {})),
+                    outcome,
+                    now,
+                ),
+            )
+        return decision_id
+
+    def list_schedule_decisions(self, competition_id: str) -> list[dict[str, Any]]:
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM schedule_decisions WHERE competition_id = ? ORDER BY seq",
+                (competition_id,),
+            ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = _loads(item.pop("payload_json", "{}"), {})
+            out.append(item)
+        return out
+
+    @staticmethod
+    def _competition_from_row(row: Any) -> dict[str, Any]:
+        item = dict(row)
+        item["config"] = _loads(item.pop("config_json", "{}"), {})
+        item["summary"] = _loads(item.pop("summary_json", "{}"), {})
+        return item
+
+    # ------------------------------------------------------------------
+    # Intra-campaign sanitized solved playbooks
+    # ------------------------------------------------------------------
+    def upsert_campaign_playbook(
+        self,
+        campaign_id: str,
+        *,
+        source_run_id: str,
+        source_challenge_id: str,
+        artifact_id: str,
+        summary: str,
+    ) -> dict[str, Any]:
+        playbook_id = new_id("playbook")
+        now = to_iso(self.clock.now())
+        clean_campaign = str(campaign_id).strip()
+        clean_summary = str(summary).strip()[:240]
+        with self.db.tx() as conn:
+            self._require_run(conn, source_run_id)
+            conn.execute(
+                """
+                INSERT INTO campaign_playbooks (
+                    playbook_id, campaign_id, source_run_id, source_challenge_id,
+                    artifact_id, summary, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(campaign_id, source_challenge_id) DO UPDATE SET
+                    source_run_id = excluded.source_run_id,
+                    artifact_id = excluded.artifact_id,
+                    summary = excluded.summary,
+                    created_at = excluded.created_at
+                """,
+                (
+                    playbook_id,
+                    clean_campaign,
+                    source_run_id,
+                    source_challenge_id,
+                    artifact_id,
+                    clean_summary,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT * FROM campaign_playbooks
+                WHERE campaign_id = ? AND source_challenge_id = ?
+                """,
+                (clean_campaign, source_challenge_id),
+            ).fetchone()
+        return dict(row)
+
+    def list_campaign_playbooks(
+        self,
+        campaign_id: str,
+        *,
+        exclude_challenge_id: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        clean_campaign = str(campaign_id).strip()
+        if not clean_campaign:
+            return []
+        with self.db.tx() as conn:
+            if exclude_challenge_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM campaign_playbooks
+                    WHERE campaign_id = ? AND source_challenge_id != ?
+                    ORDER BY created_at ASC
+                    LIMIT ?
+                    """,
+                    (clean_campaign, exclude_challenge_id, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM campaign_playbooks
+                    WHERE campaign_id = ?
+                    ORDER BY created_at ASC
+                    LIMIT ?
+                    """,
+                    (clean_campaign, max(1, int(limit))),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+

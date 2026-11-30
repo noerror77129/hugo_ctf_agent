@@ -379,6 +379,62 @@ CREATE TABLE IF NOT EXISTS hints (
     raw_ref TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS competition_runs (
+    competition_id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL,
+    session_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT,
+    stop_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS instance_leases (
+    competition_id TEXT NOT NULL REFERENCES competition_runs(competition_id) ON DELETE CASCADE,
+    challenge_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    instance_id TEXT,
+    run_id TEXT,
+    worker_slot INTEGER,
+    attempt_number INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(competition_id, challenge_id)
+);
+CREATE INDEX IF NOT EXISTS idx_instance_leases_state
+    ON instance_leases(competition_id, state);
+
+CREATE TABLE IF NOT EXISTS schedule_decisions (
+    decision_id TEXT PRIMARY KEY,
+    competition_id TEXT NOT NULL REFERENCES competition_runs(competition_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    challenge_id TEXT,
+    action TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    priority REAL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    outcome TEXT NOT NULL DEFAULT 'recorded',
+    created_at TEXT NOT NULL,
+    UNIQUE(competition_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_decisions_comp
+    ON schedule_decisions(competition_id, seq);
+
+CREATE TABLE IF NOT EXISTS campaign_playbooks (
+    playbook_id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL,
+    source_run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    source_challenge_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(campaign_id, source_challenge_id)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_playbooks_campaign
+    ON campaign_playbooks(campaign_id, created_at);
 """
 
 
