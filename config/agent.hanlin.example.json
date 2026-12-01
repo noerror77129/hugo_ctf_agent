@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "state_dir": "../runs",
+  "models": "models.example.json",
+  "platform": "platform.example.json",
+  "tool_profile": "production",
+  "strict_contracts": true,
+  "memory": {
+    "enabled": true,
+    "capture_enabled": true,
+    "max_suggestions": 3,
+    "max_trial_calls": 4,
+    "max_trial_seconds": 60,
+    "trial_budget_fraction": 0.15
+  }
+}

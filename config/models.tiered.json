@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "models": {
+    "deepseek-flash": {
+      "provider": "openai_compatible",
+      "model_name": "deepseek-flash",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_envs": [
+        "CTF_MODEL_API_KEY"
+      ],
+      "context_window": 1048576,
+      "max_output_tokens": 32768,
+      "supports_structured_output": true,
+      "supports_native_tools": true,
+      "input_cost_per_1m": null,
+      "output_cost_per_1m": null,
+      "timeout_seconds": 90,
+      "max_retries": 2,
+      "temperature": 0.2,
+      "data_policy": "benchmark-authorized"
+    },
+    "deepseek-flash-thinking": {
+      "provider": "openai_compatible",
+      "model_name": "deepseek-flash",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_envs": [
+        "CTF_MODEL_API_KEY"
+      ],
+      "context_window": 1048576,
+      "max_output_tokens": 32768,
+      "supports_structured_output": true,
+      "supports_native_tools": true,
+      "enable_thinking": true,
+      "input_cost_per_1m": null,
+      "output_cost_per_1m": null,
+      "timeout_seconds": 180,
+      "max_retries": 2,
+      "temperature": 0.2,
+      "data_policy": "benchmark-authorized"
+    },
+    "xing4.1-preview": {
+      "provider": "openai_compatible",
+      "model_name": "xing4.1-preview",
+      "base_url": "https://api-maas.teleai.com.cn/v1",
+      "api_key_envs": [
+        "TELEAI_API_KEY"
+      ],
+      "context_window": 131072,
+      "max_output_tokens": 16384,
+      "supports_structured_output": true,
+      "supports_native_tools": true,
+      "input_cost_per_1m": null,
+      "output_cost_per_1m": null,
+      "timeout_seconds": 180,
+      "max_retries": 2,
+      "temperature": 0.2,
+      "data_policy": "benchmark-authorized"
+    }
+  },
+  "roles": {
+    "prime_minister": {
+      "required_capabilities": [
+        "native_tools"
+      ],
+      "chain": [
+        "xing4.1-preview",
+        "deepseek-flash"
+      ]
+    },
+    "executor": {
+      "required_capabilities": [
+        "native_tools"
+      ],
+      "chain": [
+        "deepseek-flash"
+      ]
+    },
+    "thinking_executor": {
+      "required_capabilities": [
+        "native_tools"
+      ],
+      "chain": [
+        "deepseek-flash-thinking"
+      ]
+    },
+    "escalated_executor": {
+      "required_capabilities": [
+        "native_tools"
+      ],
+      "chain": [
+        "xing4.1-preview"
+      ]
+    },
+    "advisor": {
+      "required_capabilities": [],
+      "chain": [
+        "xing4.1-preview"
+      ]
+    },
+    "auditor": {
+      "required_capabilities": [
+        "native_tools"
+      ],
+      "chain": [
+        "deepseek-flash"
+      ]
+    }
+  }
+}

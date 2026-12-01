@@ -1,0 +1,11 @@
+shell.php
+shell.php.jpg
+shell.phtml
+shell.php5
+shell.phar
+shell.pHp
+shell.php%00.jpg
+shell.jpg.php
+shell.php;.jpg
+.htaccess
+.user.ini

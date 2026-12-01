@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ctf-agent"
+version = "0.1.0"
+description = "Evidence-driven, single-run CTF agent (M0/M1)"
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.7",
+  "httpx>=0.27",
+  "jsonschema>=4.22",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+analysis = ["Flask>=3.0,<4"]
+ssh = ["paramiko>=3.4"]
+
+[project.scripts]
+ctf-agent = "ctf_agent.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ctf_agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+markers = [
+  "contract: contract tests",
+  "integration: integration tests",
+  "evaluation: evaluation tests",
+]
+
+[tool.setuptools.package-data]
+ctf_agent = ["data/wordlists/*.txt"]
