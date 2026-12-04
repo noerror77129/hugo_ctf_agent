@@ -30,14 +30,21 @@ from .platform.submitter import SubmitterImpl
 from .platform.tsec import TsecClient
 from .policy.scope import ScopeChecker
 from .tools.artifact_read import ArtifactReadTool
+from .tools.browser_act import BrowserActTool
 from .tools.fixture_replay import FixtureReplayTool
+from .tools.http_compare import HttpCompareTool
+from .tools.http_probe import HttpProbeTool
 from .tools.http_request import HttpRequestTool
 from .tools.notes import NotesUpdateTool
+from .tools.oob_listen import OobListenTool
 from .tools.registry import ToolRegistry
+from .tools.session_pty import SessionPtyTool
 from .tools.ssh_exec import SshExecTool
+from .tools.surface_extract import SurfaceExtractTool
 from .tools.web_search import WebSearchTool
 from .tools.wordlists import WordlistTool
 from .tools.workbench import WorkbenchTool
+from .tools.workspace_inspect import WorkspaceInspectTool
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -50,7 +57,11 @@ def build_catalog(
     enable_notes: bool = True,
     enable_ssh: bool = False,
     enable_web_search: bool = False,
-    web_search_provider: str = "duckduckgo_html",
+    enable_capability_tools: bool = False,
+    enable_browser: bool = False,
+    enable_session_pty: bool = False,
+    enable_oob: bool = False,
+    web_search_provider: str = "deepseek",
     web_search_endpoint: str | None = None,
     web_search_api_key_env: str | None = None,
     web_search_timeout_seconds: float = 12.0,
@@ -63,11 +74,20 @@ def build_catalog(
         HttpRequestTool(),
         ArtifactReadTool(),
         WordlistTool(),
+        WorkspaceInspectTool(),
     ]
     if enable_workbench:
         tools.append(WorkbenchTool())
     if enable_notes:
         tools.append(NotesUpdateTool())
+    if enable_capability_tools:
+        tools.extend([SurfaceExtractTool(), HttpProbeTool(), HttpCompareTool()])
+    if enable_browser:
+        tools.append(BrowserActTool())
+    if enable_session_pty:
+        tools.append(SessionPtyTool())
+    if enable_oob:
+        tools.append(OobListenTool())
     if enable_ssh:
         tools.append(SshExecTool())
     if enable_web_search:
@@ -238,8 +258,11 @@ def build_slim_runner(
     cleanup: Callable[[], None] | None = None,
     transport_factory: Callable[[str], Any] | None = None,
     initial_role: str = "executor",
-) -> SlimRunner:
-    """Build the continuous single-loop SlimRunner (sole production core)."""
+    advisor_enabled: bool | None = None,
+    advisor_breaker: Any | None = None,
+    budget_extension_provider: Callable[[dict[str, Any]], dict[str, int] | None] | None = None,
+) -> Any:
+    """Build the configured execution engine (slim by default, v4 opt-in)."""
     if loaded.models is None:
         raise ConfigError("a model configuration is required for live runs")
     catalog = build_catalog(
@@ -248,6 +271,12 @@ def build_slim_runner(
         enable_notes=True,
         enable_ssh=loaded.agent.enable_ssh,
         enable_web_search=loaded.agent.enable_web_search,
+        enable_capability_tools=bool(
+            getattr(loaded.agent, "slim_capability_tools_enabled", True)
+        ),
+        enable_browser=bool(getattr(loaded.agent, "enable_browser", False)),
+        enable_session_pty=bool(getattr(loaded.agent, "enable_session_pty", False)),
+        enable_oob=bool(getattr(loaded.agent, "enable_oob", False)),
         web_search_provider=loaded.agent.web_search_provider,
         web_search_endpoint=loaded.agent.web_search_endpoint,
         web_search_api_key_env=loaded.agent.web_search_api_key_env,
@@ -269,6 +298,24 @@ def build_slim_runner(
         transport_factory=transport_factory,
     )
     submitter = SubmitterImpl(board, platform) if platform is not None else None
+    if str(getattr(loaded.agent, "runner_engine", "slim") or "slim").lower() == "v4":
+        from .core.v4 import V4Deps, V4Orchestrator
+
+        v4_deps = V4Deps(
+            blackboard=board,
+            catalog=catalog,
+            models=models,
+            platform=platform,
+            scope_checker=scope_checker,
+            extractor=RegexFlagExtractor(),
+            submitter=submitter,
+            config=loaded.agent,
+            cleanup=cleanup,
+            initial_role=initial_role,
+            orchestrator_role=getattr(loaded.agent, "v4_orchestrator_role", None),
+            thinking_role="thinking_executor",
+        )
+        return V4Orchestrator(v4_deps, run.run_id)
     deps = SlimRunnerDeps(
         blackboard=board,
         catalog=catalog,
@@ -280,8 +327,15 @@ def build_slim_runner(
         config=loaded.agent,
         clock=board.clock,
         cleanup=cleanup,
+        advisor_breaker=advisor_breaker,
+        budget_extension_provider=budget_extension_provider,
     )
-    return SlimRunner(deps, run.run_id, initial_role=initial_role)
+    return SlimRunner(
+        deps,
+        run.run_id,
+        initial_role=initial_role,
+        advisor_enabled=advisor_enabled,
+    )
 
 
 build_live_runner = build_slim_runner

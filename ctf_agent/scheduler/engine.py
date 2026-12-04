@@ -12,6 +12,7 @@ Responsibilities (strictly separated from single-challenge solving):
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -20,7 +21,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
 from ..blackboard.store import Blackboard
-from ..contracts import Budget, ChallengeInfo
+from ..contracts import Budget, ChallengeInfo, InstanceInfo
 from ..errors import PlatformError
 from ..ids import new_id
 from ..platform.base import normalize_addr, platform_session_key
@@ -39,6 +40,12 @@ class AttemptSpec:
     budget: Budget
     instance_id: str
     target_addr: str
+    all_targets: tuple[str, ...] = ()
+    offline: bool = False
+    advisor_enabled: bool | None = None
+    overtime_round: int = 0
+    parallel_angle: str = ""
+    worker_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -114,48 +121,283 @@ class CompetitionScheduler:
         self._sleep = sleep_fn or time.sleep
         self._active_run_ids: dict[str, str] = {}
         self._active_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._deadline_mono: float | None = None
+        self._wave1_backlog_count: int = 0
         self._max_concurrent_observed = 0
+        # Objective partial-progress signal derived from the run's world state.
+        # Kept in memory and rebuilt from the blackboard after restart.
+        self._world_progress_by_cid: dict[str, float] = {}
 
-    def _select_role(self, wave: int) -> tuple[str, str]:
+    def register_active_run(self, worker_key: str, run_id: str) -> None:
+        """Register an in-flight worker run_id so sibling completion or global deadline can stop it immediately."""
+        if worker_key and run_id:
+            with self._active_lock:
+                self._active_run_ids[worker_key] = run_id
+
+    def _select_role(self, wave: int, *, overtime: bool = False) -> tuple[str, str]:
         if wave <= 1:
             return self.config.wave1_role, "wave1_default_role"
-        target = self.config.wave2_role
+        target = (
+            str(self.config.endgame_overtime_role).strip()
+            if (overtime and self.config.endgame_overtime_role)
+            else self.config.wave2_role
+        )
         if self.available_roles is not None and target not in self.available_roles:
-            return self.config.wave1_role, f"wave2_role_unavailable:{target}"
-        return target, "wave2_configured_role"
+            return self.config.wave1_role, f"wave{wave}_role_unavailable:{target}"
+        return target, ("overtime_configured_role" if overtime else "wave2_configured_role")
 
-    def _budget_for_wave(self, wave: int, remaining_global: float) -> Budget:
+    def _advisor_enabled_for_wave(self, wave: int, *, overtime: bool = False) -> bool | None:
+        if overtime:
+            return self.config.endgame_overtime_advisor_enabled
+        if wave <= 1:
+            return self.config.wave1_advisor_enabled
+        return self.config.wave2_advisor_enabled
+
+    def request_inline_extension(self, request: dict[str, Any]) -> dict[str, int] | None:
+        """Thread-safe inline budget extension gate called by live SlimRunner workers."""
+        max_ext = int(self.config.max_inline_extensions or 0)
+        if max_ext <= 0:
+            return None
+        used = int(request.get("extensions_used") or 0)
+        if used >= max_ext:
+            return None
+        cid = str(request.get("challenge_id") or "")
+        reason = str(request.get("reason") or "budget")
+
+        with self._state_lock:
+            deadline = self._deadline_mono
+            backlog = self._wave1_backlog_count
+        if deadline is None:
+            return None
+        remaining_global = deadline - self._mono()
+        reserve = float(self.config.endgame_buffer_seconds)
+        available_wall = remaining_global - reserve
+        if available_wall < 60.0:
+            self.board.record_schedule_decision(
+                self.competition_id,
+                challenge_id=cid or None,
+                action="inline_extension_denied",
+                reason="insufficient_global_clock",
+                payload={"remaining_global": round(remaining_global, 1), "trigger": reason},
+            )
+            return None
+        if self.config.inline_extension_require_no_wave1_backlog and backlog > 0:
+            self.board.record_schedule_decision(
+                self.competition_id,
+                challenge_id=cid or None,
+                action="inline_extension_denied",
+                reason="wave1_backlog_present",
+                payload={"wave1_backlog": backlog, "trigger": reason},
+            )
+            return None
+
+        grant_wall = min(
+            int(self.config.inline_extension_wall_seconds),
+            max(0, int(available_wall)),
+        )
+        if grant_wall < 60:
+            return None
+        grant = {
+            "add_wall_seconds": grant_wall,
+            "add_model_tokens": int(self.config.inline_extension_model_tokens),
+            "add_tool_calls": int(self.config.inline_extension_tool_calls),
+            "add_model_calls": int(self.config.inline_extension_model_calls),
+        }
+        self.board.record_schedule_decision(
+            self.competition_id,
+            challenge_id=cid or None,
+            action="inline_extension_granted",
+            reason=reason,
+            payload={
+                "extension_index": used + 1,
+                "max_extensions": max_ext,
+                "remaining_global": round(remaining_global, 1),
+                **grant,
+            },
+            outcome="granted",
+        )
+        return grant
+
+    def _world_progress_score(self, run_id: str) -> float:
+        """Return a bounded objective progress score from the derived world state.
+
+        The score is intentionally simple and generic: it only rewards observed
+        surface, coverage signal, open hypotheses, credentials and findings.
+        It never reads raw payloads and never treats model text as progress.
+        """
+        if not run_id or not hasattr(self.board, "get_world_state"):
+            return 0.0
+        try:
+            state = self.board.get_world_state(run_id)
+        except Exception:
+            return 0.0
+        if not isinstance(state, dict):
+            return 0.0
+        endpoints = len(state.get("endpoints") or [])
+        assets = len(state.get("assets") or [])
+        creds = len(state.get("credentials") or [])
+        findings = len(state.get("findings") or [])
+        hypotheses = len(state.get("hypotheses") or [])
+        coverage = state.get("coverage") or []
+        signal = sum(
+            1
+            for item in coverage
+            if isinstance(item, dict) and item.get("outcome") in {"signal", "confirmed"}
+        )
+        return float(
+            min(
+                100.0,
+                endpoints * 0.5
+                + assets * 0.5
+                + creds * 2.0
+                + findings * 1.0
+                + hypotheses * 1.0
+                + signal * 3.0,
+            )
+        )
+
+    def _attack_graph_progress_score(self, run_id: str) -> float:
+        """Objective progress from the V4 wire-level AttackGraph (if present)."""
+        if not run_id or not hasattr(self.board, "get_attack_graph"):
+            return 0.0
+        try:
+            graph = self.board.get_attack_graph(run_id)
+        except Exception:
+            return 0.0
+        if not isinstance(graph, dict):
+            return 0.0
+        endpoints = graph.get("endpoints") or []
+        coverage = graph.get("coverage") or []
+        anomalies = graph.get("anomalies") or []
+        footholds = graph.get("footholds") or []
+        principals = graph.get("principals") or []
+        visited = sum(1 for e in endpoints if isinstance(e, dict) and not e.get("discovered_only"))
+        params = sum(
+            1
+            for e in endpoints
+            if isinstance(e, dict) and (e.get("query_params") or e.get("body_params"))
+        )
+        auth = sum(1 for e in endpoints if isinstance(e, dict) and e.get("auth_boundary"))
+        anomaly_cells = sum(
+            1
+            for c in coverage
+            if isinstance(c, dict) and c.get("outcome") in {"anomaly", "confirmed"}
+        )
+        verified = sum(1 for f in footholds if isinstance(f, dict) and f.get("verified"))
+        score = (
+            int(graph.get("flags_accepted") or 0) * 1000
+            + verified * 250
+            + len(anomalies) * 40
+            + anomaly_cells * 30
+            + len(principals) * 25
+            + auth * 20
+            + params * 15
+            + visited * 5
+            + len(coverage) * 3
+        )
+        return float(score)
+
+    def _max_attempts_for(self, info: ChallengeInfo, *, world_progress: float = 0.0) -> int:
+        base = int(self.config.max_attempts_per_challenge)
+        if (
+            int(info.correct_flag_count or 0) == 0
+            and world_progress <= 0
+            and self.config.max_zero_progress_attempts is not None
+        ):
+            return min(base, int(self.config.max_zero_progress_attempts))
+        return base
+
+    def _budget_for_wave(
+        self,
+        wave: int,
+        remaining_global: float,
+        *,
+        zero_progress: bool = False,
+        overtime: bool = False,
+    ) -> Budget:
+        if overtime:
+            base_wall = int(self.config.endgame_overtime_wall_seconds)
+            base_idle = int(self.config.endgame_overtime_flag_idle_seconds)
+            base_tokens = int(self.config.endgame_overtime_max_model_tokens)
+            base_calls = int(self.config.endgame_overtime_max_tool_calls)
+            wall = min(base_wall, max(5, int(remaining_global)))
+            idle = min(base_idle, wall)
+            per_flag_tokens = self.config.endgame_overtime_max_model_tokens_per_flag
+            if per_flag_tokens is not None:
+                per_flag_tokens = min(int(per_flag_tokens), base_tokens)
+            return Budget(
+                max_wall_seconds=wall,
+                flag_idle_seconds=idle,
+                max_model_tokens=base_tokens,
+                max_model_tokens_per_flag=per_flag_tokens,
+                max_model_calls=max(200, base_calls),
+                max_tool_calls=base_calls,
+                max_tool_calls_per_task=base_calls,
+                max_submissions=int(self.config.max_submissions_per_attempt),
+            )
         if wave <= 1:
             wall = min(int(self.config.wave1_wall_seconds), max(5, int(remaining_global)))
             idle = min(int(self.config.wave1_flag_idle_seconds), wall)
+            base_calls = int(self.config.wave1_max_tool_calls)
             return Budget(
                 max_wall_seconds=wall,
                 flag_idle_seconds=idle,
                 max_model_tokens=int(self.config.wave1_max_model_tokens),
                 max_model_tokens_per_flag=self.config.wave1_max_model_tokens_per_flag,
-                max_tool_calls=int(self.config.wave1_max_tool_calls),
-                max_tool_calls_per_task=int(self.config.wave1_max_tool_calls),
+                max_model_calls=max(200, base_calls),
+                max_tool_calls=base_calls,
+                max_tool_calls_per_task=base_calls,
                 max_submissions=int(self.config.max_submissions_per_attempt),
             )
-        wall = min(int(self.config.wave2_wall_seconds), max(5, int(remaining_global)))
-        idle = min(int(self.config.wave2_flag_idle_seconds), wall)
+        base_wall = (
+            int(self.config.wave2_zero_progress_wall_seconds)
+            if (zero_progress and self.config.wave2_zero_progress_wall_seconds is not None)
+            else int(self.config.wave2_wall_seconds)
+        )
+        base_idle = (
+            int(self.config.wave2_zero_progress_flag_idle_seconds)
+            if (zero_progress and self.config.wave2_zero_progress_flag_idle_seconds is not None)
+            else int(self.config.wave2_flag_idle_seconds)
+        )
+        base_tokens = (
+            int(self.config.wave2_zero_progress_max_model_tokens)
+            if (zero_progress and self.config.wave2_zero_progress_max_model_tokens is not None)
+            else int(self.config.wave2_max_model_tokens)
+        )
+        base_calls = (
+            int(self.config.wave2_zero_progress_max_tool_calls)
+            if (zero_progress and self.config.wave2_zero_progress_max_tool_calls is not None)
+            else int(self.config.wave2_max_tool_calls)
+        )
+        wall = min(base_wall, max(5, int(remaining_global)))
+        idle = min(base_idle, wall)
+        per_flag_tokens = self.config.wave2_max_model_tokens_per_flag
+        if per_flag_tokens is not None:
+            per_flag_tokens = min(int(per_flag_tokens), base_tokens)
         return Budget(
             max_wall_seconds=wall,
             flag_idle_seconds=idle,
-            max_model_tokens=int(self.config.wave2_max_model_tokens),
-            max_model_tokens_per_flag=self.config.wave2_max_model_tokens_per_flag,
-            max_tool_calls=int(self.config.wave2_max_tool_calls),
-            max_tool_calls_per_task=int(self.config.wave2_max_tool_calls),
+            max_model_tokens=base_tokens,
+            max_model_tokens_per_flag=per_flag_tokens,
+            max_model_calls=max(200, base_calls),
+            max_tool_calls=base_calls,
+            max_tool_calls_per_task=base_calls,
             max_submissions=int(self.config.max_submissions_per_attempt),
         )
 
     def _priority_key(
-        self, info: ChallengeInfo, attempt_number: int, list_index: int
+        self,
+        info: ChallengeInfo,
+        attempt_number: int,
+        list_index: int,
+        world_progress: float = 0.0,
     ) -> tuple[float, float, int]:
         if self.config.strategy == "fixed_order":
             return (float(-attempt_number), float(-list_index), -list_index)
         total_flags = max(1, int(info.flag_count or 1))
-        remaining_flags = max(1, total_flags - int(info.correct_flag_count or 0))
+        correct_flags = int(info.correct_flag_count or 0)
+        remaining_flags = max(1, total_flags - correct_flags)
         est_score = (
             float(info.total_score)
             if int(info.total_score or 0) > 0
@@ -171,16 +413,177 @@ class CompetitionScheduler:
         # wins are harvested first before multi-stage chains occupy slots.
         effort_factor = 0.55 if remaining_flags == 1 else 1.0 + 0.4 * (remaining_flags - 1)
         est_effort = max(1.0, base_effort * effort_factor)
-        # Sweep all untouched Wave 1 challenges before revisiting parked Wave 2 ones.
-        wave_bonus = 1000.0 if attempt_number == 1 else 0.0
+        # Tier 1: untouched Wave 1 challenges; Tier 2: partial-progress unfinished chains;
+        # Tier 3: zero-progress Wave 2 retries (never starve chains with dead ends).
+        if attempt_number == 1:
+            wave_bonus = 2000.0
+        elif correct_flags > 0:
+            wave_bonus = 1000.0
+        elif world_progress > 0:
+            # Partial-progress retry tier: above zero-progress dead ends, below
+            # a challenge that already produced an official flag.
+            wave_bonus = 500.0 + min(400.0, world_progress)
+        else:
+            wave_bonus = 0.0
         rate = wave_bonus + (remaining_value / est_effort)
         return (rate, float(-remaining_flags), -list_index)
 
+    @staticmethod
+    def _instance_status(inst: object) -> str:
+        raw = getattr(inst, "raw", None)
+        if isinstance(raw, dict):
+            return str(raw.get("container_status") or "").strip().lower()
+        return ""
+
+    @staticmethod
+    def _instance_addr(inst: object) -> str:
+        addrs = getattr(inst, "container_addr", None)
+        if isinstance(addrs, (list, tuple)) and addrs:
+            return str(addrs[0] or "").strip()
+        return str(getattr(inst, "addr", "") or "").strip()
+
+    def _start_with_resource_retry(self, challenge_id: str):
+        """Retry transient start failures (503 resource_unavailable / timeout)."""
+        for attempt in range(1, 4):
+            try:
+                return self.platform.start(challenge_id)
+            except PlatformError as exc:
+                code = str(getattr(exc, "code", "") or "").lower()
+                transient = code in {"resource_unavailable", "timeout", "transport_error"} or (
+                    "503" in str(exc)
+                )
+                if not transient or attempt >= 3:
+                    raise
+                delay = 5.0 * attempt
+                logger.warning(
+                    "start %s transient failure (%s); retry %d/3 in %.0fs",
+                    challenge_id,
+                    code or exc,
+                    attempt,
+                    delay,
+                )
+                self._sleep(delay)
+        raise AssertionError("unreachable")
+
+    def _challenge_status(self, challenge_id: str) -> ChallengeInfo | None:
+        lister = getattr(self.platform, "list_challenges", None)
+        if lister is None:
+            return None
+        try:
+            items = lister()
+        except Exception:  # noqa: BLE001 - status probing is best effort
+            return None
+        for item in items:
+            if item.challenge_id == challenge_id:
+                return item
+        return None
+
+    def _start_with_provisioning_wait(self, challenge_id: str, *, max_retries: int = 3):
+        """Start a challenge and wait until the platform reports it available.
+
+        ``start`` can return an address before the container's services are
+        ready.  The previous hosted integration polls the challenge list until
+        ``container_status == "available"`` and an entrypoint exists; solving
+        earlier makes the first tool calls fail and the run stop almost
+        immediately (observed as start/close churn in the platform log).
+
+        Platforms that publish no status keep the old behaviour: retry
+        ``start`` while the address is missing, then proceed.
+        """
+        inst = self._start_with_resource_retry(challenge_id)
+        timeout = float(self.config.container_ready_timeout_seconds)
+        started_mono = self._mono()
+        ready_statuses = {"available", "running", "started", "active"}
+        start_retries = 0
+        last_status = ""
+        while True:
+            addrs = list(getattr(inst, "container_addr", None) or [])
+            info = self._challenge_status(challenge_id)
+            status = (
+                str(getattr(info, "container_status", "") or "").strip().lower()
+                if info is not None
+                else ""
+            )
+            last_status = status or last_status or self._instance_status(inst)
+            list_addrs = list(getattr(info, "container_addr", None) or []) if info else []
+            if status in ready_statuses and (addrs or list_addrs):
+                if addrs:
+                    return inst
+                return InstanceInfo(
+                    challenge_id=challenge_id,
+                    instance_id=inst.instance_id,
+                    container_addr=list_addrs,
+                    started_at=inst.started_at,
+                    raw=inst.raw,
+                )
+            if status in {
+                "failed",
+                "error",
+                "stopped",
+                "none",
+                "offline",
+                "no_container",
+                "static",
+            }:
+                # Terminal / offline challenges are handled by the caller.
+                return inst
+            waiting = status in ready_statuses or status in {
+                "",
+                "pending",
+                "starting",
+                "provisioning",
+                "creating",
+            }
+            if not waiting:
+                return inst
+            if not (addrs or list_addrs) and start_retries < max_retries:
+                start_retries += 1
+                self._sleep(max(1.0, float(self.config.poll_interval_seconds)))
+                inst = self._start_with_resource_retry(challenge_id)
+                continue
+            if not status:
+                # No published status (offline handout / fake platform):
+                # preserve the previous immediate-proceed behaviour.
+                return inst
+            elapsed = self._mono() - started_mono
+            if elapsed >= timeout:
+                logger.warning(
+                    "challenge %s not available within %.0fs (last_status=%s); proceeding with %s",
+                    challenge_id,
+                    timeout,
+                    last_status or "unknown",
+                    self._instance_addr(inst) or "no address",
+                )
+                return inst
+            self._sleep(max(1.0, float(self.config.poll_interval_seconds)))
+
     def _is_platform_running(self, info: ChallengeInfo) -> bool:
         status = str(info.container_status or "").strip().lower()
-        return status in {"running", "started", "active"} or bool(
-            str(info.container_addr or "").strip()
+        addrs = info.container_addr or []
+        has_addr = (
+            any(str(a).strip() for a in addrs)
+            if isinstance(addrs, (list, tuple))
+            else bool(str(addrs).strip())
         )
+        return status in {"running", "started", "active", "available", "pending"} or has_addr
+
+    def _platform_has_handouts(self, challenge_id: str) -> bool:
+        if not hasattr(self.platform, "list_files"):
+            return False
+        try:
+            return bool(self.platform.list_files(challenge_id))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_declared_offline(info: ChallengeInfo) -> bool:
+        status = str(info.container_status or "").strip().lower()
+        if status in {"none", "offline", "no_container", "static"}:
+            return True
+        raw = info.raw if isinstance(info.raw, dict) else {}
+        if raw.get("has_container") is False or raw.get("need_container") is False:
+            return True
+        return False
 
     def _safe_list_challenges(self) -> list[ChallengeInfo]:
         return list(self.platform.list_challenges())
@@ -273,6 +676,7 @@ class CompetitionScheduler:
         self,
         live_challenges: dict[str, ChallengeInfo],
         active_cids: set[str],
+        candidate_cids: set[str] | None = None,
     ) -> int:
         leased_occupied = {
             row["challenge_id"]
@@ -285,6 +689,12 @@ class CompetitionScheduler:
         for cid, info in live_challenges.items():
             if cid in leased_occupied or cid in active_cids:
                 continue
+            # A running environment for a challenge this scheduler is about to
+            # dispatch is adoptable, not external occupancy: platform.start is
+            # idempotent and returns the existing instance.  Counting it as
+            # external would let pre-existing environments block every slot.
+            if candidate_cids and cid in candidate_cids:
+                continue
             if self._is_platform_running(info):
                 external += 1
         return external
@@ -293,14 +703,46 @@ class CompetitionScheduler:
         t0 = self._mono()
         try:
             res = self.run_executor(spec)
-            with self._active_lock:
-                self._active_run_ids[spec.challenge.challenge_id] = res.run_id
+            wkey = spec.worker_key or spec.challenge.challenge_id
+            if res.run_id:
+                with self._active_lock:
+                    self._active_run_ids[wkey] = res.run_id
+            print(
+                json.dumps(
+                    {
+                        "event": "attempt_done",
+                        "challenge_id": spec.challenge.challenge_id,
+                        "attempt": spec.attempt_number,
+                        "wave": spec.wave,
+                        "role": spec.role,
+                        "status": res.status,
+                        "stop_reason": res.stop_reason,
+                        "new_flags": res.new_flags,
+                        "elapsed_seconds": res.elapsed_seconds,
+                        "error": res.error,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
             return res
         except Exception as exc:
             logger.exception(
                 "scheduler worker failed for %s attempt %d",
                 spec.challenge.challenge_id,
                 spec.attempt_number,
+            )
+            print(
+                json.dumps(
+                    {
+                        "event": "attempt_failed",
+                        "challenge_id": spec.challenge.challenge_id,
+                        "attempt": spec.attempt_number,
+                        "error": f"{type(exc).__name__}: {exc}"[:300],
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
             )
             return AttemptResult(
                 challenge_id=spec.challenge.challenge_id,
@@ -323,6 +765,9 @@ class CompetitionScheduler:
     def run(self) -> CompetitionReport:
         started_mono = self._mono()
         deadline = started_mono + float(self.config.total_wall_seconds)
+        with self._state_lock:
+            self._deadline_mono = deadline
+            self._wave1_backlog_count = 0
         session_key = platform_session_key(self.platform)
         existing_comp = self.board.get_competition(self.competition_id)
         if existing_comp is None:
@@ -343,38 +788,88 @@ class CompetitionScheduler:
             item.challenge_id: int(item.correct_flag_count or 0) for item in target_list
         }
         attempts_done: dict[str, int] = {item.challenge_id: 0 for item in target_list}
+        overtime_rounds_done: dict[str, int] = {item.challenge_id: 0 for item in target_list}
         immutable_attempts: list[AttemptResult] = []
         active_futures: dict[str, tuple[Future[AttemptResult], AttemptSpec]] = {}
+        active_by_cid: dict[str, set[str]] = {}
+        offline_cids: set[str] = set()
+        active_offline: set[str] = set()
         stop_reason = "all_challenges_resolved"
         endgame_logged = False
+        parallel_cap = max(1, int(self.config.endgame_overtime_parallel_workers or 1))
+        _overtime_angles = ("whitebox_static", "blackbox_dynamic")
+
+        def _submit_specs(pool_obj: ThreadPoolExecutor, specs: list[AttemptSpec], *, is_offline: bool) -> None:
+            for sp in specs:
+                wkey = sp.worker_key or sp.challenge.challenge_id
+                fut_obj = pool_obj.submit(self._run_attempt_worker, sp)
+                active_futures[wkey] = (fut_obj, sp)
+                active_by_cid.setdefault(sp.challenge.challenge_id, set()).add(wkey)
+                if is_offline:
+                    active_offline.add(sp.challenge.challenge_id)
 
         with ThreadPoolExecutor(
-            max_workers=int(self.config.max_active_instances),
+            max_workers=max(
+                1,
+                int(self.config.max_active_instances) * parallel_cap
+                + int(self.config.max_offline_workers) * parallel_cap,
+            ),
             thread_name_prefix="ctf-m2-worker",
         ) as pool:
             try:
                 while True:
-                    # 1. Harvest finished workers & release leases safely
-                    finished_cids = [
-                        cid for cid, (fut, _) in active_futures.items() if fut.done()
+                    # 1. Harvest finished workers & release leases safely only when all sibling workers on a challenge exit
+                    finished_keys = [
+                        wkey for wkey, (fut, _) in active_futures.items() if fut.done()
                     ]
-                    for cid in finished_cids:
-                        fut, spec = active_futures.pop(cid)
+                    for wkey in finished_keys:
+                        fut, spec = active_futures.pop(wkey)
+                        cid = spec.challenge.challenge_id
+                        siblings = active_by_cid.get(cid)
+                        if siblings is not None:
+                            siblings.discard(wkey)
+                            if not siblings:
+                                active_by_cid.pop(cid, None)
+                        has_live_siblings = bool(active_by_cid.get(cid))
+                        was_offline = cid in active_offline or spec.offline
+                        if not has_live_siblings:
+                            active_offline.discard(cid)
                         with self._active_lock:
-                            self._active_run_ids.pop(cid, None)
+                            self._active_run_ids.pop(wkey, None)
                         result = fut.result()
                         immutable_attempts.append(result)
                         if result.run_id:
-                            self.board.update_instance_lease(
-                                self.competition_id,
-                                cid,
-                                state="stopping",
-                                run_id=result.run_id,
+                            progress = max(
+                                self._world_progress_score(result.run_id),
+                                min(900.0, self._attack_graph_progress_score(result.run_id) / 10.0),
                             )
-                        self._try_close_lease(
-                            cid,
-                            reason=f"attempt_{result.attempt_number}_{result.status}",
-                        )
+                            if progress > self._world_progress_by_cid.get(cid, 0.0):
+                                self._world_progress_by_cid[cid] = progress
+                        # If one parallel worker solved the challenge, cooperatively stop sibling workers immediately
+                        if result.completed and has_live_siblings:
+                            with self._active_lock:
+                                sibling_rids = [
+                                    self._active_run_ids.get(sk)
+                                    for sk in list(active_by_cid.get(cid) or ())
+                                ]
+                            for srid in sibling_rids:
+                                if srid:
+                                    try:
+                                        self.board.request_stop(srid)
+                                    except Exception:
+                                        pass
+                        if not was_offline and not has_live_siblings:
+                            if result.run_id:
+                                self.board.update_instance_lease(
+                                    self.competition_id,
+                                    cid,
+                                    state="stopping",
+                                    run_id=result.run_id,
+                                )
+                            self._try_close_lease(
+                                cid,
+                                reason=f"attempt_{result.attempt_number}_{result.status}",
+                            )
                         action = "completed" if result.completed else "park"
                         self.board.record_schedule_decision(
                             self.competition_id,
@@ -385,9 +880,11 @@ class CompetitionScheduler:
                                 "attempt_number": result.attempt_number,
                                 "wave": result.wave,
                                 "role": result.role,
+                                "parallel_angle": spec.parallel_angle,
                                 "run_id": result.run_id,
                                 "new_flags": result.new_flags,
                                 "tokens": result.tokens,
+                                "offline": was_offline,
                             },
                             outcome=result.status,
                         )
@@ -441,9 +938,10 @@ class CompetitionScheduler:
                             states=("reserving", "active", "stopping", "cleanup_pending"),
                         )
                     }
-                    candidates: list[tuple[tuple[float, float, int], ChallengeInfo, int]] = []
+                    candidates: list[tuple[tuple[float, float, int], ChallengeInfo, int, int]] = []
+                    wave1_backlog = 0
                     for cid in list_index:
-                        if cid in active_futures or cid in occupied_leases:
+                        if cid in active_by_cid or cid in occupied_leases:
                             continue
                         info = live_map.get(cid)
                         if info is None:
@@ -453,20 +951,147 @@ class CompetitionScheduler:
                         ):
                             continue
                         next_attempt = attempts_done.get(cid, 0) + 1
-                        if next_attempt > int(self.config.max_attempts_per_challenge):
+                        if next_attempt == 1:
+                            wave1_backlog += 1
+                        world_progress = self._world_progress_by_cid.get(cid, 0.0)
+                        if next_attempt > self._max_attempts_for(
+                            info, world_progress=world_progress
+                        ):
                             continue
-                        key = self._priority_key(info, next_attempt, list_index[cid])
-                        candidates.append((key, info, next_attempt))
+                        key = self._priority_key(
+                            info, next_attempt, list_index[cid], world_progress
+                        )
+                        candidates.append((key, info, next_attempt, 0))
+
+                    with self._state_lock:
+                        self._wave1_backlog_count = wave1_backlog
+
+                    # Endgame overtime rounds (Wave 3+): when regular candidates are
+                    # exhausted but ample competition clock remains, revisit unfinished
+                    # challenges round-robin (partial-progress first, then value_first).
+                    overtime_clock_floor = float(self.config.endgame_buffer_seconds) + float(
+                        self.config.endgame_overtime_min_remaining_seconds
+                    )
+                    if (
+                        not candidates
+                        and self.config.endgame_overtime_enabled
+                        and remaining_global > overtime_clock_floor
+                    ):
+                        max_extra = int(self.config.endgame_overtime_max_extra_attempts)
+                        for cid in list_index:
+                            if cid in active_by_cid or cid in occupied_leases:
+                                continue
+                            info = live_map.get(cid)
+                            if info is None:
+                                continue
+                            if info.is_completed or (
+                                info.flag_count > 0 and info.correct_flag_count >= info.flag_count
+                            ):
+                                continue
+                            ot_done = overtime_rounds_done.get(cid, 0)
+                            if ot_done >= max_extra:
+                                continue
+                            next_attempt = attempts_done.get(cid, 0) + 1
+                            base_key = self._priority_key(
+                                info,
+                                next_attempt,
+                                list_index[cid],
+                                self._world_progress_by_cid.get(cid, 0.0),
+                            )
+                            # Prefer fewer overtime rounds so unfinished challenges rotate fairly.
+                            ot_key = (base_key[0] - (ot_done * 100.0), base_key[1], base_key[2])
+                            candidates.append((ot_key, info, next_attempt, ot_done + 1))
 
                     candidates.sort(key=lambda item: item[0], reverse=True)
 
                     # 5. Dispatch up to available slots (strictly honoring max_active_instances)
                     external_live = self._count_external_running(
-                        live_map, set(active_futures.keys())
+                        live_map,
+                        set(active_by_cid.keys()),
+                        {candidate_info.challenge_id for _, candidate_info, _, _ in candidates},
                     )
                     dispatched_any = False
-                    for key, info, next_attempt in candidates:
+                    online_slots_full = False
+                    for key, info, next_attempt, overtime_round in candidates:
                         cid = info.challenge_id
+                        zero_progress = (
+                            int(info.correct_flag_count or 0) == 0
+                            and self._world_progress_by_cid.get(cid, 0.0) <= 0
+                        )
+                        is_overtime = overtime_round > 0
+                        wave = (2 + overtime_round) if is_overtime else (1 if next_attempt == 1 else 2)
+                        # Path A: Known pure-offline handout challenge (0 platform slots!)
+                        if cid not in offline_cids and self._is_declared_offline(info) and self._platform_has_handouts(cid):
+                            offline_cids.add(cid)
+                        if cid in offline_cids:
+                            if len(active_offline) >= int(self.config.max_offline_workers):
+                                continue
+                            role, role_reason = self._select_role(wave, overtime=is_overtime)
+                            advisor_enabled = self._advisor_enabled_for_wave(wave, overtime=is_overtime)
+                            budget = self._budget_for_wave(
+                                wave,
+                                remaining_global,
+                                zero_progress=zero_progress,
+                                overtime=is_overtime,
+                            )
+                            inst_id = f"inst-offline-{cid[:12]}-a{next_attempt}"
+                            worker_count = parallel_cap if is_overtime else 1
+                            specs_to_run = [
+                                AttemptSpec(
+                                    competition_id=self.competition_id,
+                                    challenge=info,
+                                    attempt_number=next_attempt,
+                                    wave=wave,
+                                    role=role,
+                                    budget=budget,
+                                    instance_id=inst_id,
+                                    target_addr="",
+                                    all_targets=(),
+                                    offline=True,
+                                    advisor_enabled=advisor_enabled,
+                                    overtime_round=overtime_round,
+                                    parallel_angle=(
+                                        _overtime_angles[idx % len(_overtime_angles)]
+                                        if worker_count > 1
+                                        else ""
+                                    ),
+                                    worker_key=f"{cid}#a{next_attempt}#w{idx}",
+                                )
+                                for idx in range(worker_count)
+                            ]
+                            attempts_done[cid] = next_attempt
+                            if is_overtime:
+                                overtime_rounds_done[cid] = overtime_round
+                            self.board.record_schedule_decision(
+                                self.competition_id,
+                                challenge_id=cid,
+                                action=(
+                                    "start_overtime_offline"
+                                    if is_overtime
+                                    else ("retry_fresh" if next_attempt > 1 else "start_offline")
+                                ),
+                                reason=f"{self.config.strategy}:{role_reason}:offline_handout",
+                                priority=key[0],
+                                payload={
+                                    "attempt_number": next_attempt,
+                                    "wave": wave,
+                                    "role": role,
+                                    "advisor_enabled": advisor_enabled,
+                                    "overtime_round": overtime_round,
+                                    "parallel_workers": worker_count,
+                                    "instance_id": inst_id,
+                                    "wall_seconds": budget.max_wall_seconds,
+                                    "offline": True,
+                                },
+                                outcome="active",
+                            )
+                            _submit_specs(pool, specs_to_run, is_offline=True)
+                            dispatched_any = True
+                            continue
+
+                        if online_slots_full:
+                            continue
+
                         reserved = self.board.reserve_instance_lease(
                             self.competition_id,
                             cid,
@@ -475,13 +1100,73 @@ class CompetitionScheduler:
                             external_occupied=external_live,
                         )
                         if not reserved:
-                            break
+                            online_slots_full = True
+                            continue
                         try:
-                            inst = self.platform.start(cid)
+                            inst = self._start_with_provisioning_wait(cid)
                         except PlatformError as exc:
                             self.board.update_instance_lease(
                                 self.competition_id, cid, state="released"
                             )
+                            err_text = f"{exc.code or ''} {exc}".lower()
+                            if (
+                                any(
+                                    k in err_text
+                                    for k in ("no_container", "offline", "static", "not_dynamic", "no environment")
+                                )
+                                and self._platform_has_handouts(cid)
+                            ):
+                                offline_cids.add(cid)
+                                if len(active_offline) < int(self.config.max_offline_workers):
+                                    role, role_reason = self._select_role(wave, overtime=is_overtime)
+                                    advisor_enabled = self._advisor_enabled_for_wave(
+                                        wave, overtime=is_overtime
+                                    )
+                                    budget = self._budget_for_wave(
+                                        wave,
+                                        remaining_global,
+                                        zero_progress=zero_progress,
+                                        overtime=is_overtime,
+                                    )
+                                    inst_id = f"inst-offline-{cid[:12]}-a{next_attempt}"
+                                    spec = AttemptSpec(
+                                        competition_id=self.competition_id,
+                                        challenge=info,
+                                        attempt_number=next_attempt,
+                                        wave=wave,
+                                        role=role,
+                                        budget=budget,
+                                        instance_id=inst_id,
+                                        target_addr="",
+                                        all_targets=(),
+                                        offline=True,
+                                        advisor_enabled=advisor_enabled,
+                                        overtime_round=overtime_round,
+                                        worker_key=f"{cid}#a{next_attempt}#w0",
+                                    )
+                                    attempts_done[cid] = next_attempt
+                                    if is_overtime:
+                                        overtime_rounds_done[cid] = overtime_round
+                                    self.board.record_schedule_decision(
+                                        self.competition_id,
+                                        challenge_id=cid,
+                                        action="start_overtime_offline" if is_overtime else "start_offline",
+                                        reason=f"{self.config.strategy}:{role_reason}:offline_handout",
+                                        priority=key[0],
+                                        payload={
+                                            "attempt_number": next_attempt,
+                                            "wave": wave,
+                                            "role": role,
+                                            "advisor_enabled": advisor_enabled,
+                                            "overtime_round": overtime_round,
+                                            "instance_id": inst_id,
+                                            "offline": True,
+                                        },
+                                        outcome="active",
+                                    )
+                                    _submit_specs(pool, [spec], is_offline=True)
+                                    dispatched_any = True
+                                continue
                             self.board.record_schedule_decision(
                                 self.competition_id,
                                 challenge_id=cid,
@@ -491,55 +1176,148 @@ class CompetitionScheduler:
                                 payload={"attempt_number": next_attempt, "error": str(exc)[:200]},
                                 outcome="failed",
                             )
-                            # Likely hit platform active-instance cap; pause dispatch this tick
-                            break
-                        raw_addr = ""
+                            # Likely hit platform active-instance cap; pause online dispatch this tick
+                            online_slots_full = True
+                            continue
+
+                        raw_addrs: list[str] = []
                         addrs = getattr(inst, "container_addr", None)
                         if isinstance(addrs, (list, tuple)) and addrs:
-                            raw_addr = str(addrs[0])
+                            raw_addrs = [normalize_addr(a) for a in addrs if str(a).strip()]
                         elif getattr(inst, "addr", None):
-                            raw_addr = str(getattr(inst, "addr"))
-                        target_addr = normalize_addr(raw_addr)
+                            norm = normalize_addr(str(getattr(inst, "addr")))
+                            if norm:
+                                raw_addrs = [norm]
+                        target_addr = raw_addrs[0] if raw_addrs else ""
+
+                        # Auto-detect pure offline handout challenge (no container_addr + handouts exist)
+                        if not target_addr and self._platform_has_handouts(cid):
+                            self.board.update_instance_lease(
+                                self.competition_id, cid, state="released"
+                            )
+                            offline_cids.add(cid)
+                            if len(active_offline) < int(self.config.max_offline_workers):
+                                role, role_reason = self._select_role(wave, overtime=is_overtime)
+                                advisor_enabled = self._advisor_enabled_for_wave(
+                                    wave, overtime=is_overtime
+                                )
+                                budget = self._budget_for_wave(
+                                    wave,
+                                    remaining_global,
+                                    zero_progress=zero_progress,
+                                    overtime=is_overtime,
+                                )
+                                inst_id = inst.instance_id or f"inst-offline-{cid[:12]}-a{next_attempt}"
+                                spec = AttemptSpec(
+                                    competition_id=self.competition_id,
+                                    challenge=info,
+                                    attempt_number=next_attempt,
+                                    wave=wave,
+                                    role=role,
+                                    budget=budget,
+                                    instance_id=inst_id,
+                                    target_addr="",
+                                    all_targets=(),
+                                    offline=True,
+                                    advisor_enabled=advisor_enabled,
+                                    overtime_round=overtime_round,
+                                    worker_key=f"{cid}#a{next_attempt}#w0",
+                                )
+                                attempts_done[cid] = next_attempt
+                                if is_overtime:
+                                    overtime_rounds_done[cid] = overtime_round
+                                self.board.record_schedule_decision(
+                                    self.competition_id,
+                                    challenge_id=cid,
+                                    action="start_overtime_offline" if is_overtime else "start_offline",
+                                    reason=f"{self.config.strategy}:{role_reason}:offline_handout",
+                                    priority=key[0],
+                                    payload={
+                                        "attempt_number": next_attempt,
+                                        "wave": wave,
+                                        "role": role,
+                                        "advisor_enabled": advisor_enabled,
+                                        "overtime_round": overtime_round,
+                                        "instance_id": inst_id,
+                                        "wall_seconds": budget.max_wall_seconds,
+                                        "offline": True,
+                                    },
+                                    outcome="active",
+                                )
+                                _submit_specs(pool, [spec], is_offline=True)
+                                dispatched_any = True
+                            continue
+
                         self.board.update_instance_lease(
                             self.competition_id,
                             cid,
                             state="active",
                             instance_id=inst.instance_id,
                         )
-                        wave = 1 if next_attempt == 1 else 2
-                        role, role_reason = self._select_role(wave)
-                        budget = self._budget_for_wave(wave, remaining_global)
-                        spec = AttemptSpec(
-                            competition_id=self.competition_id,
-                            challenge=info,
-                            attempt_number=next_attempt,
-                            wave=wave,
-                            role=role,
-                            budget=budget,
-                            instance_id=inst.instance_id,
-                            target_addr=target_addr,
+                        role, role_reason = self._select_role(wave, overtime=is_overtime)
+                        advisor_enabled = self._advisor_enabled_for_wave(
+                            wave, overtime=is_overtime
                         )
+                        budget = self._budget_for_wave(
+                            wave,
+                            remaining_global,
+                            zero_progress=zero_progress,
+                            overtime=is_overtime,
+                        )
+                        worker_count = parallel_cap if is_overtime else 1
+                        specs_to_run = [
+                            AttemptSpec(
+                                competition_id=self.competition_id,
+                                challenge=info,
+                                attempt_number=next_attempt,
+                                wave=wave,
+                                role=role,
+                                budget=budget,
+                                instance_id=inst.instance_id,
+                                target_addr=target_addr,
+                                all_targets=tuple(raw_addrs),
+                                offline=False,
+                                advisor_enabled=advisor_enabled,
+                                overtime_round=overtime_round,
+                                parallel_angle=(
+                                    _overtime_angles[idx % len(_overtime_angles)]
+                                    if worker_count > 1
+                                    else ""
+                                ),
+                                worker_key=f"{cid}#a{next_attempt}#w{idx}",
+                            )
+                            for idx in range(worker_count)
+                        ]
                         attempts_done[cid] = next_attempt
+                        if is_overtime:
+                            overtime_rounds_done[cid] = overtime_round
                         self.board.record_schedule_decision(
                             self.competition_id,
                             challenge_id=cid,
-                            action="retry_fresh" if next_attempt > 1 else "start",
+                            action=(
+                                "start_overtime"
+                                if is_overtime
+                                else ("retry_fresh" if next_attempt > 1 else "start")
+                            ),
                             reason=f"{self.config.strategy}:{role_reason}",
                             priority=key[0],
                             payload={
                                 "attempt_number": next_attempt,
                                 "wave": wave,
                                 "role": role,
+                                "advisor_enabled": advisor_enabled,
+                                "overtime_round": overtime_round,
+                                "parallel_workers": worker_count,
                                 "instance_id": inst.instance_id,
                                 "wall_seconds": budget.max_wall_seconds,
                             },
                             outcome="active",
                         )
-                        fut = pool.submit(self._run_attempt_worker, spec)
-                        active_futures[cid] = (fut, spec)
+                        _submit_specs(pool, specs_to_run, is_offline=False)
+                        online_active = len(active_by_cid) - len(active_offline)
                         self._max_concurrent_observed = max(
                             self._max_concurrent_observed,
-                            len(active_futures) + external_live,
+                            online_active + external_live,
                         )
                         dispatched_any = True
 
@@ -560,14 +1338,18 @@ class CompetitionScheduler:
                             break
                     self._sleep(self.config.poll_interval_seconds)
             finally:
-                # Wait for any lingering futures and close all owned leases
-                for cid, (fut, _) in list(active_futures.items()):
+                # Wait for any lingering futures and close all owned leases once per challenge
+                closed_cids: set[str] = set()
+                for wkey, (fut, spec) in list(active_futures.items()):
                     try:
                         res = fut.result(timeout=30.0)
                         immutable_attempts.append(res)
                     except Exception:
                         pass
-                    self._try_close_lease(cid, reason="final_teardown")
+                    cid = spec.challenge.challenge_id
+                    if not spec.offline and cid not in closed_cids:
+                        closed_cids.add(cid)
+                        self._try_close_lease(cid, reason="final_teardown")
                 self._reconcile_cleanup_pending()
 
         # Final authoritative platform reconciliation
