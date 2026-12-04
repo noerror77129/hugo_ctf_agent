@@ -6,6 +6,7 @@ append-only event.  No transaction is held across network or subprocess I/O.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -627,6 +628,135 @@ class Blackboard:
             decisions_remaining=max(0, int(run.budget.max_decisions) - decisions_used),
             exhausted_reason=reason,
         )
+
+    def extend_run_budget(
+        self,
+        run_id: str,
+        *,
+        add_wall_seconds: int = 0,
+        min_remaining_wall_seconds: int = 0,
+        max_total_wall_seconds: int | None = None,
+        add_model_tokens: int = 0,
+        add_model_calls: int = 0,
+        add_tool_calls: int = 0,
+        reset_flag_idle: bool = False,
+        reason: str = "inline_extension",
+    ) -> dict[str, Any]:
+        """Atomically extend a live run's budget within competition_deadline."""
+        from ..budget import active_elapsed
+
+        now = self.clock.now()
+        with self.db.tx() as conn:
+            row = self._require_run(conn, run_id)
+            run = self._run_from_row(row)
+            elapsed = active_elapsed(run, now)
+            budget = run.budget
+            updates: dict[str, Any] = {}
+
+            wall_added = 0
+            if budget.max_wall_seconds is not None and (
+                int(add_wall_seconds or 0) > 0 or int(min_remaining_wall_seconds or 0) > 0
+            ):
+                cur_wall = int(budget.max_wall_seconds)
+                target_wall = cur_wall + max(0, int(add_wall_seconds or 0))
+                if int(min_remaining_wall_seconds or 0) > 0:
+                    target_wall = max(
+                        target_wall,
+                        int(math.ceil(elapsed + float(min_remaining_wall_seconds))),
+                    )
+                if max_total_wall_seconds is not None:
+                    target_wall = min(
+                        target_wall,
+                        max(cur_wall, int(max_total_wall_seconds)),
+                    )
+                if budget.competition_deadline is not None:
+                    comp_rem = max(0.0, (budget.competition_deadline - now).total_seconds())
+                    comp_cap = int(math.floor(elapsed + comp_rem))
+                    target_wall = min(target_wall, max(cur_wall, comp_cap))
+                if target_wall > cur_wall:
+                    updates["max_wall_seconds"] = target_wall
+                    wall_added = target_wall - cur_wall
+
+            tokens_added = max(0, int(add_model_tokens or 0))
+            if tokens_added > 0:
+                updates["max_model_tokens"] = int(budget.max_model_tokens) + tokens_added
+                if budget.max_model_tokens_per_flag is not None:
+                    updates["max_model_tokens_per_flag"] = (
+                        int(budget.max_model_tokens_per_flag) + tokens_added
+                    )
+
+            model_calls_added = max(0, int(add_model_calls or 0))
+            if model_calls_added > 0:
+                updates["max_model_calls"] = int(budget.max_model_calls) + model_calls_added
+
+            tool_calls_added = max(0, int(add_tool_calls or 0))
+            if tool_calls_added > 0:
+                new_tc = int(budget.max_tool_calls) + tool_calls_added
+                updates["max_tool_calls"] = new_tc
+                updates["max_tool_calls_per_task"] = max(
+                    int(budget.max_tool_calls_per_task), new_tc
+                )
+
+            idle_reset = False
+            if reset_flag_idle and budget.flag_idle_seconds is not None:
+                prior = conn.execute(
+                    "SELECT high_water, last_progress_elapsed FROM run_flag_clock WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                prev_hw = int(prior["high_water"]) if prior else max(
+                    run.baseline_correct_flag_count, run.official_correct_flag_count
+                )
+                prev_elapsed = float(prior["last_progress_elapsed"]) if prior else 0.0
+                if elapsed > prev_elapsed + 1e-3:
+                    conn.execute(
+                        "INSERT INTO run_flag_clock VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(run_id) DO UPDATE SET "
+                        "last_progress_at = excluded.last_progress_at, "
+                        "last_progress_elapsed = excluded.last_progress_elapsed",
+                        (run_id, prev_hw, to_iso(now), elapsed),
+                    )
+                    idle_reset = True
+
+            if updates:
+                new_budget = budget.model_copy(update=updates)
+                conn.execute(
+                    "UPDATE runs SET budget_json = ?, updated_at = ? WHERE run_id = ?",
+                    (new_budget.model_dump_json(), to_iso(now), run_id),
+                )
+
+            extended = bool(updates or idle_reset)
+            if extended:
+                self._append_event_conn(
+                    conn,
+                    run_id,
+                    "run_budget_extended",
+                    {
+                        "reason": str(reason or "inline_extension"),
+                        "wall_added": wall_added,
+                        "tokens_added": tokens_added,
+                        "model_calls_added": model_calls_added,
+                        "tool_calls_added": tool_calls_added,
+                        "idle_reset": idle_reset,
+                        "new_max_wall_seconds": updates.get(
+                            "max_wall_seconds", budget.max_wall_seconds
+                        ),
+                        "new_max_model_tokens": updates.get(
+                            "max_model_tokens", budget.max_model_tokens
+                        ),
+                        "new_max_tool_calls": updates.get(
+                            "max_tool_calls", budget.max_tool_calls
+                        ),
+                    },
+                    now,
+                )
+            return {
+                "extended": extended,
+                "wall_added": wall_added,
+                "tokens_added": tokens_added,
+                "model_calls_added": model_calls_added,
+                "tool_calls_added": tool_calls_added,
+                "idle_reset": idle_reset,
+            }
 
     # ------------------------------------------------------------------
     # tasks and actions
@@ -1943,5 +2073,238 @@ class Blackboard:
                     (clean_campaign, max(1, int(limit))),
                 ).fetchall()
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # cross-wave challenge handoffs
+    # ------------------------------------------------------------------
+    def upsert_challenge_handoff(
+        self,
+        scope_key: str,
+        challenge_id: str,
+        source_run_id: str,
+        handoff: dict[str, Any],
+    ) -> None:
+        clean_scope = str(scope_key or "").strip() or "local"
+        clean_cid = str(challenge_id or "").strip()
+        if not clean_cid:
+            return
+        now = to_iso(self.clock.now())
+        with self.db.tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO challenge_handoffs
+                    (scope_key, challenge_id, source_run_id, handoff_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(scope_key, challenge_id) DO UPDATE SET
+                    source_run_id = excluded.source_run_id,
+                    handoff_json = excluded.handoff_json,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_scope, clean_cid, source_run_id, _dumps(handoff), now),
+            )
+
+    def get_challenge_handoff(
+        self, scope_key: str, challenge_id: str
+    ) -> dict[str, Any] | None:
+        clean_scope = str(scope_key or "").strip() or "local"
+        clean_cid = str(challenge_id or "").strip()
+        if not clean_cid:
+            return None
+        with self.db.tx() as conn:
+            row = conn.execute(
+                """
+                SELECT source_run_id, handoff_json, updated_at
+                FROM challenge_handoffs
+                WHERE scope_key = ? AND challenge_id = ?
+                """,
+                (clean_scope, clean_cid),
+            ).fetchone()
+        if row is None:
+            return None
+        data = _loads(row["handoff_json"], None)
+        if not isinstance(data, dict):
+            return None
+        data.setdefault("source_run_id", row["source_run_id"])
+        data["updated_at"] = row["updated_at"]
+        return data
+
+    # ------------------------------------------------------------------
+    # derived world state (versioned projection; never authoritative facts)
+    # ------------------------------------------------------------------
+    def save_world_state(
+        self,
+        run_id: str,
+        state: dict[str, Any],
+        *,
+        event: bool = True,
+        keep_versions: int = 50,
+    ) -> int:
+        """Persist a new derived world-state version and return its version."""
+        now = self.clock.now()
+        payload = dict(state or {})
+        with self.db.tx() as conn:
+            self._require_run(conn, run_id)
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS next_version "
+                "FROM world_states WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            version = int(row["next_version"])
+            payload["version"] = version
+            stage = str(payload.get("stage") or "")[:40]
+            conn.execute(
+                """
+                INSERT INTO world_states (run_id, version, stage, state_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (run_id, version, stage, _dumps(payload), to_iso(now)),
+            )
+            if event:
+                self._append_event_conn(
+                    conn,
+                    run_id,
+                    "world_state_updated",
+                    {
+                        "version": version,
+                        "stage": stage,
+                        "assets": len(payload.get("assets") or []),
+                        "endpoints": len(payload.get("endpoints") or []),
+                        "hypotheses": len(payload.get("hypotheses") or []),
+                        "coverage": len(payload.get("coverage") or []),
+                        "findings": len(payload.get("findings") or []),
+                    },
+                    now,
+                )
+            # Bound history so a long single run cannot grow the DB without limit.
+            if keep_versions > 0:
+                conn.execute(
+                    """
+                    DELETE FROM world_states
+                    WHERE run_id = ? AND version <= (
+                        SELECT MAX(version) - ? FROM world_states WHERE run_id = ?
+                    )
+                    """,
+                    (run_id, int(keep_versions), run_id),
+                )
+        return version
+
+    def get_world_state(
+        self, run_id: str, version: int | None = None
+    ) -> dict[str, Any] | None:
+        with self.db.tx() as conn:
+            if version is None:
+                row = conn.execute(
+                    """
+                    SELECT state_json FROM world_states
+                    WHERE run_id = ? ORDER BY version DESC LIMIT 1
+                    """,
+                    (run_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT state_json FROM world_states
+                    WHERE run_id = ? AND version = ?
+                    """,
+                    (run_id, int(version)),
+                ).fetchone()
+        if row is None:
+            return None
+        data = _loads(row["state_json"], None)
+        return data if isinstance(data, dict) else None
+
+    def list_world_state_versions(self, run_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT version, stage, updated_at, LENGTH(state_json) AS chars
+                FROM world_states WHERE run_id = ?
+                ORDER BY version DESC LIMIT ?
+                """,
+                (run_id, max(1, int(limit))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_attack_graph(
+        self,
+        run_id: str,
+        graph: dict[str, Any],
+        *,
+        event: bool = True,
+        keep_versions: int = 40,
+    ) -> int:
+        """Persist a new derived V4 AttackGraph snapshot and return its version."""
+        now = self.clock.now()
+        payload = dict(graph or {})
+        with self.db.tx() as conn:
+            self._require_run(conn, run_id)
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS next_version "
+                "FROM attack_graphs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            version = int(row["next_version"])
+            payload["version"] = version
+            phase = str(payload.get("phase") or "")[:40]
+            conn.execute(
+                """
+                INSERT INTO attack_graphs (run_id, version, phase, graph_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (run_id, version, phase, _dumps(payload), to_iso(now)),
+            )
+            if event:
+                self._append_event_conn(
+                    conn,
+                    run_id,
+                    "attack_graph_updated",
+                    {
+                        "version": version,
+                        "phase": phase,
+                        "hosts": len(payload.get("hosts") or []),
+                        "endpoints": len(payload.get("endpoints") or []),
+                        "coverage": len(payload.get("coverage") or []),
+                        "anomalies": len(payload.get("anomalies") or []),
+                        "footholds": len(payload.get("footholds") or []),
+                    },
+                    now,
+                )
+            if keep_versions > 0:
+                conn.execute(
+                    """
+                    DELETE FROM attack_graphs
+                    WHERE run_id = ? AND version <= (
+                        SELECT MAX(version) - ? FROM attack_graphs WHERE run_id = ?
+                    )
+                    """,
+                    (run_id, int(keep_versions), run_id),
+                )
+        return version
+
+    def get_attack_graph(
+        self, run_id: str, version: int | None = None
+    ) -> dict[str, Any] | None:
+        with self.db.tx() as conn:
+            if version is None:
+                row = conn.execute(
+                    """
+                    SELECT graph_json FROM attack_graphs
+                    WHERE run_id = ? ORDER BY version DESC LIMIT 1
+                    """,
+                    (run_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT graph_json FROM attack_graphs
+                    WHERE run_id = ? AND version = ?
+                    """,
+                    (run_id, int(version)),
+                ).fetchone()
+        if row is None:
+            return None
+        data = _loads(row["graph_json"], None)
+        return data if isinstance(data, dict) else None
+
 
 

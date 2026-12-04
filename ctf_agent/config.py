@@ -32,12 +32,18 @@ class ModelSpecConfig(_ConfigBase):
     max_output_tokens: int
     supports_structured_output: bool = False
     supports_native_tools: bool = False
+    # "native" uses tools + assistant.tool_calls; "text" emulates the same
+    # protocol through a fenced JSON block for gateways that strip tools.
+    tool_protocol: Literal["native", "text"] = "native"
     input_cost_per_1m: float | None = None
     output_cost_per_1m: float | None = None
     timeout_seconds: int = 120
     min_call_seconds: float = Field(default=3.0, gt=0, allow_inf_nan=False)
     max_retries: int = 2
     temperature: float = 0.2
+    enable_thinking: bool = False
+    thinking_budget_tokens: int | None = Field(default=None, ge=1024, le=65536)
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
     data_policy: str = "standard"
 
     @field_validator("base_url")
@@ -193,7 +199,17 @@ class AgentConfig(_ConfigBase):
     # Opt-in read-only public web search (ONLY for competitions permitting
     # public Internet reference lookup; OFF by default).
     enable_web_search: bool = False
-    web_search_provider: Literal["duckduckgo_html", "tavily", "custom_json"] = "duckduckgo_html"
+    # V4 engine and physical tools (opt-in; default slim keeps legacy behavior).
+    runner_engine: Literal["slim", "v4"] = "slim"
+    enable_browser: bool = False
+    enable_session_pty: bool = False
+    enable_oob: bool = False
+    v4_parallel_workers: int = Field(default=2, ge=1, le=4)
+    v4_max_waves: int = Field(default=4, ge=1, le=8)
+    v4_recon_max_steps: int = Field(default=14, ge=4, le=30)
+    v4_worker_max_steps: int = Field(default=18, ge=6, le=40)
+    v4_orchestrator_role: str | None = None
+    web_search_provider: Literal["deepseek"] = "deepseek"
     web_search_endpoint: str | None = None
     web_search_api_key_env: str | None = None
     web_search_timeout_seconds: float = Field(default=12.0, gt=0, le=60)
@@ -282,9 +298,18 @@ class AgentConfig(_ConfigBase):
     slim_compress_chars: int = Field(default=56000, ge=4000, le=400000)
     slim_compress_prompt_tokens: int = Field(default=38000, ge=4000, le=200000)
     slim_max_tool_result_chars: int = Field(default=3600, ge=1000, le=20000)
+    slim_max_tool_result_lines: int = Field(default=100, ge=20, le=500)
     slim_workbench_max_connections: int = Field(default=100_000, ge=64, le=500_000)
     slim_workbench_max_connections_per_call: int = Field(default=512, ge=16, le=10_000)
     slim_workbench_max_connections_per_minute: int = Field(default=1500, ge=32, le=50_000)
+    # Hosted containers often deny nested user namespaces (unshare/chroot).
+    # When the container itself is the isolation boundary, opt into running
+    # workbench scripts directly while keeping the NetBroker proxy/archiving.
+    slim_workbench_allow_unsandboxed: bool = False
+    # Network mode for workbench.run:
+    # - "broker": route through NetBroker proxy (default for backward compat & strict sandboxing)
+    # - "direct": run directly on container/local network stack (preserves scrubbed env)
+    slim_workbench_network_mode: Literal["broker", "direct"] = "broker"
     slim_workbench_max_bytes: int = Field(default=134_217_728, ge=1_048_576, le=536_870_912)
     slim_surface_gravity_threshold: int = Field(default=12, ge=3, le=100)
     slim_workbench_surface_gravity_threshold: int = Field(default=12, ge=2, le=50)
@@ -293,10 +318,58 @@ class AgentConfig(_ConfigBase):
     slim_advisor_after_calls: int = Field(default=30, ge=2, le=500)
     slim_advisor_after_seconds: int = Field(default=480, ge=10, le=7200)
     slim_advisor_max_consults_per_flag: int = Field(default=3, ge=1, le=10)
-    slim_advisor_max_output_chars: int = Field(default=1800, ge=400, le=6000)
+    slim_advisor_max_output_chars: int = Field(default=4000, ge=400, le=12000)
+    slim_advisor_pivot_enabled: bool = False
     slim_advisor_post_exhaust_calls: int = Field(default=0, ge=0, le=200)
+    # Consecutive advisor call failures (network/timeout/billing/auth/empty) before
+    # permanently disabling advisor for the remainder of the run/competition (0 = off).
+    slim_advisor_circuit_breaker_threshold: int = Field(default=3, ge=0, le=20)
+    # Optional ceiling multiplier when sliding-extending hard wall cap upon new official flag.
+    slim_flag_extension_max_wall_multiplier: float = Field(default=2.5, ge=1.0, le=10.0)
+    # Strip subjective notes/advisor text from cross-wave handoff cards to prevent Wave 2 anchoring.
+    slim_handoff_objective_only: bool = False
+    # Derived world state: bounded projection of observed assets/endpoints,
+    # technologies, hypotheses and coverage.  It is injected as a compact card
+    # and preserved across context compression; it never replaces authoritative
+    # blackboard facts or flag extraction.
+    slim_world_state_enabled: bool = True
+    slim_state_card_chars: int = Field(default=1500, ge=400, le=8000)
+    slim_state_observe_artifacts: bool = True
+    slim_state_observe_max_chars: int = Field(default=65536, ge=4096, le=524288)
+    slim_state_inject_every_calls: int = Field(default=6, ge=1, le=50)
+    # Generic methodology skills: selected deterministically from profile,
+    # observed technologies and stage; loaded on demand via the ``knowledge``
+    # meta-tool.  Skills contain no challenge-specific data.
+    slim_skills_enabled: bool = True
+    slim_skills_inject_limit: int = Field(default=2, ge=1, le=5)
+    slim_skills_hint_chars: int = Field(default=1200, ge=400, le=6000)
+    # Structured capability tools (surface.extract, http.probe, http.compare).
+    # They are exposed only to online runs; offline handout runs keep the
+    # smaller primitive surface.
+    slim_capability_tools_enabled: bool = True
+    # Optional short-context strategy planner (separate model call, JSON
+    # hypotheses).  Off by default until an A/B proves net benefit.
+    slim_planner_enabled: bool = False
+    slim_planner_role: str | None = None
+    slim_planner_max_calls_per_flag: int = Field(default=2, ge=0, le=10)
+    slim_planner_timeout_seconds: int = Field(default=120, ge=10, le=300)
+    # Deterministic stuck hint: consecutive tool calls without any new world
+    # state before injecting the uncovered matrix (0 disables).
+    slim_state_stuck_calls: int = Field(default=12, ge=0, le=100)
+    # Pillar 1: Bounded isolated subtask delegation (one-level deep, zero recursion).
+    slim_subtask_enabled: bool = True
+    slim_subtask_max_steps: int = Field(default=10, ge=2, le=20)
+    slim_subtask_max_per_flag: int = Field(default=4, ge=0, le=20)
+    # Pillar 2: Recon checkpoint & hypothesis rollback/branching to break tunnel vision.
+    slim_hypothesis_branch_enabled: bool = True
+    slim_checkpoint_after_calls: int = Field(default=6, ge=2, le=40)
+    slim_max_rollbacks_per_flag: int = Field(default=2, ge=0, le=10)
+    slim_auto_branch_nudge_calls: int = Field(default=26, ge=0, le=120)
     slim_model_transient_retries: int = Field(default=2, ge=0, le=5)
     slim_model_transient_backoff_seconds: float = Field(default=10.0, ge=0.0, le=120.0)
+    # Optional stall-triggered platform hint fetch (defaults to strictly FREE hints: cost_ratio <= 0.0).
+    slim_auto_hint_after_seconds: int = Field(default=480, ge=0, le=7200)
+    slim_auto_hint_max_cost_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     snapshot: SnapshotLimits = Field(default_factory=SnapshotLimits)
     success_criteria: SuccessCriteria | None = None
     memory: MemoryConfig = Field(default_factory=MemoryConfig)

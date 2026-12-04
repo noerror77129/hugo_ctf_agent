@@ -312,13 +312,25 @@ class RegexFlagExtractor:
         tainted_hashes: set[str],
         strong_origin: bool = False,
         strong_allowed: bool = True,
+        allow_offline_local: bool = False,
+        allow_networked_local: bool = False,
     ) -> list[FlagCandidate]:
         source = (
             source_class
             if isinstance(source_class, ObservationSource)
             else ObservationSource(str(source_class))
         )
-        if source not in SCANNABLE_SOURCES:
+        offline_local_ok = (
+            bool(allow_offline_local)
+            and source == ObservationSource.LOCAL_DERIVATION
+            and not run.target
+        )
+        networked_local_ok = (
+            bool(allow_networked_local)
+            and source == ObservationSource.LOCAL_DERIVATION
+            and bool(run.target)
+        )
+        if source not in SCANNABLE_SOURCES and not offline_local_ok and not networked_local_ok:
             return []
         if not artifact.raw_complete or artifact.truncated:
             return []

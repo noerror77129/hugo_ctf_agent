@@ -1,10 +1,13 @@
 """Scriptable offline platform used by M0 and tests."""
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
 from typing import Any
 
 from ..contracts import (
     ChallengeInfo,
+    HandoutEntry,
     InstanceInfo,
     SubmitResponse,
     SubmissionStatus,
@@ -29,6 +32,8 @@ class MockPlatform:
         submit_idempotent: bool = True,
         list_error: str | None = None,
         session_key: str = "",
+        files: dict[str, dict[str, bytes]] | None = None,
+        offline_challenges: set[str] | None = None,
     ):
         self.submit_idempotent = submit_idempotent
         self.session_key = str(session_key or "").strip()
@@ -41,6 +46,10 @@ class MockPlatform:
         self.unknown = set(unknown or set())
         self.start_addresses = list(start_addresses or ["http://127.0.0.1:8080"])
         self.list_error = list_error
+        self.files: dict[str, dict[str, bytes]] = {
+            cid: dict(entries) for cid, entries in (files or {}).items()
+        }
+        self.offline_challenges: set[str] = set(offline_challenges or set())
         self.submissions: list[dict[str, Any]] = []
         self.started: list[str] = []
         self.closed: list[str] = []
@@ -84,6 +93,18 @@ class MockPlatform:
             raise PlatformError(f"unknown challenge: {challenge_id}", code="challenge_not_found")
         self.started.append(challenge_id)
         instance_id = "inst-" + new_id("instance").split("-")[-1]
+        if challenge_id in self.offline_challenges:
+            updated = challenge.model_copy(
+                update={"container_status": "none", "container_addr": []}
+            )
+            self.challenges[challenge_id] = updated
+            return InstanceInfo(
+                challenge_id=challenge_id,
+                instance_id=instance_id,
+                container_addr=[],
+                started_at=utc_now(),
+                raw={"container_status": "none", "container_addr": []},
+            )
         updated = challenge.model_copy(
             update={"container_status": "available", "container_addr": list(self.start_addresses)}
         )
@@ -94,6 +115,43 @@ class MockPlatform:
             container_addr=list(self.start_addresses),
             started_at=utc_now(),
         )
+
+    def list_files(self, challenge_id: str, **kwargs: Any) -> list[HandoutEntry]:
+        entries = self.files.get(challenge_id) or {}
+        out: list[HandoutEntry] = []
+        for rel_path, blob in sorted(entries.items()):
+            clean = str(rel_path).strip().lstrip("/")
+            name = clean.rsplit("/", 1)[-1]
+            out.append(
+                HandoutEntry(
+                    name=name,
+                    path=clean,
+                    size_bytes=len(blob),
+                    sha256=hashlib.sha256(blob).hexdigest(),
+                    entry_type="file",
+                )
+            )
+        return out
+
+    def download_file(
+        self,
+        challenge_id: str,
+        remote_path: str,
+        dest_path: str | Path,
+        *,
+        max_bytes: int = 268_435_456,
+    ) -> tuple[int, str]:
+        entries = self.files.get(challenge_id) or {}
+        clean = str(remote_path).strip().lstrip("/")
+        if clean not in entries:
+            raise PlatformError(f"handout file not found: {remote_path}", code="not_found")
+        blob = entries[clean]
+        if len(blob) > max_bytes:
+            raise PlatformError(f"handout file too large: {remote_path}", code="handout_too_large")
+        dst = Path(dest_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(blob)
+        return len(blob), hashlib.sha256(blob).hexdigest()
 
     def hint(self, challenge_id: str) -> str | None:
         return self.hints.get(challenge_id)

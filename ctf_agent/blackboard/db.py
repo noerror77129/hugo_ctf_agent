@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -435,6 +436,37 @@ CREATE TABLE IF NOT EXISTS campaign_playbooks (
 );
 CREATE INDEX IF NOT EXISTS idx_campaign_playbooks_campaign
     ON campaign_playbooks(campaign_id, created_at);
+
+CREATE TABLE IF NOT EXISTS challenge_handoffs (
+    scope_key TEXT NOT NULL,
+    challenge_id TEXT NOT NULL,
+    source_run_id TEXT NOT NULL,
+    handoff_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(scope_key, challenge_id)
+);
+
+CREATE TABLE IF NOT EXISTS world_states (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    stage TEXT NOT NULL DEFAULT '',
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(run_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_world_states_run
+    ON world_states(run_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS attack_graphs (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    phase TEXT NOT NULL DEFAULT '',
+    graph_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(run_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_attack_graphs_run
+    ON attack_graphs(run_id, version DESC);
 """
 
 
@@ -449,6 +481,14 @@ class Database:
         self.conn = sqlite3.connect(
             self.path, isolation_level=None, check_same_thread=False
         )
+        # One shared connection serves the single-threaded runner and the
+        # multi-threaded competition scheduler, so transactions must be
+        # serialized: a second ``BEGIN`` on the same connection fails with
+        # "cannot start a transaction within a transaction".  RLock keeps a
+        # same-thread nested ``tx()`` from deadlocking; the depth counter makes
+        # that nested block join the outer transaction instead of re-beginning.
+        self._tx_lock = threading.RLock()
+        self._tx_depth = threading.local()
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
@@ -523,14 +563,27 @@ class Database:
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield self.conn
-        except BaseException:
-            self.conn.execute("ROLLBACK")
-            raise
-        else:
-            self.conn.execute("COMMIT")
+        with self._tx_lock:
+            depth = int(getattr(self._tx_depth, "value", 0))
+            if depth:
+                # Nested call on the same thread: join the open transaction.
+                self._tx_depth.value = depth + 1
+                try:
+                    yield self.conn
+                finally:
+                    self._tx_depth.value = depth
+                return
+            self.conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth.value = 1
+            try:
+                yield self.conn
+            except BaseException:
+                self._tx_depth.value = 0
+                self.conn.execute("ROLLBACK")
+                raise
+            else:
+                self.conn.execute("COMMIT")
+                self._tx_depth.value = 0
 
     def close(self) -> None:
         try:

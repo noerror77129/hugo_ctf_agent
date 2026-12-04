@@ -7,12 +7,15 @@ failures become ``transient_error`` and are reconciled by the submitter.
 """
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from ..contracts import (
     ChallengeInfo,
+    HandoutEntry,
     InstanceInfo,
     SubmitResponse,
     SubmissionStatus,
@@ -198,6 +201,135 @@ class TsecClient:
         if status >= 400:
             return False
         return bool(payload.get("closed", False)) if isinstance(payload, dict) else False
+
+    def list_files(
+        self,
+        challenge_id: str,
+        *,
+        path: str = "",
+        max_depth: int = 4,
+        max_entries: int = 128,
+    ) -> list[HandoutEntry]:
+        """List official handout files for a challenge via /openapi/v1/challenges/files.
+
+        Returns an empty list gracefully if the platform does not expose /files (404/405).
+        """
+        collected: list[HandoutEntry] = []
+
+        def _walk(subpath: str, depth: int) -> None:
+            if depth > max_depth or len(collected) >= max_entries:
+                return
+            params: dict[str, Any] = {"unique_code": challenge_id}
+            if subpath:
+                params["path"] = subpath
+            try:
+                status, payload, _ = self._request(
+                    "GET", "/openapi/v1/challenges/files", params=params
+                )
+            except PlatformError:
+                if depth == 0:
+                    return
+                raise
+            if status in {404, 405, 501}:
+                return
+            if status >= 400:
+                code, message, _ = self._business_error(payload)
+                raise PlatformError(
+                    message or f"list_files failed with HTTP {status}",
+                    code=code or "platform_error",
+                )
+            raw_entries: list[Any] = []
+            if isinstance(payload, dict):
+                for key in ("entries", "files", "data", "items"):
+                    val = payload.get(key)
+                    if isinstance(val, list):
+                        raw_entries = val
+                        break
+            elif isinstance(payload, list):
+                raw_entries = payload
+            for item in raw_entries:
+                if len(collected) >= max_entries:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                etype = str(item.get("type") or item.get("entry_type") or "file").strip().lower()
+                epath = str(item.get("path") or item.get("name") or "").strip().lstrip("/")
+                ename = str(item.get("name") or (epath.rsplit("/", 1)[-1] if epath else "")).strip()
+                if not epath or not ename:
+                    continue
+                if etype in {"dir", "directory", "folder"}:
+                    _walk(epath, depth + 1)
+                else:
+                    collected.append(
+                        HandoutEntry(
+                            name=ename,
+                            path=epath,
+                            size_bytes=max(0, _int(item.get("size") or item.get("size_bytes"))),
+                            sha256=str(item.get("sha256") or "").strip(),
+                            entry_type="file",
+                        )
+                    )
+
+        _walk(path.strip().lstrip("/"), 0)
+        return collected
+
+    def download_file(
+        self,
+        challenge_id: str,
+        remote_path: str,
+        dest_path: str | Path,
+        *,
+        max_bytes: int = 268_435_456,
+    ) -> tuple[int, str]:
+        """Stream a handout file directly to disk with strict size capping and SHA-256."""
+        dst = Path(dest_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(dst.suffix + ".part")
+        headers = {"BENCHMARK_TOKEN": self.token}
+        params = {"unique_code": challenge_id, "path": remote_path}
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with httpx.Client(
+                timeout=httpx.Timeout(max(self.timeout, 60.0)),
+                transport=self.transport,
+                trust_env=False,
+                follow_redirects=False,
+            ) as client:
+                with client.stream(
+                    "GET",
+                    f"{self.base_url}/openapi/v1/challenges/files",
+                    params=params,
+                    headers=headers,
+                ) as response:
+                    if response.status_code >= 400:
+                        raise PlatformError(
+                            f"download_file failed with HTTP {response.status_code} for {remote_path}",
+                            code=f"http_{response.status_code}",
+                        )
+                    with tmp.open("wb") as handle:
+                        for chunk in response.iter_bytes(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise PlatformError(
+                                    f"handout file exceeds max_bytes ({max_bytes}): {remote_path}",
+                                    code="handout_too_large",
+                                )
+                            handle.write(chunk)
+                            digest.update(chunk)
+            tmp.replace(dst)
+        except httpx.TimeoutException as exc:
+            tmp.unlink(missing_ok=True)
+            raise PlatformError("download_file timed out", code="timeout") from exc
+        except httpx.HTTPError as exc:
+            tmp.unlink(missing_ok=True)
+            raise PlatformError(redact_text(str(exc)), code="transport_error") from exc
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return total, digest.hexdigest()
 
     def _parse_challenge(self, item: dict[str, Any]) -> ChallengeInfo:
         addrs = item.get("container_addr") or []

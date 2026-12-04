@@ -35,6 +35,10 @@ SUCCESS_USAGE_STATES = frozenset({"reported", "ok", "settled", "completed"})
 DIRECT_HTTP_TOOLS = frozenset(
     {
         "http.request",
+        "http.probe",
+        "http.compare",
+        "browser.act",
+        "oob.listen",
         "http.probe_paths",
         "http.lfi_probe",
         "http.discover",
@@ -47,6 +51,10 @@ DIRECT_HTTP_TOOLS = frozenset(
 ENTRY_SURFACE_TOOLS = frozenset(
     {
         "http.request",
+        "http.probe",
+        "http.compare",
+        "browser.act",
+        "oob.listen",
         "http.probe_paths",
         "http.lfi_probe",
         "http.discover",

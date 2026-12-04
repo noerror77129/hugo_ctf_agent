@@ -1075,6 +1075,16 @@ class SubmitResponse(_Base):
     raw: dict[str, Any] = Field(default_factory=dict)
 
 
+class HandoutEntry(_Base):
+    """Metadata for a single official challenge attachment/file served by a platform."""
+
+    name: str
+    path: str
+    size_bytes: int = 0
+    sha256: str = ""
+    entry_type: Literal["file", "dir"] = "file"
+
+
 class ChallengeInfo(_Base):
     schema_version: Literal[1] = SCHEMA_VERSION
     challenge_id: str
@@ -1268,6 +1278,7 @@ class UsageReservation(_Base):
 class ModelResponse(_Base):
     schema_version: Literal[1] = SCHEMA_VERSION
     text: str = ""
+    reasoning_content: str = ""
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     finish_reason: str | None = None
     model_alias: str
@@ -1275,6 +1286,7 @@ class ModelResponse(_Base):
     request_id: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    cached_tokens: int | None = None
     latency_ms: int = 0
     cost_estimate: float | None = None
     cost_known: bool = False
