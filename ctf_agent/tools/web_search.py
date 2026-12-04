@@ -1,19 +1,22 @@
-"""Optional read-only public web search tool for online-allowed competitions.
+"""Optional read-only DeepSeek native web search & fetch tool (disabled by default).
 
-Disabled by default (``AgentConfig.enable_web_search = False``).  When explicitly
-enabled for competitions that permit public Internet reference lookup:
-- Queries are strictly read-only against a configured public search provider.
-- Code-level guards refuse private/loopback/link-local/reserved IPs, authorized
-  target hosts, and reserved platform hosts (including across HTTP redirects).
-- Queries containing private/target IPs or reserved platform hostnames are
-  rejected so target/platform details are never leaked to external services.
-- All outputs are truncated (<= 4KB), redacted, and stored as
+Disabled by default (``AgentConfig.enable_web_search = False``).  Hosted
+offline benchmark containers have no public Internet except the model gateway,
+so third-party search providers (Tavily/DuckDuckGo) are intentionally omitted
+to avoid dead code.  When explicitly enabled, this tool uses DeepSeek's native
+Search & Fetch JSON endpoints (reusing ``CTF_MODEL_API_KEY`` Bearer auth):
+- Search: ``POST https://api.deepseek.com/v1/tools/search``
+- Fetch:  ``POST https://api.deepseek.com/v1/tools/fetch``
+
+Hard trust boundaries:
+- Refuses private/loopback/link-local/reserved IPs, authorized target hosts,
+  and reserved platform hosts on endpoints, redirects, queries, and ``fetch_url``.
+- All outputs are redacted, truncated (<= 4KB), and stored as
   ``ObservationSource.LOCAL_DERIVATION`` (``advisory_only`` — never scanned by
   deterministic flag extraction).
 """
 from __future__ import annotations
 
-import html
 import ipaddress
 import json
 import os
@@ -39,10 +42,10 @@ from ..timeutil import utc_now
 from .base import BaseTool, ToolContext
 
 MAX_RESULT_CHARS = 4096
-DEFAULT_ENDPOINTS = {
-    "duckduckgo_html": "https://html.duckduckgo.com/html/",
-    "tavily": "https://api.tavily.com/search",
-}
+DEEPSEEK_SEARCH_ENDPOINT = "https://api.deepseek.com/v1/tools/search"
+DEEPSEEK_FETCH_ENDPOINT = "https://api.deepseek.com/v1/tools/fetch"
+DEFAULT_ENDPOINTS = {"deepseek": DEEPSEEK_SEARCH_ENDPOINT}
+
 _PRIVATE_IP_RE = re.compile(
     r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
     r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
@@ -50,19 +53,6 @@ _PRIVATE_IP_RE = re.compile(
     r"127\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
     r"169\.254\.\d{1,3}\.\d{1,3})\b"
 )
-_DDG_LINK_RE = re.compile(
-    r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
-    re.IGNORECASE | re.DOTALL,
-)
-_DDG_SNIPPET_RE = re.compile(
-    r'<(?:a|div)[^>]*class="result__snippet"[^>]*>(.*?)</(?:a|div)>',
-    re.IGNORECASE | re.DOTALL,
-)
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
-
-
-def _strip_html(text: str) -> str:
-    return re.sub(r"\s+", " ", html.unescape(_HTML_TAG_RE.sub(" ", text))).strip()
 
 
 def _is_forbidden_ip(ip_str: str) -> bool:
@@ -119,7 +109,6 @@ def validate_public_endpoint(
     if host in {"localhost", "localhost.localdomain"} and not allow_local_for_test:
         return False, f"private/local host blocked: {host}"
 
-    # Literal IP check
     try:
         ipaddress.ip_address(host)
         if _is_forbidden_ip(host) and not allow_local_for_test:
@@ -128,7 +117,6 @@ def validate_public_endpoint(
     except ValueError:
         pass
 
-    # DNS resolution check (skipped only for explicit unit-test loopback flag)
     if not allow_local_for_test:
         try:
             infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
@@ -142,6 +130,44 @@ def validate_public_endpoint(
                 return False, f"resolved IP is forbidden (target/platform): {ip_s}"
             if _is_forbidden_ip(ip_s):
                 return False, f"resolved non-public IP blocked: {ip_s}"
+    return True, "ok"
+
+
+def validate_public_fetch_url(
+    url: str,
+    *,
+    forbidden_hosts: set[str],
+    skip_dns_for_test: bool = False,
+) -> tuple[bool, str]:
+    """Validate a target URL passed to public fetch (never allows local/private/target/platform)."""
+    parsed = urllib.parse.urlsplit(str(url or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        return False, f"unsupported fetch_url scheme: {parsed.scheme or 'empty'}"
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "missing host in fetch_url"
+    if host in forbidden_hosts:
+        return False, f"fetch_url host is forbidden (target/platform): {host}"
+    if (
+        host in {"localhost", "localhost.localdomain"}
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        return False, f"private/local fetch_url host blocked: {host}"
+    try:
+        ipaddress.ip_address(host)
+        if _is_forbidden_ip(host):
+            return False, f"non-public fetch_url IP blocked: {host}"
+        return True, "ok"
+    except ValueError:
+        pass
+    if not skip_dns_for_test:
+        return validate_public_endpoint(
+            url,
+            forbidden_hosts=forbidden_hosts,
+            allow_local_for_test=False,
+        )
     return True, "ok"
 
 
@@ -178,30 +204,22 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
-def _parse_duckduckgo_html(body: str, *, max_results: int) -> list[dict[str, str]]:
-    links = _DDG_LINK_RE.findall(body)
-    snippets = _DDG_SNIPPET_RE.findall(body)
-    items: list[dict[str, str]] = []
-    for idx, (href, raw_title) in enumerate(links[:max_results]):
-        title = _strip_html(raw_title)[:180]
-        snippet = _strip_html(snippets[idx])[:320] if idx < len(snippets) else ""
-        url = html.unescape(href).strip()
-        if "uddg=" in url:
-            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
-            if qs.get("uddg"):
-                url = qs["uddg"][0]
-        items.append({"title": title, "url": url[:260], "snippet": snippet})
-    return items
-
-
 def _parse_json_results(data: Any, *, max_results: int) -> list[dict[str, str]]:
     raw_items: list[Any] = []
     if isinstance(data, dict):
-        for key in ("results", "items", "data"):
+        for key in ("results", "items", "web_results", "data"):
             val = data.get(key)
             if isinstance(val, list):
                 raw_items = val
                 break
+            if isinstance(val, dict):
+                for sub_key in ("results", "items", "web_results"):
+                    sub_val = val.get(sub_key)
+                    if isinstance(sub_val, list):
+                        raw_items = sub_val
+                        break
+                if raw_items:
+                    break
     elif isinstance(data, list):
         raw_items = data
     out: list[dict[str, str]] = []
@@ -211,32 +229,63 @@ def _parse_json_results(data: Any, *, max_results: int) -> list[dict[str, str]]:
         title = str(entry.get("title") or entry.get("name") or "").strip()[:180]
         url = str(entry.get("url") or entry.get("link") or "").strip()[:260]
         snippet = str(
-            entry.get("content") or entry.get("snippet") or entry.get("description") or ""
+            entry.get("content")
+            or entry.get("snippet")
+            or entry.get("summary")
+            or entry.get("description")
+            or ""
         ).strip()[:320]
         if title or snippet:
             out.append({"title": title, "url": url, "snippet": snippet})
     return out
 
 
+def _parse_fetch_content(raw_body: str) -> tuple[str, str]:
+    text = raw_body.strip()
+    if not text:
+        return "", ""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return "", text
+    if isinstance(parsed, dict):
+        container: dict[str, Any] = parsed
+        if isinstance(parsed.get("data"), dict):
+            container = parsed["data"]
+        title = str(container.get("title") or parsed.get("title") or "").strip()[:180]
+        for key in ("markdown", "content", "text", "body"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return title, val.strip()
+        for key in ("markdown", "content", "text", "body"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                return title, val.strip()
+    return "", text
+
+
 class WebSearchTool(BaseTool):
-    """Opt-in public read-only search for online-allowed CTF/security competitions."""
+    """Opt-in read-only DeepSeek native Search & Fetch tool."""
 
     def __init__(
         self,
         *,
-        provider: str = "duckduckgo_html",
+        provider: str = "deepseek",
         endpoint: str | None = None,
+        fetch_endpoint: str | None = None,
         api_key_env: str | None = None,
         timeout_seconds: float = 12.0,
         allow_local_for_test: bool = False,
     ) -> None:
-        self.provider = str(provider or "duckduckgo_html").strip()
-        self.endpoint = (
-            str(endpoint).strip()
-            if endpoint
-            else DEFAULT_ENDPOINTS.get(self.provider, DEFAULT_ENDPOINTS["duckduckgo_html"])
-        )
-        self.api_key_env = str(api_key_env).strip() if api_key_env else None
+        self.provider = "deepseek"
+        self.endpoint = str(endpoint).strip() if endpoint else DEEPSEEK_SEARCH_ENDPOINT
+        if fetch_endpoint:
+            self.fetch_endpoint = str(fetch_endpoint).strip()
+        elif endpoint and self.endpoint.rstrip("/").endswith("/search"):
+            self.fetch_endpoint = self.endpoint.rstrip("/")[: -len("/search")] + "/fetch"
+        else:
+            self.fetch_endpoint = DEEPSEEK_FETCH_ENDPOINT
+        self.api_key_env = str(api_key_env).strip() if api_key_env else "CTF_MODEL_API_KEY"
         self.timeout_seconds = max(1.0, min(60.0, float(timeout_seconds)))
         self._allow_local_for_test = bool(allow_local_for_test)
         super().__init__(
@@ -244,9 +293,9 @@ class WebSearchTool(BaseTool):
                 tool_id="web.search",
                 version="1",
                 description=(
-                    "可选只读公网技术检索（仅在允许联网的比赛中显式开启，advisory_only）："
-                    "按组件名/版本号/CVE 编号查询公开文档、漏洞说明与利用原理。"
-                    "严禁在查询中包含目标内网 IP 或平台域名，结果不参与提旗。"
+                    "可选只读公网技术检索（DeepSeek 原生 Search/Fetch，默认关闭，advisory_only）："
+                    "传 query 检索公开资料，或传 fetch_url 读取单个公开技术页面 Markdown 摘要。"
+                    "严禁包含内网 IP、靶机或平台域名，结果不参与提旗。"
                 ),
                 input_schema={
                     "type": "object",
@@ -256,7 +305,13 @@ class WebSearchTool(BaseTool):
                             "type": "string",
                             "minLength": 2,
                             "maxLength": 200,
-                            "description": "公开技术检索关键词（如 'ThinkPHP 5.0.23 CVE RCE'）",
+                            "description": "公开技术检索关键词",
+                        },
+                        "fetch_url": {
+                            "type": "string",
+                            "minLength": 8,
+                            "maxLength": 500,
+                            "description": "可选：读取单个公开技术文档 URL（返回 Markdown 摘要）",
                         },
                         "max_results": {
                             "type": "integer",
@@ -265,7 +320,6 @@ class WebSearchTool(BaseTool):
                             "default": 5,
                         },
                     },
-                    "required": ["query"],
                 },
                 output_schema={
                     "type": "object",
@@ -294,17 +348,22 @@ class WebSearchTool(BaseTool):
         started = utc_now()
         action_id = str(ctx.options.get("action_id", ""))
         query = str(args.get("query") or "").strip()
+        fetch_url = str(args.get("fetch_url") or "").strip()
         max_results = max(1, min(8, int(args.get("max_results", 5) or 5)))
-
         forbidden_hosts = _forbidden_hosts_from_ctx(ctx)
+
+        if fetch_url:
+            return self._execute_fetch(
+                fetch_url=fetch_url,
+                forbidden_hosts=forbidden_hosts,
+                action_id=action_id,
+                started=started,
+                ctx=ctx,
+            )
+
         q_ok, q_reason = validate_query(query, forbidden_hosts=forbidden_hosts)
         if not q_ok:
-            return self._error(
-                action_id,
-                code="query_rejected",
-                message=q_reason,
-                started_at=started,
-            )
+            return self._error(action_id, code="query_rejected", message=q_reason, started_at=started)
 
         ep_ok, ep_reason = validate_public_endpoint(
             self.endpoint,
@@ -312,102 +371,44 @@ class WebSearchTool(BaseTool):
             allow_local_for_test=self._allow_local_for_test,
         )
         if not ep_ok:
+            return self._error(action_id, code="endpoint_blocked", message=ep_reason, started_at=started)
+
+        api_key = os.environ.get(self.api_key_env, "").strip()
+        if not api_key:
             return self._error(
                 action_id,
-                code="endpoint_blocked",
-                message=ep_reason,
+                code="missing_api_key",
+                message=f"search API key env is unset: {self.api_key_env}",
                 started_at=started,
             )
 
-        headers = {"User-Agent": "ctf-agent-web-search/1.0"}
-        data_bytes: bytes | None = None
-        req_url = self.endpoint
-
-        if self.provider == "tavily":
-            api_key = os.environ.get(self.api_key_env or "TAVILY_API_KEY", "").strip()
-            if not api_key:
-                return self._error(
-                    action_id,
-                    code="missing_api_key",
-                    message=f"search API key env is unset: {self.api_key_env or 'TAVILY_API_KEY'}",
-                    started_at=started,
-                )
-            headers["Content-Type"] = "application/json"
-            data_bytes = json.dumps(
-                {
-                    "api_key": api_key,
-                    "query": query,
-                    "max_results": max_results,
-                    "search_depth": "basic",
-                }
-            ).encode("utf-8")
-        elif self.provider == "custom_json":
-            sep = "&" if "?" in self.endpoint else "?"
-            req_url = f"{self.endpoint}{sep}q={urllib.parse.quote_plus(query)}&limit={max_results}"
-            if self.api_key_env:
-                token = os.environ.get(self.api_key_env, "").strip()
-                if token:
-                    headers["Authorization"] = f"Bearer {token}"
-        else:
-            # duckduckgo_html default
-            sep = "&" if "?" in self.endpoint else "?"
-            req_url = f"{self.endpoint}{sep}q={urllib.parse.quote_plus(query)}"
-
-        opener = urllib.request.build_opener(
-            _SafeRedirectHandler(
-                forbidden_hosts=forbidden_hosts,
-                allow_local_for_test=self._allow_local_for_test,
-            )
+        headers = {
+            "User-Agent": "ctf-agent-web-search/1.0",
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        data_bytes = json.dumps({"query": query, "max_results": max_results}).encode("utf-8")
+        raw_body, err = self._perform_http(
+            req_url=self.endpoint,
+            data_bytes=data_bytes,
+            headers=headers,
+            forbidden_hosts=forbidden_hosts,
+            action_id=action_id,
+            started=started,
         )
-        req = urllib.request.Request(req_url, data=data_bytes, headers=headers)
+        if err is not None:
+            return err
+
         try:
-            with opener.open(req, timeout=self.timeout_seconds) as resp:
-                raw_body = resp.read(262_144).decode("utf-8", errors="replace")
-        except TimeoutError:
+            parsed = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
             return self._error(
                 action_id,
-                status=ToolResultStatus.TIMEOUT,
-                code="search_timeout",
-                message="public web search timed out",
+                code="invalid_search_response",
+                message=f"search endpoint returned non-JSON response: {exc}",
                 started_at=started,
             )
-        except urllib.error.URLError as exc:
-            reason = str(exc.reason or exc)
-            if "redirect blocked" in reason:
-                return self._error(
-                    action_id,
-                    code="redirect_blocked",
-                    message=reason,
-                    started_at=started,
-                )
-            return self._error(
-                action_id,
-                code="search_network_error",
-                message=redact_text(f"web search failed: {reason}")[:240],
-                started_at=started,
-            )
-        except Exception as exc:
-            return self._error(
-                action_id,
-                code="search_error",
-                message=redact_text(f"web search failed: {exc}")[:240],
-                started_at=started,
-            )
-
-        if self.provider in {"tavily", "custom_json"}:
-            try:
-                parsed = json.loads(raw_body)
-            except json.JSONDecodeError as exc:
-                return self._error(
-                    action_id,
-                    code="invalid_search_response",
-                    message=f"search endpoint returned non-JSON response: {exc}",
-                    started_at=started,
-                )
-            results = _parse_json_results(parsed, max_results=max_results)
-        else:
-            results = _parse_duckduckgo_html(raw_body, max_results=max_results)
-
+        results = _parse_json_results(parsed, max_results=max_results)
         lines = [f"[web.search advisory_only] query={query!r} hits={len(results)}"]
         for i, item in enumerate(results, 1):
             lines.append(f"{i}. {redact_text(item['title'])}")
@@ -417,16 +418,103 @@ class WebSearchTool(BaseTool):
                 lines.append(f"   {redact_text(item['snippet'])}")
         if not results:
             lines.append("(no public results parsed)")
-        rendered = "\n".join(lines)[:MAX_RESULT_CHARS]
-        encoded = rendered.encode("utf-8")
+        return self._finish_ok(
+            ctx=ctx,
+            action_id=action_id,
+            started=started,
+            full_text="\n".join(lines),
+            metadata={
+                "advisory_only": True,
+                "mode": "search",
+                "query": query,
+                "result_count": len(results),
+                "provider": self.provider,
+            },
+        )
+
+    def _execute_fetch(
+        self,
+        *,
+        fetch_url: str,
+        forbidden_hosts: set[str],
+        action_id: str,
+        started: Any,
+        ctx: ToolContext,
+    ) -> ToolResult:
+        u_ok, u_reason = validate_public_fetch_url(
+            fetch_url,
+            forbidden_hosts=forbidden_hosts,
+            skip_dns_for_test=self._allow_local_for_test,
+        )
+        if not u_ok:
+            return self._error(action_id, code="fetch_url_blocked", message=u_reason, started_at=started)
+        ep_ok, ep_reason = validate_public_endpoint(
+            self.fetch_endpoint,
+            forbidden_hosts=forbidden_hosts,
+            allow_local_for_test=self._allow_local_for_test,
+        )
+        if not ep_ok:
+            return self._error(action_id, code="endpoint_blocked", message=ep_reason, started_at=started)
+        api_key = os.environ.get(self.api_key_env, "").strip()
+        if not api_key:
+            return self._error(
+                action_id,
+                code="missing_api_key",
+                message=f"search API key env is unset: {self.api_key_env}",
+                started_at=started,
+            )
+        headers = {
+            "User-Agent": "ctf-agent-web-search/1.0",
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        data_bytes = json.dumps({"url": fetch_url}).encode("utf-8")
+        raw_body, err = self._perform_http(
+            req_url=self.fetch_endpoint,
+            data_bytes=data_bytes,
+            headers=headers,
+            forbidden_hosts=forbidden_hosts,
+            action_id=action_id,
+            started=started,
+        )
+        if err is not None:
+            return err
+        title, body = _parse_fetch_content(raw_body)
+        lines = [f"[web.search fetch advisory_only] url={redact_text(fetch_url)}"]
+        if title:
+            lines.append(f"title: {redact_text(title)}")
+        lines.append(redact_text(body) if body else "(empty public page content)")
+        return self._finish_ok(
+            ctx=ctx,
+            action_id=action_id,
+            started=started,
+            full_text="\n".join(lines),
+            metadata={
+                "advisory_only": True,
+                "mode": "fetch",
+                "fetch_url": fetch_url,
+                "provider": self.provider,
+            },
+        )
+
+    def _finish_ok(
+        self,
+        *,
+        ctx: ToolContext,
+        action_id: str,
+        started: Any,
+        full_text: str,
+        metadata: dict[str, Any],
+    ) -> ToolResult:
+        rendered = full_text[:MAX_RESULT_CHARS]
         ref = self._write_artifact(
             ctx,
-            encoded,
+            rendered.encode("utf-8"),
             media_type="text/plain",
             observation_source=ObservationSource.LOCAL_DERIVATION,
             source_action_id=action_id or None,
             max_output_bytes=self.spec().max_output_bytes,
-            truncated=len("\n".join(lines)) > MAX_RESULT_CHARS,
+            truncated=len(full_text) > MAX_RESULT_CHARS,
         )
         finished = utc_now()
         return ToolResult(
@@ -439,11 +527,52 @@ class WebSearchTool(BaseTool):
             duration_ms=max(0, int((finished - started).total_seconds() * 1000)),
             preview=rendered,
             artifact_refs=[ref],
-            metadata={
-                "advisory_only": True,
-                "query": query,
-                "result_count": len(results),
-                "provider": self.provider,
-            },
-            raw_complete=not (len("\n".join(lines)) > MAX_RESULT_CHARS),
+            metadata=metadata,
+            raw_complete=not (len(full_text) > MAX_RESULT_CHARS),
         )
+
+    def _perform_http(
+        self,
+        *,
+        req_url: str,
+        data_bytes: bytes | None,
+        headers: dict[str, str],
+        forbidden_hosts: set[str],
+        action_id: str,
+        started: Any,
+    ) -> tuple[str, ToolResult | None]:
+        opener = urllib.request.build_opener(
+            _SafeRedirectHandler(
+                forbidden_hosts=forbidden_hosts,
+                allow_local_for_test=self._allow_local_for_test,
+            )
+        )
+        req = urllib.request.Request(req_url, data=data_bytes, headers=headers)
+        try:
+            with opener.open(req, timeout=self.timeout_seconds) as resp:
+                return resp.read(262_144).decode("utf-8", errors="replace"), None
+        except TimeoutError:
+            return "", self._error(
+                action_id,
+                status=ToolResultStatus.TIMEOUT,
+                code="search_timeout",
+                message="public web search timed out",
+                started_at=started,
+            )
+        except urllib.error.URLError as exc:
+            reason = str(exc.reason or exc)
+            if "redirect blocked" in reason:
+                return "", self._error(action_id, code="redirect_blocked", message=reason, started_at=started)
+            return "", self._error(
+                action_id,
+                code="search_network_error",
+                message=redact_text(f"web search failed: {reason}")[:240],
+                started_at=started,
+            )
+        except Exception as exc:
+            return "", self._error(
+                action_id,
+                code="search_error",
+                message=redact_text(f"web search failed: {exc}")[:240],
+                started_at=started,
+            )

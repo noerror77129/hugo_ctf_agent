@@ -133,6 +133,11 @@ for d in null zero urandom random; do
     fi
 done
 mount --bind "$WORK" "$ROOT/workspace"
+if [ -n "${CTFHANDOUT_SRC:-}" ] && [ -d "$CTFHANDOUT_SRC" ]; then
+    mkdir -p "$ROOT/workspace/handout"
+    mount --bind "$CTFHANDOUT_SRC" "$ROOT/workspace/handout"
+    mount -o remount,ro,bind "$ROOT/workspace/handout" 2>/dev/null || true
+fi
 mount -t tmpfs tmpfs "$ROOT/tmp"
 # Optional short-path broker mount: unix socket paths are capped at 108
 # bytes, so the workbench keeps its broker socket in a short host directory

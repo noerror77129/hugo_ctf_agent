@@ -288,7 +288,14 @@ class HttpRequestTool(BaseTool):
             headers["Content-Type"] = "application/json"
         if multipart_content_type and not any(key.lower() == "content-type" for key in headers):
             headers["Content-Type"] = multipart_content_type
-        params = {str(k): str(v) for k, v in (args.get("params") or {}).items()}
+        params_arg = args.get("params")
+        # ``params={}`` makes httpx drop an existing query string; pass None
+        # when the caller did not supply a separate params object.
+        params = (
+            {str(k): str(v) for k, v in params_arg.items()}
+            if isinstance(params_arg, dict) and params_arg
+            else None
+        )
         cookies = {str(k): str(v) for k, v in (args.get("cookies") or {}).items()}
         follow = bool(args.get("follow_redirects", True))
         verify = bool(args.get("verify_tls", True))
@@ -494,6 +501,30 @@ class HttpRequestTool(BaseTool):
         if jar is not None:
             final_cookies.update(jar.values(current_url))
         final_cookies.update(cookies)
+        wire_txs: list[dict[str, Any]] = []
+        try:
+            from ..graph.wire import build_wire_transaction_from_http
+
+            req_hdr_snapshot = dict(headers)
+            if final_cookies and "cookie" not in {k.lower() for k in req_hdr_snapshot}:
+                req_hdr_snapshot["Cookie"] = "; ".join(f"{k}=x" for k in final_cookies.keys())
+            tx = build_wire_transaction_from_http(
+                method=method,
+                url=current_url,
+                request_headers=req_hdr_snapshot,
+                query_keys=list((args.get("params") or {}).keys()) if isinstance(args.get("params"), dict) else (),
+                body_keys=list((args.get("json") or {}).keys()) if isinstance(args.get("json"), dict) else (),
+                request_body=current_body if isinstance(current_body, bytes) else b"",
+                status_code=final_response.status_code,
+                response_headers={k: v for k, v in final_response.headers.multi_items()},
+                response_multi_headers=list(final_response.headers.multi_items()),
+                response_body=final_body,
+                artifact_id=ref.artifact_id,
+                source="http_request",
+            )
+            wire_txs.append(tx.to_dict())
+        except Exception:
+            pass
         metadata = {
             "method": method,
             "url": redact_url(url),
@@ -509,6 +540,7 @@ class HttpRequestTool(BaseTool):
             "request_artifact_ids": request_artifact_ids,
             "request_echo_values": request_echo_values,
             "truncated": truncated,
+            "wire_transactions": wire_txs,
             "response_headers": {
                 key: value
                 for key, value in final_response.headers.multi_items()
