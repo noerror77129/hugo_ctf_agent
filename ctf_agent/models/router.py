@@ -170,11 +170,33 @@ class ModelRouter:
                 "model chain cannot continue within the remaining time",
                 details={"attempts": attempts},
             )
-        raise ModelError(
+        err = ModelError(
             f"all models in role chain {role_config.chain} failed",
             code="model_unavailable",
             details={"attempts": attempts},
         )
+        transient_codes = {
+            "transport_error",
+            "timeout",
+            "model_timeout",
+            "rate_limited",
+            "server_error",
+            "service_unavailable",
+            "transient_error",
+            "http_429",
+            "http_500",
+            "http_502",
+            "http_503",
+            "http_504",
+        }
+        transient_statuses = {429, 500, 502, 503, 504}
+        if real_failures and all(
+            (str(a.get("error") or "").strip().lower() in transient_codes)
+            or (a.get("http_status") in transient_statuses)
+            for a in real_failures
+        ):
+            err.transient = True
+        raise err
 
     def _incompatible(
         self,
@@ -190,7 +212,10 @@ class ModelRouter:
             return "context_window"
         if "structured_output" in required and not spec.supports_structured_output:
             return "structured_output_unsupported"
-        if ("native_tools" in required or tools_requested) and not spec.supports_native_tools:
+        text_tools = tools_requested and getattr(spec, "tool_protocol", "native") == "text"
+        if (
+            "native_tools" in required or (tools_requested and not text_tools)
+        ) and not spec.supports_native_tools:
             return "native_tools_unsupported"
         if cost_budget_active and not spec.cost_known:
             return "cost_unknown"
@@ -297,10 +322,23 @@ class ModelRouter:
                 }
             )
             if self.event_sink and deadline is not None:
+                hit_ratio = (
+                    round(response.cached_tokens / response.prompt_tokens, 4)
+                    if (
+                        response.cached_tokens is not None
+                        and response.prompt_tokens
+                        and response.prompt_tokens > 0
+                    )
+                    else None
+                )
                 self.event_sink(run_id, "model_call_attempt", {
                     "role": role, "task_id": task_id, "alias": alias,
                     "attempt": attempt + 1, "timeout_seconds": attempt_timeout,
                     "remaining_seconds": remaining, "latency_ms": response.latency_ms,
+                    "prompt_tokens": response.prompt_tokens,
+                    "cached_tokens": response.cached_tokens,
+                    "cache_hit_ratio": hit_ratio,
+                    "reasoning_chars": len(response.reasoning_content or ""),
                     "error": response.error_code,
                 })
             if response.ok:
@@ -337,6 +375,7 @@ class ModelRouter:
                 )
                 return ModelResponse(
                     text=response.text,
+                    reasoning_content=response.reasoning_content,
                     tool_calls=response.tool_calls,
                     finish_reason=response.finish_reason,
                     model_alias=alias,
@@ -344,6 +383,7 @@ class ModelRouter:
                     request_id=response.request_id,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
+                    cached_tokens=response.cached_tokens,
                     latency_ms=response.latency_ms,
                     cost_estimate=cost,
                     cost_known=cost_known,
