@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "scope_id": "tsecbench-hosted",
+  "authorized": true,
+  "authorization_note": "Explicitly authorized TSecBench hosted evaluation. Matching the platform's previous hosted integration, no CIDR gate is applied: the ephemeral hosted sandbox has no public Internet and target addresses are assigned by the platform (observed 10.0.167/177/186.x). Platform endpoint host:port reservation and metadata/link-local deny lists remain enforced.",
+  "allowed_hosts": [],
+  "allowed_cidrs": [
+    "0.0.0.0/0"
+  ],
+  "allowed_ports": [],
+  "allowed_schemes": [
+    "http",
+    "https"
+  ],
+  "deny_hosts": [],
+  "deny_cidrs": [
+    "169.254.0.0/16",
+    "fe80::/10",
+    "fd00:ec2::254/128",
+    "100.100.100.200/32"
+  ],
+  "allow_insecure_tls": true,
+  "allow_broad_cidrs": true,
+  "allow_raw_tcp": true,
+  "allowed_pivot_cidrs": [],
+  "allowed_pivot_hosts": [],
+  "allow_private_pivots": true
+}

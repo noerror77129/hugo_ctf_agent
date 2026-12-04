@@ -1,0 +1,9 @@
+.git
+.venv
+runs
+vpn
+docs
+.env
+**/__pycache__
+**/*.pyc
+.pytest_cache

@@ -19,6 +19,43 @@
       "temperature": 0.2,
       "data_policy": "benchmark-authorized"
     },
+    "deepseek-flash-thinking": {
+      "provider": "openai_compatible",
+      "model_name": "deepseek-flash",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key_envs": [
+        "CTF_MODEL_API_KEY"
+      ],
+      "context_window": 1048576,
+      "max_output_tokens": 32768,
+      "supports_structured_output": true,
+      "supports_native_tools": true,
+      "enable_thinking": true,
+      "input_cost_per_1m": null,
+      "output_cost_per_1m": null,
+      "timeout_seconds": 180,
+      "max_retries": 2,
+      "temperature": 0.2,
+      "data_policy": "benchmark-authorized"
+    },
+    "glm-5.3": {
+      "provider": "openai_compatible",
+      "model_name": "glm-5.3",
+      "base_url": "https://console.cloudrouter.com.cn/v1",
+      "api_key_envs": [
+        "CLOUDROUTER_API_KEY"
+      ],
+      "context_window": 131072,
+      "max_output_tokens": 16384,
+      "supports_structured_output": true,
+      "supports_native_tools": true,
+      "input_cost_per_1m": null,
+      "output_cost_per_1m": null,
+      "timeout_seconds": 180,
+      "max_retries": 2,
+      "temperature": 0.2,
+      "data_policy": "benchmark-authorized"
+    },
     "xing4.1-preview": {
       "provider": "openai_compatible",
       "model_name": "xing4.1-preview",
@@ -56,6 +93,14 @@
         "deepseek-flash"
       ]
     },
+    "thinking_executor": {
+      "required_capabilities": [
+        "native_tools"
+      ],
+      "chain": [
+        "deepseek-flash-thinking"
+      ]
+    },
     "escalated_executor": {
       "required_capabilities": [
         "native_tools"
@@ -67,7 +112,7 @@
     "advisor": {
       "required_capabilities": [],
       "chain": [
-        "xing4.1-preview"
+        "glm-5.3"
       ]
     },
     "auditor": {
