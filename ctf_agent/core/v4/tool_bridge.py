@@ -21,18 +21,23 @@ from ...graph import AttackGraph, WireTransaction
 from ...ids import new_id
 from ...jsonutil import canonical_json, sha256_hex
 from ...redaction import redact_text
+from ...skills import SkillRegistry, get_kb, list_kb_names
 from ...timeutil import utc_now
 from ...cookies import OriginCookieJar
 from ...tool_context import ToolContext
 from ..slim_runner import (
     ScopedArtifactReader,
     ScopedArtifactSink,
+    _KNOWLEDGE_SCHEMA,
+    _VIRTUAL_KNOWLEDGE_TOOL_NAME,
     _collect_tainted_strings,
     _compact_tool_output,
     _detect_callback_ip,
 )
 
 logger = logging.getLogger(__name__)
+
+_VIRTUAL_KNOWLEDGE_SENTINEL = object()
 
 _SCANNABLE_SOURCES = frozenset(
     {
@@ -81,6 +86,8 @@ class V4ToolBridge:
         config: Any,
         graph: AttackGraph,
         solved_event: threading.Event,
+        skills: SkillRegistry | None = None,
+        extra_carryover_refs: set[str] | None = None,
     ) -> None:
         self.board = board
         self.run_id = run.run_id
@@ -93,6 +100,9 @@ class V4ToolBridge:
         self.config = config
         self.graph = graph
         self.solved_event = solved_event
+        self.skills = skills
+        self._skills_enabled = bool(getattr(config, "slim_skills_enabled", True)) and skills is not None
+        self._extra_carryover_refs: set[str] = {str(x).strip() for x in (extra_carryover_refs or set()) if str(x).strip()}
 
         self._lock = threading.RLock()
         self._tool_calls_count = 0
@@ -125,11 +135,56 @@ class V4ToolBridge:
         with self._lock:
             return self._accepted_new_flags
 
+    def list_workspace_scripts(self, *, limit: int = 12) -> list[str]:
+        """List non-empty solver/probe script files currently present in workspace."""
+        exts = {".py", ".sh", ".js", ".rb", ".go", ".c", ".pl"}
+        out: list[tuple[float, str]] = []
+        try:
+            root = self.workspace_dir.resolve()
+            for p in root.rglob("*"):
+                if not p.is_file() or p.suffix.lower() not in exts:
+                    continue
+                rel = p.relative_to(root).as_posix()
+                if any(part.startswith(".") for part in p.relative_to(root).parts):
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if st.st_size <= 0:
+                    continue
+                out.append((st.st_mtime, rel))
+        except Exception:
+            return []
+        out.sort(key=lambda pair: pair[0], reverse=True)
+        return [rel for _, rel in out[: max(1, int(limit))]]
+
+    def workspace_file_exists(self, script_path: str) -> bool:
+        """Verify that a claimed workspace script path resolves strictly inside workspace."""
+        raw = str(script_path or "").strip()
+        if not raw:
+            return False
+        try:
+            root = self.workspace_dir.resolve()
+            cand = Path(raw)
+            if not cand.is_absolute():
+                cand = (root / raw).resolve()
+            else:
+                cand = cand.resolve()
+            cand.relative_to(root)
+            return cand.is_file() and cand.stat().st_size > 0
+        except Exception:
+            return False
+
     def select_tools_for_role(self, allowlist: tuple[str, ...]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """Build a focused 4-6 tool view for a specialist worker role."""
+        """Build a focused tool view for a specialist worker role."""
         run = self.board.get_run(self.run_id)
         names: list[str] = []
+        want_knowledge = False
         for tool_id in allowlist:
+            if tool_id == _VIRTUAL_KNOWLEDGE_TOOL_NAME:
+                want_knowledge = True
+                continue
             if self.challenge_mode == "offline_handout" and not run.target:
                 if tool_id in {"http.request", "http.probe", "http.compare", "browser.act", "oob.listen", "ssh.exec"}:
                     continue
@@ -149,7 +204,128 @@ class V4ToolBridge:
             tool_map[api_tool_name(spec.tool_id)] = plugin
             tool_map[spec.tool_id] = plugin
             schemas.append(tool_schema_openai(spec))
+        if want_knowledge and self._skills_enabled and self.skills is not None:
+            tool_map[_VIRTUAL_KNOWLEDGE_TOOL_NAME] = _VIRTUAL_KNOWLEDGE_SENTINEL
+            schemas.append(_KNOWLEDGE_SCHEMA)
         return tool_map, schemas
+
+    def _handle_knowledge(self, worker_id: str, args: dict[str, Any]) -> tuple[str, bool, dict[str, Any]]:
+        if not self._skills_enabled or self.skills is None:
+            return (
+                json.dumps(
+                    {
+                        "tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME,
+                        "status": "tool_error",
+                        "error_code": "knowledge_disabled",
+                        "error_message": "knowledge skills are disabled in config",
+                    },
+                    ensure_ascii=False,
+                ),
+                False,
+                {"tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME, "status": "tool_error", "error_code": "knowledge_disabled"},
+            )
+        action = str(args.get("action") or "search").strip().lower()
+        if action in {"skill", "kb"}:
+            name = str(args.get("name") or "").strip()
+            skill = self.skills.get(name) if action == "skill" else None
+            if skill is not None:
+                content = f"# {skill.name}\n{skill.description}\n\n{skill.body}"
+                self.board.append_event(
+                    self.run_id,
+                    "v4_knowledge_queried",
+                    {"worker_id": worker_id, "action": "skill", "name": skill.name, "hit": True},
+                )
+                return (
+                    json.dumps(
+                        {
+                            "tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME,
+                            "status": "ok",
+                            "kind": "skill",
+                            "advisory_only": True,
+                            "name": skill.name,
+                            "description": skill.description,
+                            "content": content[:8000],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    False,
+                    {"tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME, "status": "ok", "kind": "skill", "name": skill.name},
+                )
+            kb_entry = get_kb(name)
+            if kb_entry is not None:
+                self.board.append_event(
+                    self.run_id,
+                    "v4_knowledge_queried",
+                    {"worker_id": worker_id, "action": "kb", "name": kb_entry["name"], "hit": True},
+                )
+                return (
+                    json.dumps(
+                        {
+                            "tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME,
+                            "status": "ok",
+                            "kind": "kb",
+                            "advisory_only": True,
+                            "name": kb_entry["name"],
+                            "description": kb_entry["description"],
+                            "content": kb_entry["content"][:8000],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    False,
+                    {"tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME, "status": "ok", "kind": "kb", "name": kb_entry["name"]},
+                )
+            return (
+                json.dumps(
+                    {
+                        "tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME,
+                        "status": "tool_error",
+                        "error_code": "unknown_skill" if action == "skill" else "unknown_kb",
+                        "error_message": f"no such {action}: {name}",
+                        "available_skills": self.skills.names()[:40],
+                        "available_kb": list_kb_names()[:40],
+                    },
+                    ensure_ascii=False,
+                ),
+                False,
+                {"tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME, "status": "tool_error", "error_code": "unknown_kb"},
+            )
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return (
+                json.dumps(
+                    {
+                        "tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME,
+                        "status": "tool_error",
+                        "error_code": "missing_query",
+                        "error_message": "provide query for action='search' or name for action='skill'|'kb'",
+                        "available_skills": self.skills.names()[:40],
+                        "available_kb": list_kb_names()[:40],
+                    },
+                    ensure_ascii=False,
+                ),
+                False,
+                {"tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME, "status": "tool_error", "error_code": "missing_query"},
+            )
+        results = self.skills.search(query, limit=6)
+        self.board.append_event(
+            self.run_id,
+            "v4_knowledge_queried",
+            {"worker_id": worker_id, "action": "search", "query": query[:120], "hits": len(results)},
+        )
+        return (
+            json.dumps(
+                {
+                    "tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME,
+                    "status": "ok",
+                    "advisory_only": True,
+                    "query": query,
+                    "results": results,
+                },
+                ensure_ascii=False,
+            ),
+            False,
+            {"tool_id": _VIRTUAL_KNOWLEDGE_TOOL_NAME, "status": "ok", "hits": len(results)},
+        )
 
     def _scope_precheck(self, tool_id: str, args: dict[str, Any], run: Run) -> tuple[bool, str]:
         if tool_id in {"http.request", "http.probe", "http.compare"}:
@@ -219,7 +395,11 @@ class V4ToolBridge:
             scope=run.scope,
             scope_checker=self.scope_checker,
             artifact_sink=ScopedArtifactSink(self.board, self.run_id, run.instance_id),
-            artifact_reader=ScopedArtifactReader(self.board, self.run_id, set(run.carryover_refs)),
+            artifact_reader=ScopedArtifactReader(
+                self.board,
+                self.run_id,
+                set(run.carryover_refs) | self._extra_carryover_refs,
+            ),
             logger=logger,
             cancel_event=self.solved_event,
             deadline_monotonic=time.monotonic() + max(0.1, float(rem)),
@@ -393,6 +573,9 @@ class V4ToolBridge:
                 False,
                 {},
             )
+
+        if plugin is _VIRTUAL_KNOWLEDGE_SENTINEL:
+            return self._handle_knowledge(worker_id, args)
 
         spec = plugin.spec()
         run = self.board.get_run(self.run_id)

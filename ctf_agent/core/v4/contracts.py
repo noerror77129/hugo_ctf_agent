@@ -13,17 +13,20 @@ ROLE_TOOL_ALLOWLIST: dict[str, tuple[str, ...]] = {
         "workbench.run",
         "workspace.inspect",
         "artifact.read",
+        "knowledge",
     ),
     "recon_whitebox": (
         "workspace.inspect",
         "workbench.run",
         "artifact.read",
         "http.request",
+        "knowledge",
     ),
     "recon_offline": (
         "workspace.inspect",
         "workbench.run",
         "artifact.read",
+        "knowledge",
     ),
     "exploit_web": (
         "http.request",
@@ -32,12 +35,24 @@ ROLE_TOOL_ALLOWLIST: dict[str, tuple[str, ...]] = {
         "browser.act",
         "oob.listen",
         "artifact.read",
+        "knowledge",
+    ),
+    "exploit_verify": (
+        "workbench.run",
+        "http.request",
+        "http.compare",
+        "workspace.inspect",
+        "session.pty",
+        "oob.listen",
+        "artifact.read",
+        "knowledge",
     ),
     "exploit_binary": (
         "workbench.run",
         "session.pty",
         "workspace.inspect",
         "artifact.read",
+        "knowledge",
     ),
     "chain_pivot": (
         "workbench.run",
@@ -45,6 +60,7 @@ ROLE_TOOL_ALLOWLIST: dict[str, tuple[str, ...]] = {
         "ssh.exec",
         "http.request",
         "artifact.read",
+        "knowledge",
     ),
     "synthesis_deep": (
         "workbench.run",
@@ -54,6 +70,7 @@ ROLE_TOOL_ALLOWLIST: dict[str, tuple[str, ...]] = {
         "browser.act",
         "oob.listen",
         "artifact.read",
+        "knowledge",
     ),
 }
 
@@ -69,6 +86,8 @@ class MissionBrief:
     hypothesis_id: str = ""
     target_focus: list[str] = field(default_factory=list)
     skill_names: list[str] = field(default_factory=list)
+    kb_hints: list[str] = field(default_factory=list)
+    artifact_focus: list[str] = field(default_factory=list)
     max_steps: int = 18
     model_tier: str = "fast"  # "fast" | "deep"
     wave: int = 1
