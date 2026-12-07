@@ -191,6 +191,18 @@ class CompetitionScheduler:
                 payload={"wave1_backlog": backlog, "trigger": reason},
             )
             return None
+        if self.config.inline_extension_require_flag_progress:
+            accepted_new = int(request.get("accepted_new_flags") or 0)
+            official_correct = int(request.get("official_correct_flag_count") or 0)
+            if accepted_new <= 0 and official_correct <= 0:
+                self.board.record_schedule_decision(
+                    self.competition_id,
+                    challenge_id=cid or None,
+                    action="inline_extension_denied",
+                    reason="no_official_flag_progress",
+                    payload={"trigger": reason, "accepted_new_flags": accepted_new},
+                )
+                return None
 
         grant_wall = min(
             int(self.config.inline_extension_wall_seconds),
@@ -300,12 +312,14 @@ class CompetitionScheduler:
 
     def _max_attempts_for(self, info: ChallengeInfo, *, world_progress: float = 0.0) -> int:
         base = int(self.config.max_attempts_per_challenge)
-        if (
-            int(info.correct_flag_count or 0) == 0
-            and world_progress <= 0
-            and self.config.max_zero_progress_attempts is not None
-        ):
-            return min(base, int(self.config.max_zero_progress_attempts))
+        if int(info.correct_flag_count or 0) == 0:
+            if self.config.max_zero_flag_attempts is not None:
+                base = min(base, int(self.config.max_zero_flag_attempts))
+            if (
+                world_progress <= 0
+                and self.config.max_zero_progress_attempts is not None
+            ):
+                base = min(base, int(self.config.max_zero_progress_attempts))
         return base
 
     def _budget_for_wave(
@@ -413,18 +427,23 @@ class CompetitionScheduler:
         # wins are harvested first before multi-stage chains occupy slots.
         effort_factor = 0.55 if remaining_flags == 1 else 1.0 + 0.4 * (remaining_flags - 1)
         est_effort = max(1.0, base_effort * effort_factor)
-        # Tier 1: untouched Wave 1 challenges; Tier 2: partial-progress unfinished chains;
-        # Tier 3: zero-progress Wave 2 retries (never starve chains with dead ends).
-        if attempt_number == 1:
-            wave_bonus = 2000.0
+        # Strict wave stratification so 0-flag Wave 3+ can never cut ahead of 0-flag Wave 2,
+        # while partial-progress multi-flag chains always finish before 0-flag retries:
+        # Tier 1: untouched Wave 1 challenges
+        # Tier 2: partial-progress unfinished chains (Wave 2 before Wave 3+)
+        # Tier 3: Wave 2 zero-flag retries (ranked by world_progress + value/effort)
+        # Tier 4: Wave 3+ zero-flag retries
+        if attempt_number <= 1:
+            wave_bonus = 4000.0
         elif correct_flags > 0:
-            wave_bonus = 1000.0
-        elif world_progress > 0:
-            # Partial-progress retry tier: above zero-progress dead ends, below
-            # a challenge that already produced an official flag.
-            wave_bonus = 500.0 + min(400.0, world_progress)
+            wave_bonus = max(2100.0, 3000.0 - (attempt_number - 2) * 200.0)
+        elif attempt_number == 2:
+            wave_bonus = 1500.0 + min(300.0, max(0.0, world_progress))
         else:
-            wave_bonus = 0.0
+            extra_rounds = attempt_number - 3
+            wave_bonus = max(0.0, 400.0 - extra_rounds * 150.0) + min(
+                100.0, max(0.0, world_progress) * 0.25
+            )
         rate = wave_bonus + (remaining_value / est_effort)
         return (rate, float(-remaining_flags), -list_index)
 
@@ -988,6 +1007,11 @@ class CompetitionScheduler:
                                 info.flag_count > 0 and info.correct_flag_count >= info.flag_count
                             ):
                                 continue
+                            if (
+                                self.config.endgame_overtime_partial_progress_only
+                                and int(info.correct_flag_count or 0) <= 0
+                            ):
+                                continue
                             ot_done = overtime_rounds_done.get(cid, 0)
                             if ot_done >= max_extra:
                                 continue
@@ -998,8 +1022,8 @@ class CompetitionScheduler:
                                 list_index[cid],
                                 self._world_progress_by_cid.get(cid, 0.0),
                             )
-                            # Prefer fewer overtime rounds so unfinished challenges rotate fairly.
-                            ot_key = (base_key[0] - (ot_done * 100.0), base_key[1], base_key[2])
+                            # Strictly prefer fewer overtime rounds so unfinished challenges rotate fairly.
+                            ot_key = (base_key[0] - (ot_done * 2000.0), base_key[1], base_key[2])
                             candidates.append((ot_key, info, next_attempt, ot_done + 1))
 
                     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -1014,12 +1038,9 @@ class CompetitionScheduler:
                     online_slots_full = False
                     for key, info, next_attempt, overtime_round in candidates:
                         cid = info.challenge_id
-                        zero_progress = (
-                            int(info.correct_flag_count or 0) == 0
-                            and self._world_progress_by_cid.get(cid, 0.0) <= 0
-                        )
+                        zero_progress = int(info.correct_flag_count or 0) == 0
                         is_overtime = overtime_round > 0
-                        wave = (2 + overtime_round) if is_overtime else (1 if next_attempt == 1 else 2)
+                        wave = (2 + overtime_round) if is_overtime else next_attempt
                         # Path A: Known pure-offline handout challenge (0 platform slots!)
                         if cid not in offline_cids and self._is_declared_offline(info) and self._platform_has_handouts(cid):
                             offline_cids.add(cid)

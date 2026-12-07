@@ -2718,6 +2718,8 @@ class SlimRunner:
             "reason": exhausted_reason,
             "extensions_used": self._inline_extensions_used,
             "accepted_new_flags": self._accepted_new_flags,
+            "official_correct_flag_count": int(self._run.official_correct_flag_count or 0),
+            "official_flag_count": int(self._run.official_flag_count or 0),
             "tool_calls": self._tool_calls_count,
         }
         try:

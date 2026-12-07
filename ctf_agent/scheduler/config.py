@@ -24,6 +24,8 @@ class ScheduleConfig(BaseModel):
     endgame_buffer_seconds: int = Field(default=600, ge=0)
     max_attempts_per_challenge: int = Field(default=2, ge=1, le=10)
     max_zero_progress_attempts: int | None = Field(default=None, ge=1, le=10)
+    # Hard attempt ceiling for challenges with 0 official flags (independent of derived world_progress).
+    max_zero_flag_attempts: int | None = Field(default=None, ge=1, le=10)
 
     # Wave 1: fast cheap exploration across the whole board
     wave1_wall_seconds: int = Field(default=1200, ge=5)
@@ -56,9 +58,12 @@ class ScheduleConfig(BaseModel):
     inline_extension_tool_calls: int = Field(default=150, ge=1)
     inline_extension_model_calls: int = Field(default=80, ge=1)
     inline_extension_require_no_wave1_backlog: bool = True
+    # When true, only grant inline extensions to runs with official flag progress.
+    inline_extension_require_flag_progress: bool = False
 
     # Optional endgame overtime rounds (Wave 3+) when regular waves finish with ample clock left
     endgame_overtime_enabled: bool = False
+    endgame_overtime_partial_progress_only: bool = False
     endgame_overtime_max_extra_attempts: int = Field(default=2, ge=1, le=5)
     endgame_overtime_min_remaining_seconds: int = Field(default=1200, ge=60)
     endgame_overtime_wall_seconds: int = Field(default=2400, ge=5)
