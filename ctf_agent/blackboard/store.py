@@ -2306,5 +2306,45 @@ class Blackboard:
         data = _loads(row["graph_json"], None)
         return data if isinstance(data, dict) else None
 
+    def get_latest_challenge_attack_graph(
+        self,
+        challenge_id: str,
+        *,
+        competition_id: str | None = None,
+        exclude_run_id: str | None = None,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Return ``(source_run_id, graph_dict)`` for the latest prior run of a challenge."""
+        clean_cid = str(challenge_id or "").strip()
+        if not clean_cid:
+            return None
+        clean_comp = str(competition_id or "").strip()
+        with self.db.tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT ag.run_id, ag.graph_json, r.metadata_json
+                FROM attack_graphs AS ag
+                JOIN runs AS r ON r.run_id = ag.run_id
+                WHERE r.challenge_id = ?
+                  AND (? IS NULL OR ag.run_id != ?)
+                ORDER BY ag.updated_at DESC, ag.version DESC
+                LIMIT 25
+                """,
+                (clean_cid, exclude_run_id, exclude_run_id),
+            ).fetchall()
+        for row in rows:
+            if clean_comp:
+                meta = _loads(row["metadata_json"], {})
+                if not isinstance(meta, dict):
+                    continue
+                row_scope = str(
+                    meta.get("competition_id") or meta.get("campaign_id") or ""
+                ).strip()
+                if row_scope != clean_comp:
+                    continue
+            data = _loads(row["graph_json"], None)
+            if isinstance(data, dict):
+                return str(row["run_id"]), data
+        return None
+
 
 

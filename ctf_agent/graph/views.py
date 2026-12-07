@@ -28,7 +28,12 @@ def _join_within_bytes(lines: list[str], max_bytes: int) -> str:
     return _clip_utf8("\n".join(kept), max_bytes)
 
 
-def render_orchestrator_view(graph: AttackGraph, *, max_bytes: int = 2800) -> str:
+def render_orchestrator_view(
+    graph: AttackGraph,
+    *,
+    max_bytes: int = 3000,
+    workspace_scripts: Iterable[str] = (),
+) -> str:
     """Compact strategic graph projection for Root Orchestrator decisions."""
     snap = graph.to_dict()
     prog = graph.progress_score()
@@ -41,7 +46,8 @@ def render_orchestrator_view(graph: AttackGraph, *, max_bytes: int = 2800) -> st
             f"COUNTS hosts={prog['hosts']} endpoints={prog['endpoints']} "
             f"(visited={prog['visited_endpoints']}) principals={prog['principals']} "
             f"coverage={prog['coverage_cells']} anomalies={prog['anomalies']} "
-            f"footholds={prog['footholds']}"
+            f"verified_footholds={prog['verified_footholds']} "
+            f"unverified_leads={prog.get('unverified_footholds', 0)}"
         ),
     ]
     tech = snap.get("technologies") or {}
@@ -60,19 +66,29 @@ def render_orchestrator_view(graph: AttackGraph, *, max_bytes: int = 2800) -> st
         lines.append("HOSTS: " + "; ".join(hparts)[:300])
 
     footholds = snap.get("footholds") or []
-    if footholds:
-        lines.append("FOOTHOLDS:")
-        for fh in footholds[-5:]:
-            vtag = "verified" if fh.get("verified") else "observed"
+    verified_fhs = [fh for fh in footholds if fh.get("verified")]
+    candidate_fhs = [fh for fh in footholds if not fh.get("verified")]
+    if verified_fhs:
+        lines.append("VERIFIED_FOOTHOLDS:")
+        for fh in verified_fhs[-5:]:
             sc = f" script={fh['script_path']}" if fh.get("script_path") else ""
-            lines.append(f"- [{vtag}] {fh['kind']} @ {fh['target']}: {fh['summary'][:120]}{sc}")
+            lines.append(f"- [verified] {fh['kind']} @ {fh['target']}: {fh['summary'][:120]}{sc}")
+    if candidate_fhs:
+        lines.append("UNVERIFIED_CANDIDATE_LEADS (need exploit_verify reproduction):")
+        for fh in candidate_fhs[-4:]:
+            sc = f" script={fh['script_path']}" if fh.get("script_path") else ""
+            lines.append(f"- [unverified] {fh['kind']} @ {fh['target']}: {fh['summary'][:110]}{sc}")
 
-    anomalies = snap.get("anomalies") or []
+    anomalies = graph.actionable_anomalies(limit=8)
     if anomalies:
         lines.append("ANOMALIES:")
-        for an in anomalies[-8:]:
-            art = f" ({an['artifact_id']})" if an.get("artifact_id") else ""
+        for an in anomalies:
+            art = f" artifact={an['artifact_id']}" if an.get("artifact_id") else ""
             lines.append(f"- {an['kind']} @ {an['endpoint']}: {an['detail'][:100]}{art}")
+
+    scripts = [str(s).strip() for s in workspace_scripts if str(s).strip()][:8]
+    if scripts:
+        lines.append("WORKSPACE_SCRIPTS: " + ", ".join(scripts)[:260])
 
     principals = snap.get("principals") or []
     if principals:
@@ -133,7 +149,10 @@ def render_worker_brief(
     *,
     focus_targets: Iterable[str] = (),
     hypothesis: str = "",
-    max_bytes: int = 1800,
+    max_bytes: int = 2600,
+    workspace_scripts: Iterable[str] = (),
+    kb_hints: Iterable[str] = (),
+    artifact_focus: Iterable[str] = (),
 ) -> str:
     """Focused, byte-bounded graph slice for a Specialist Worker's initial prompt."""
     snap = graph.to_dict()
@@ -148,12 +167,48 @@ def render_worker_brief(
     if tech:
         lines.append("TECH: " + ", ".join(list(tech.keys())[:10]))
 
+    hosts = snap.get("hosts") or []
+    if len(hosts) > 1:
+        hparts = [
+            f"{h['host']}:{','.join(str(p) for p in h.get('ports') or [])}"
+            if h.get("ports")
+            else h["host"]
+            for h in hosts[:8]
+        ]
+        lines.append("KNOWN_HOSTS: " + "; ".join(hparts)[:260])
+
     footholds = snap.get("footholds") or []
-    if footholds:
+    verified_fhs = [fh for fh in footholds if fh.get("verified")]
+    candidate_fhs = [fh for fh in footholds if not fh.get("verified")]
+    if verified_fhs:
         lines.append("VERIFIED_FOOTHOLDS:")
-        for fh in footholds[-4:]:
+        for fh in verified_fhs[-4:]:
             sc = f" script={fh['script_path']}" if fh.get("script_path") else ""
-            lines.append(f"- {fh['kind']} @ {fh['target']}: {fh['summary'][:110]}{sc}")
+            lines.append(f"- [verified] {fh['kind']} @ {fh['target']}: {fh['summary'][:110]}{sc}")
+    if candidate_fhs:
+        lines.append("CANDIDATE_LEADS (unverified — reproduce before trusting):")
+        for fh in candidate_fhs[-3:]:
+            sc = f" script={fh['script_path']}" if fh.get("script_path") else ""
+            lines.append(f"- [unverified] {fh['kind']} @ {fh['target']}: {fh['summary'][:100]}{sc}")
+
+    anomalies = graph.actionable_anomalies(limit=6)
+    if anomalies:
+        lines.append("ACTIONABLE_ANOMALIES (inspect raw evidence via artifact.read):")
+        for an in anomalies:
+            art = f" artifact_id={an['artifact_id']}" if an.get("artifact_id") else ""
+            lines.append(f"- {an['kind']} @ {an['endpoint']}: {an['detail'][:95]}{art}")
+
+    art_refs = [str(a).strip() for a in artifact_focus if str(a).strip()][:5]
+    if art_refs:
+        lines.append("PRIORITY_ARTIFACTS (read with artifact.read): " + ", ".join(art_refs))
+
+    scripts = [str(s).strip() for s in workspace_scripts if str(s).strip()][:8]
+    if scripts:
+        lines.append("EXISTING_WORKSPACE_SCRIPTS (inspect/reuse via workspace.inspect or workbench.run): " + ", ".join(scripts)[:260])
+
+    kb_list = [str(k).strip() for k in kb_hints if str(k).strip()][:3]
+    if kb_list:
+        lines.append("RELEVANT_KB_CARDS (load on demand via knowledge(action='kb', name=...)): " + ", ".join(kb_list))
 
     endpoints = snap.get("endpoints") or []
     if endpoints:
@@ -171,12 +226,11 @@ def render_worker_brief(
             st = ",".join(str(s) for s in (ep.get("statuses") or [])[:4]) or "unvisited"
             lines.append(f"- {ep['key']}{pstr} -> {st}")
 
-    anomalies = snap.get("anomalies") or []
-    if anomalies:
-        lines.append("RECENT_ANOMALIES:")
-        for an in anomalies[-5:]:
-            art = f" ({an['artifact_id']})" if an.get("artifact_id") else ""
-            lines.append(f"- {an['kind']} @ {an['endpoint']}: {an['detail'][:90]}{art}")
+    workers = snap.get("worker_summaries") or []
+    if workers:
+        lines.append("PRIOR_WORKERS:")
+        for w in workers[-3:]:
+            lines.append(f"- {w['worker_id']} ({w['role']}, {w['status']}): {w['summary'][:110]}")
 
     principals = snap.get("principals") or []
     if principals:

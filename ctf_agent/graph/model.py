@@ -694,20 +694,185 @@ class AttackGraph:
         verified: bool = False,
         call: int = 0,
     ) -> None:
+        clean_kind = str(kind or "foothold").strip()[:40] or "foothold"
+        clean_target = str(target or "").strip()[:140]
+        clean_summary = str(summary or "").strip()[:220]
+        clean_script = str(script_path or "").strip()[:160]
+        if not clean_target and not clean_summary:
+            return
+        dedupe_key = (clean_kind.lower(), clean_target.lower())
         with self._lock:
+            for existing in self.footholds:
+                if (existing.kind.lower(), existing.target.lower()) == dedupe_key:
+                    existing.verified = bool(existing.verified or verified)
+                    if clean_summary and (verified or len(clean_summary) > len(existing.summary)):
+                        existing.summary = clean_summary
+                    if clean_script and not existing.script_path:
+                        existing.script_path = clean_script
+                    if artifact_id and not existing.artifact_id:
+                        existing.artifact_id = artifact_id
+                    existing.call = max(existing.call, call)
+                    self.version += 1
+                    return
             self.footholds.append(
                 FootholdRecord(
-                    kind=str(kind)[:40],
-                    target=str(target)[:140],
-                    summary=str(summary)[:220],
-                    script_path=str(script_path)[:160],
+                    kind=clean_kind,
+                    target=clean_target,
+                    summary=clean_summary,
+                    script_path=clean_script,
                     artifact_id=artifact_id,
-                    verified=verified,
+                    verified=bool(verified),
                     call=call,
                 )
             )
             self.version += 1
             self._trim_locked()
+
+    def actionable_anomalies(self, *, limit: int = 8) -> list[dict[str, Any]]:
+        """Rank deterministic anomalies most worthy of reproduction and PoC verification."""
+        priority_kinds = {
+            "error_trace": 100,
+            "server_error_5xx": 90,
+            "status_flip": 85,
+            "length_jump": 75,
+            "auth_header_diff": 70,
+        }
+        with self._lock:
+            ranked: list[tuple[tuple[int, int, int], AnomalyRecord]] = []
+            for an in self.anomalies:
+                has_art = 1 if an.artifact_id else 0
+                is_current = 0 if an.detail.startswith("[prior_run]") else 1
+                kind_score = priority_kinds.get(an.kind, 60)
+                ranked.append(((is_current, has_art, kind_score + an.call), an))
+            ranked.sort(key=lambda pair: pair[0], reverse=True)
+            return [an.to_dict() for _, an in ranked[: max(1, int(limit))]]
+
+    def seed_from_prior(
+        self,
+        prior_data: dict[str, Any],
+        *,
+        current_target: str | None = None,
+    ) -> dict[str, int]:
+        """Deterministically inherit prior-run topology/surfaces without stale secrets or flags."""
+        if not isinstance(prior_data, dict):
+            return {"hosts": 0, "services": 0, "endpoints": 0, "anomalies": 0, "footholds": 0}
+        prior = AttackGraph.from_dict(prior_data)
+        seeded = {"hosts": 0, "services": 0, "endpoints": 0, "anomalies": 0, "footholds": 0}
+        with self._lock:
+            for k, v in prior.technologies.items():
+                if k and k not in self.technologies:
+                    self.technologies[k] = v
+            for host_key, hnode in prior.hosts.items():
+                if not host_key:
+                    continue
+                if host_key not in self.hosts:
+                    self.hosts[host_key] = HostNode(
+                        host=hnode.host,
+                        ports=list(hnode.ports)[:16],
+                        source="prior_run",
+                        first_seen_call=0,
+                        last_seen_call=0,
+                    )
+                    seeded["hosts"] += 1
+                else:
+                    cur = self.hosts[host_key]
+                    for p in hnode.ports:
+                        if p not in cur.ports:
+                            cur.ports.append(p)
+            for skey, snode in prior.services.items():
+                if skey and skey not in self.services:
+                    self.services[skey] = ServiceNode(
+                        key=snode.key,
+                        host=snode.host,
+                        port=snode.port,
+                        protocol=snode.protocol,
+                        banner=snode.banner,
+                        first_seen_call=0,
+                        last_seen_call=0,
+                    )
+                    seeded["services"] += 1
+            for ekey, enode in prior.endpoints.items():
+                if ekey and ekey not in self.endpoints:
+                    self.endpoints[ekey] = EndpointNode(
+                        key=enode.key,
+                        host=enode.host,
+                        port=enode.port,
+                        method=enode.method,
+                        path=enode.path,
+                        query_params=list(enode.query_params)[:16],
+                        body_params=list(enode.body_params)[:16],
+                        statuses=list(enode.statuses)[:6],
+                        auth_boundary=enode.auth_boundary,
+                        discovered_only=True,
+                        hits=0,
+                        last_seen_call=0,
+                    )
+                    seeded["endpoints"] += 1
+            for an in prior.anomalies[-10:]:
+                detail = an.detail if an.detail.startswith("[prior_run]") else f"[prior_run] {an.detail}"
+                sig = f"{an.kind}|{an.endpoint}|{detail[:80]}"
+                if sig not in self._anomaly_keys:
+                    self._anomaly_keys.add(sig)
+                    self.anomalies.append(
+                        AnomalyRecord(
+                            kind=an.kind,
+                            endpoint=an.endpoint,
+                            detail=detail[:200],
+                            artifact_id=None,
+                            call=0,
+                        )
+                    )
+                    seeded["anomalies"] += 1
+            for fh in prior.footholds[-6:]:
+                if not fh.verified:
+                    continue
+                dedupe_key = (fh.kind.lower(), fh.target.lower())
+                if any((x.kind.lower(), x.target.lower()) == dedupe_key for x in self.footholds):
+                    continue
+                summary = fh.summary if fh.summary.startswith("[prior_run]") else f"[prior_run] {fh.summary}"
+                self.footholds.append(
+                    FootholdRecord(
+                        kind=fh.kind,
+                        target=fh.target,
+                        summary=summary[:220],
+                        script_path="",
+                        artifact_id=None,
+                        verified=False,
+                        call=0,
+                    )
+                )
+                seeded["footholds"] += 1
+            for hyp in prior.hypotheses.values():
+                if hyp.status == "exhausted" and hyp.hypothesis_id:
+                    pid = f"prior-{hyp.hypothesis_id}"
+                    if pid not in self.hypotheses:
+                        self.hypotheses[pid] = HypothesisRecord(
+                            hypothesis_id=pid,
+                            category=hyp.category,
+                            target=hyp.target,
+                            statement=f"[prior_unproven] {hyp.statement}"[:220],
+                            worker_id="",
+                            status="prior_unproven",
+                            updated_call=0,
+                        )
+            if current_target:
+                from urllib.parse import urlsplit
+
+                sp = urlsplit(current_target)
+                if sp.hostname:
+                    port = sp.port or (443 if sp.scheme == "https" else 80)
+                    cur_h = self.hosts.get(sp.hostname)
+                    if cur_h is None:
+                        self.hosts[sp.hostname] = HostNode(
+                            host=sp.hostname,
+                            ports=[port],
+                            source="target_spec",
+                        )
+                    elif port not in cur_h.ports:
+                        cur_h.ports.append(port)
+            self.version += 1
+            self._trim_locked()
+        return seeded
 
     def record_worker_summary(self, summary: WorkerSummaryRecord) -> None:
         with self._lock:
@@ -770,6 +935,7 @@ class AttackGraph:
                 "anomalies": len(self.anomalies),
                 "footholds": len(self.footholds),
                 "verified_footholds": verified_footholds,
+                "unverified_footholds": len(self.footholds) - verified_footholds,
                 "hypotheses": len(self.hypotheses),
             }
 
