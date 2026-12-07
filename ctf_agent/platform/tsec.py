@@ -105,10 +105,7 @@ class TsecClient:
             code, message, _ = self._business_error(payload)
             raise PlatformError(message or f"start failed with HTTP {status}", code=code or "platform_error")
         data = payload if isinstance(payload, dict) else {}
-        addrs = data.get("container_addr") or []
-        if not isinstance(addrs, list):
-            addrs = [addrs]
-        normalized = [normalize_addr(addr) for addr in addrs if str(addr).strip()]
+        normalized = _parse_container_addrs(data.get("container_addr"))
         now = utc_now()
         instance_id = "inst-" + sha256_hex(
             f"{challenge_id}|{'|'.join(sorted(normalized))}|{now.isoformat()}"
@@ -332,9 +329,6 @@ class TsecClient:
         return total, digest.hexdigest()
 
     def _parse_challenge(self, item: dict[str, Any]) -> ChallengeInfo:
-        addrs = item.get("container_addr") or []
-        if not isinstance(addrs, list):
-            addrs = [addrs]
         return ChallengeInfo(
             challenge_id=str(item.get("unique_code") or ""),
             description=str(item.get("description") or ""),
@@ -345,9 +339,22 @@ class TsecClient:
             correct_flag_count=_int(item.get("correct_flag_count")),
             is_completed=bool(item.get("is_completed", False)),
             container_status=str(item.get("container_status") or ""),
-            container_addr=[normalize_addr(addr) for addr in addrs if str(addr).strip()],
+            container_addr=_parse_container_addrs(item.get("container_addr")),
             raw=item,
         )
+
+
+def _parse_container_addrs(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    out: list[str] = []
+    for item in items:
+        for part in str(item).split(","):
+            norm = normalize_addr(part)
+            if norm and norm not in out:
+                out.append(norm)
+    return out
 
 
 def _int(value: Any) -> int:

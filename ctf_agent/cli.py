@@ -634,7 +634,9 @@ def _batch_command(args: argparse.Namespace) -> int:
                 metadata={
                     "config_path": str(loaded.agent_path),
                     "platform_session": session_key,
-                    "runner_mode": "slim",
+                    "runner_mode": str(
+                        getattr(loaded.agent, "runner_engine", "slim") or "slim"
+                    ).lower(),
                     "competition_id": spec.competition_id,
                     "attempt_number": spec.attempt_number,
                     "wave": spec.wave,
